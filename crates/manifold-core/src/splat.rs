@@ -15,12 +15,25 @@ use serde::{Deserialize, Serialize};
 /// Noise seeds of the two splat layers (WGSL `SPLAT_SEED_A` / `SPLAT_SEED_B`).
 const SEEDS: [u32; 2] = [0x0053_504C, 0x0053_504D];
 
+/// Seed of the material heights (WGSL `SPLAT_HEIGHT_SEED`): material `m` uses `SEED + 2 m` and
+/// `SEED + 2 m + 1` for its two octaves.
+const HEIGHT_SEED: u32 = 0x0048_4700;
+
+/// How far a full height difference moves a corner layer's weight before the border is drawn
+/// (WGSL `splat_layer_t`): `a += dh * 8 a (1 - a)`, so up to `2 * dh` where the corner field is
+/// one half and nothing where it is 0 or 1.
+const HEIGHT_GAIN: f32 = 8.0;
+
 fn default_sharpness() -> f32 {
     FloorSplat::DEFAULT_SHARPNESS
 }
 
 fn default_noise() -> f32 {
     FloorSplat::DEFAULT_NOISE
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
 }
 
 /// Up to two extra floor materials of a cell, each with a weight at the cell's four corners
@@ -36,8 +49,18 @@ fn default_noise() -> f32 {
 /// meet without a jump. A layer whose four weights are 0 is unused.
 ///
 /// Layer 1 may instead be a straight line layer ([`FloorLine`], `line`): a road's edge or a
-/// strip narrower than a cell (a trail, a creek bed), always on top of layer 0. `sharpness` and
-/// `noise` apply to the corner layers only.
+/// strip narrower than a cell (a trail, a creek bed), always on top of layer 0. `sharpness`,
+/// `noise` and `height_blend` apply to the corner layers only.
+///
+/// Height-based blending (`height_blend` above 0): every floor material has a procedural height
+/// field ([`floor_material_height`]), and before a corner layer's border is drawn its weight is
+/// moved toward the layer where its material stands higher than what lies under it (the cell's
+/// `floor_mat` for layer 0, the mix of `floor_mat` and layer 0 for layer 1) and away from it
+/// where it stands lower. In the mixed band the higher material then shows through in patches
+/// instead of along one noisy line (the heights are procedural, so the patches do not follow
+/// the pattern a material draws or an image override's texture). The shift
+/// is zero where the corner field is 0 or 1, so painted and unpainted neighbours still meet
+/// exactly. `height_blend` 0 (the default) draws exactly what a splat without it draws.
 ///
 /// A cell with a valid splat ignores its `floor_blend`. Only the look changes: physics and
 /// footsteps use `floor_mat` (ask [`Cell::floor_material_at`] for the drawn material).
@@ -56,6 +79,11 @@ pub struct FloorSplat {
     /// (`weights[1]` is then not used).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<FloorLine>,
+    /// `0..=1`: strength of height-based blending of the corner layers, 0 = none (the default),
+    /// 1 = a full height difference moves a layer's weight by up to 2 where its corner field is
+    /// one half (stored in 1/255 steps). Line layers ignore it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub height_blend: f32,
 }
 
 /// A straight layer of a floor splat (`FloorSplat::line`): with `n = (cos angle, sin angle)` and
@@ -125,6 +153,8 @@ impl FloorLine {
 impl FloorSplat {
     pub const DEFAULT_SHARPNESS: f32 = 0.8;
     pub const DEFAULT_NOISE: f32 = 0.6;
+    /// No height-based blending.
+    pub const DEFAULT_HEIGHT_BLEND: f32 = 0.0;
 
     /// One layer of material `mat` with the given corner weights and the default border.
     pub fn new(mat: u8, weights: [u8; 4]) -> Self {
@@ -134,6 +164,7 @@ impl FloorSplat {
             sharpness: Self::DEFAULT_SHARPNESS,
             noise: Self::DEFAULT_NOISE,
             line: None,
+            height_blend: Self::DEFAULT_HEIGHT_BLEND,
         }
     }
 
@@ -166,10 +197,21 @@ impl FloorSplat {
         self
     }
 
-    /// `Err` for a `sharpness` or `noise` that is not finite or outside `0..=1`, or a line layer
-    /// that fails [`FloorLine::check`].
+    /// The same splat with height-based blending of strength `strength` (`0..=1`, 0 = none; see
+    /// [`FloorSplat::height_blend`]).
+    pub fn with_height_blend(mut self, strength: f32) -> Self {
+        self.height_blend = strength;
+        self
+    }
+
+    /// `Err` for a `sharpness`, `noise` or `height_blend` that is not finite or outside `0..=1`,
+    /// or a line layer that fails [`FloorLine::check`].
     pub fn check(&self) -> Result<(), String> {
-        for (name, v) in [("sharpness", self.sharpness), ("noise", self.noise)] {
+        for (name, v) in [
+            ("sharpness", self.sharpness),
+            ("noise", self.noise),
+            ("height_blend", self.height_blend),
+        ] {
             if !v.is_finite() || !(0.0..=1.0).contains(&v) {
                 return Err(format!("floor splat: {name} {v} is outside 0..=1"));
             }
@@ -197,6 +239,17 @@ impl FloorSplat {
             z,
         ]
     }
+}
+
+/// `GpuCell::floor_blend[3]` of `cell`: its UV origin ([`crate::gpu::pack_uv_origin`], bits
+/// 0-18) and, in bits 24-31, the height-blend strength of its splat as
+/// `round(height_blend * 255)` when the splat passes its check (0 otherwise).
+pub(crate) fn floor_word_w(cell: &Cell) -> u32 {
+    let strength = cell
+        .floor_splat
+        .filter(|s| s.check().is_ok())
+        .map_or(0, |s| (s.height_blend.clamp(0.0, 1.0) * 255.0).round() as u32);
+    crate::gpu::pack_uv_origin(&cell.uv_origin) | (strength << 24)
 }
 
 /// `GpuCell::floor_blend[0..3]` of `cell`: its splat when that passes its check, else its floor
@@ -243,8 +296,20 @@ fn world_vnoise(w: [f32; 2], spacing: f32, seed: u32) -> f32 {
     mix(mix(v(x0, y0), v(x1, y0), a[0]), mix(v(x0, y1), v(x1, y1), a[0]), a[1])
 }
 
-/// Weight `0..=1` of one splat layer at cell-local `p` (WGSL `splat_layer_t`).
-fn layer_t(g: &GpuCell, word: u32, p: [f32; 2], seed: u32) -> f32 {
+/// The procedural height (`0..1`) of floor material `mat` at texture-space point `w` (cells, the
+/// patch's continuous texture space: [`crate::world::UvOrigin::apply`] of a cell-local point),
+/// which height-based splat blending compares ([`FloorSplat::height_blend`]; WGSL
+/// `floor_mat_height`). Two octaves of value noise, 0.5 m and 12.5 cm apart, seeded by the
+/// material id: every material has its own field, continuous across cells and repeating every
+/// 256 cells. It is not read from image overrides, so CPU queries match the screen exactly.
+pub fn floor_material_height(mat: u8, w: [f32; 2]) -> f32 {
+    let seed = HEIGHT_SEED + 2 * mat as u32;
+    0.65 * world_vnoise(w, 0.25, seed) + 0.35 * world_vnoise(w, 0.0625, seed + 1)
+}
+
+/// Weight `0..=1` of one splat layer at cell-local `p` (WGSL `splat_layer_t`). `dh` is the
+/// height-blend strength times the height of the layer's material less the height under it.
+fn layer_t(g: &GpuCell, word: u32, p: [f32; 2], seed: u32, dh: f32) -> f32 {
     if word == 0 {
         return 0.0;
     }
@@ -258,13 +323,16 @@ fn layer_t(g: &GpuCell, word: u32, p: [f32; 2], seed: u32) -> f32 {
     let h = (0.5 * (1.0 - ((x >> 16) & 0xFF) as f32 / 255.0)).max(0.002);
     let w = unpack_uv_origin(g).apply(p);
     let nz = 0.5 * world_vnoise(w, 0.5, seed) + 0.5 * world_vnoise(w, 0.125, seed ^ 0x9E37);
-    let a2 = a + (nz - 0.5) * noise * 4.0 * a * (1.0 - a);
+    let mut a2 = a + (nz - 0.5) * noise * 4.0 * a * (1.0 - a);
+    if dh != 0.0 {
+        a2 += dh * HEIGHT_GAIN * a * (1.0 - a);
+    }
     let t = ((a2 - (0.5 - h)) / (2.0 * h)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Weight `0..=1` of a packed line layer ([`FloorLine::pack`]) at cell-local `p` (WGSL
-/// `splat_line_t`).
+/// Weight `0..=1` of a packed line layer (a [`FloorLine`] in its 32-bit shader word) at
+/// cell-local `p` (WGSL `splat_line_t`).
 pub fn unpack_line_t(word: u32, p: [f32; 2]) -> f32 {
     let angle = ((word & 0x3FF) as f32 - 512.0) / 512.0 * std::f32::consts::PI;
     let offset = (((word >> 10) & 0x7FF) as f32 - 1024.0) / 512.0;
@@ -288,15 +356,30 @@ pub fn unpack_line_t(word: u32, p: [f32; 2]) -> f32 {
 /// the WGSL `cell_floor_layers`, computed from the packed words.
 pub fn unpack_floor_weights(g: &GpuCell, p: [f32; 2]) -> [(u8, f32); 3] {
     let base = (g.info[0] & 0xFF) as u8;
-    let [x, y, z, _] = g.floor_blend;
+    let [x, y, z, w_word] = g.floor_blend;
     if x & 0x200 != 0 {
-        let ta = layer_t(g, y, p, SEEDS[0]);
-        let tb = if x & 0x100 != 0 { layer_t(g, z, p, SEEDS[1]) } else { unpack_line_t(z, p) };
-        return [
-            (base, (1.0 - ta) * (1.0 - tb)),
-            ((x & 0xFF) as u8, ta * (1.0 - tb)),
-            ((x >> 24) as u8, tb),
-        ];
+        let (ma, mb) = ((x & 0xFF) as u8, (x >> 24) as u8);
+        // Height-based blending (`FloorSplat::height_blend`, bits 24-31 of w).
+        let strength = (w_word >> 24) as f32 / 255.0;
+        let (mut wuv, mut h_base, mut h_a, mut dha) = ([0.0; 2], 0.0, 0.0, 0.0);
+        if strength > 0.0 {
+            wuv = unpack_uv_origin(g).apply(p);
+            h_base = floor_material_height(base, wuv);
+            h_a = floor_material_height(ma, wuv);
+            dha = strength * (h_a - h_base);
+        }
+        let ta = layer_t(g, y, p, SEEDS[0], dha);
+        let tb = if x & 0x100 != 0 {
+            let mut dhb = 0.0;
+            if strength > 0.0 {
+                // Layer 1 lies over floor_mat and layer 0 as mixed so far.
+                dhb = strength * (floor_material_height(mb, wuv) - (h_base * (1.0 - ta) + h_a * ta));
+            }
+            layer_t(g, z, p, SEEDS[1], dhb)
+        } else {
+            unpack_line_t(z, p)
+        };
+        return [(base, (1.0 - ta) * (1.0 - tb)), (ma, ta * (1.0 - tb)), (mb, tb)];
     }
     if x & 0x100 != 0 {
         let t = crate::gpu::unpack_floor_blend_t(g, p);
@@ -327,7 +410,7 @@ impl Cell {
         let mut g: GpuCell = bytemuck::Zeroable::zeroed();
         g.info[0] = self.floor_mat as u32;
         g.floor_blend[..3].copy_from_slice(&floor_words(self));
-        g.floor_blend[3] = crate::gpu::pack_uv_origin(&self.uv_origin);
+        g.floor_blend[3] = floor_word_w(self);
         g
     }
 
@@ -426,6 +509,41 @@ fn chord(pts: &[V2], k: usize, t: f32, lo: V2) -> (V2, V2) {
 }
 
 impl WorldBuilder {
+    /// Set the height-based blending strength ([`FloorSplat::height_blend`], `0..=1`, 0 = none)
+    /// of every floor splat in `patch`. Cells without a splat are left as they are, so call it
+    /// after [`Self::paint_floor_splat`] (new splats start without height blending) and give
+    /// neighbouring cells the same strength, or their borders can jump at the shared edge.
+    ///
+    /// Returns the number of cells changed. Error (changing nothing) for a `strength` that is not
+    /// finite or outside `0..=1`, or a patch that reaches past the builder.
+    pub fn set_floor_height_blend(&mut self, patch: &Patch, strength: f32) -> Result<usize, String> {
+        if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
+            return Err(format!("set_floor_height_blend: strength {strength} is outside 0..=1"));
+        }
+        let (w, h) = (patch.w as usize, patch.h as usize);
+        if patch.base as usize + w * h > self.cells.len() {
+            return Err(format!(
+                "set_floor_height_blend: the {}x{} patch from cell {} reaches past the builder's {} cells",
+                patch.w,
+                patch.h,
+                patch.base,
+                self.cells.len()
+            ));
+        }
+        let mut changed = 0;
+        for y in 0..patch.h {
+            for x in 0..patch.w {
+                if let Some(s) = &mut self.cells[patch.at(x, y) as usize].floor_splat
+                    && s.height_blend != strength
+                {
+                    s.height_blend = strength;
+                    changed += 1;
+                }
+            }
+        }
+        Ok(changed)
+    }
+
     /// Paint a strip `half_width` cells either side of the polyline `line` with floor material
     /// `mat` and soft edges `soft` cells wide: a trail, a creek bed or a path narrower than a
     /// cell, whose two edges may cross the same cell. `line` is in patch coordinates, as for

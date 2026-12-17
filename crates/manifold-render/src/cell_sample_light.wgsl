@@ -33,12 +33,13 @@ fn cell_surface_sample(cell: u32, surf: u32, pos: vec3<f32>, n: vec3<f32>, index
       let ce2 = custom_pbr_slots.emissive[mat2];
       if (ce2.a > 0.5) {
         let sc2 = custom_pbr_scale(mat2);
-        var uvs2 = slot_uv_at(sec_c, surf, pos, n, index, uvm2.xy, mat2, u.light_time.w);
+        // The emission mask is read on the one projection single-sample rays use (a triplanar
+        // slot's floor or ceiling: its heaviest projection), as in the specular path below.
+        let sp2e = slot_dominant_at(sec_c, surf, pos, n, index, uvm2.xy, mat2, u.light_time.w);
+        var uvs2 = sp2e.uv;
         let p2e = custom_pbr_slots.params2[mat2];
         if (p2e.x > 0.0 && slot_anti_tiling(mat2) > 0.0) {
-          uvs2 = uvs2 + slot_tiles_nearest(
-            slot_tiles_at(slot_world_coords(sec_c, surf, pos, index, uvm2.xy), mat2, u.light_time.w)
-          );
+          uvs2 = uvs2 + slot_tiles_nearest(slot_tiles_at(sp2e.w, mat2, u.light_time.w));
         }
         let tdim2 = mesh_word_dim(base2);
         let lod2 = custom_pbr_lod(sc2, 0.25, 1.0, tdim2);
