@@ -94,7 +94,9 @@ pub struct BodyOverlap {
 #[non_exhaustive]
 pub struct OverlapQuery {
     /// Only bodies whose vertical extent `[z, z + height]` overlaps `(low, high)`, both in the
-    /// query cell's chart (lifted seams are accounted for). `None` = any height.
+    /// query cell's chart (lifted seams are accounted for). `None` = any height. Either bound
+    /// may be infinite (`(z, f32::INFINITY)` = everything reaching above `z`); a NaN bound
+    /// matches nothing.
     pub z_range: Option<(f32, f32)>,
     /// Also report shatter debris (`RigidBody::is_debris`). Off by default.
     pub include_debris: bool,
@@ -212,14 +214,18 @@ impl Probe {
             }
             (Probe::Circle { center, radius }, None) => {
                 let d = [center[0] - at[0], center[1] - at[1]];
-                let min_d = radius.abs() + shape.radius_xy();
-                let d2 = d[0] * d[0] + d[1] * d[1];
-                let limit = min_d * min_d;
-                // A NaN or infinite position or size never overlaps.
-                if !d2.is_finite() || !limit.is_finite() || d2 >= limit {
+                let body_r = shape.radius_xy();
+                // Not the squared distances: a huge radius must not overflow into "no overlap".
+                let dist = d[0].hypot(d[1]);
+                // A NaN or infinite position or size never overlaps; a sum of two huge radii
+                // stays the largest finite reach.
+                if !dist.is_finite() || !body_r.is_finite() {
                     return None;
                 }
-                let dist = d2.sqrt();
+                let min_d = (radius.abs() + body_r).min(f32::MAX);
+                if dist >= min_d {
+                    return None;
+                }
                 // Centres on one spot: any way out is as good, take +x.
                 let n = if dist > 1e-6 { [d[0] / dist, d[1] / dist] } else { [1.0, 0.0] };
                 Some((n, min_d - dist))
@@ -286,8 +292,9 @@ impl PhysicsWorld {
         if !probe.is_valid() {
             return None;
         }
+        // An infinite bound is an open band; only NaN has no meaning.
         if let Some((low, high)) = query.z_range
-            && !(low.is_finite() && high.is_finite())
+            && (low.is_nan() || high.is_nan())
         {
             return None;
         }

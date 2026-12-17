@@ -464,7 +464,12 @@ fn bad_input_is_empty_never_a_panic() {
         assert!(pw.overlap_circle(&world, cell, [0.5, 0.5], bad, &q, all).is_empty());
         assert!(pw.overlap_box(&world, cell, [0.5, 0.5], bad, [0.1, 0.1], &q, all).is_empty());
         assert!(pw.overlap_box(&world, cell, [0.5, 0.5], 0.0, [0.1, bad], &q, all).is_empty());
-        assert!(pw.overlap_circle(&world, cell, [0.5, 0.5], 0.1, &q.with_z_range(bad, 1.0), all).is_empty());
+        // A NaN height bound matches nothing; an infinite one is an open band
+        // (issue_88_query_bounds.rs).
+        if bad.is_nan() {
+            assert!(pw.overlap_circle(&world, cell, [0.5, 0.5], 0.1, &q.with_z_range(bad, 1.0), all).is_empty());
+            assert!(pw.overlap_circle(&world, cell, [0.5, 0.5], 0.1, &q.with_z_range(0.0, bad), all).is_empty());
+        }
         assert_eq!(pw.push_out_circle(&world, cell, [0.5, bad], 0.1, &q, all), [0.0, 0.0]);
     }
     // No bodies, and an empty world.
