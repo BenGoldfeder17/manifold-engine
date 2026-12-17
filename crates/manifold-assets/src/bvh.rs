@@ -2829,22 +2829,29 @@ fn fit_emissive_mesh_tris(
     // such as glowing cavities or furnace shells) cannot be represented by an outward sphere at
     // their centre; leave them un-extracted so bounce and reflection hits keep their true geometry.
     //
-    // 1. The vote. Every emitting triangle votes the cosine between its authored normal and its
-    //    offset from the centroid, weighted by flux, and the emitter is hollow when voters exist
-    //    and the mean is below `EMISSIVE_HOLLOW_MEAN_COS`. A double-sided triangle whose plane
-    //    passes near the centroid (`EMISSIVE_CARD_MAX_COS`: a crossed card) abstains. So does every
-    //    double-sided triangle of an emitter too small to contain a viewer (circumscribing radius
-    //    below [`emissive_room_min_radius`]): nothing can be inside it, so the winding of a
-    //    double-sided surface cannot say which side the scene is on (a ring or A-frame of flame
-    //    cards, a bulb exported with flipped normals). At or above that size double-sided
-    //    triangles vote by their authored normal, so a lining or a room of glowing panels is judged
-    //    by its winding whatever its seams look like.
-    // 2. An enclosure surrounds its centroid. A verdict of hollow stands only when the triangles
-    //    that voted inward block more than `EMISSIVE_ENCLOSURE_COVERAGE` of the directions from the
-    //    centroid ([`blocked_share`]). One plane never blocks more than half, so a flat ember quad
-    //    under crossed cards does not hide the fire, while a lining with a door still encloses.
-    // A large closed double-sided shell of mixed winding votes near 0 and is fitted, lighting its
-    // cavity twice; AGENTS.md tells the author how to fix such a model.
+    // 1. The vote (the base's, unchanged). Every emitting triangle votes the cosine between its
+    //    authored normal and its offset from the centroid, weighted by flux; a double-sided
+    //    triangle whose plane passes near the centroid (`EMISSIVE_CARD_MAX_COS`: a crossed card)
+    //    abstains. The emitter is hollow when voters exist and the mean is below
+    //    `EMISSIVE_HOLLOW_MEAN_COS`; otherwise it gets its light, as before.
+    // 2. Size. A hollow verdict for an emitter too small to contain a viewer (circumscribing radius
+    //    below [`emissive_room_min_radius`]) is checked again with every double-sided triangle
+    //    abstaining: nothing can be inside such a shape, so double-sided faces wound inward (a ring
+    //    or A-frame of flame cards, a bulb exported with flipped normals) say nothing about which
+    //    side the scene is on. If that vote is not hollow (or nobody is left to vote), the emitter
+    //    gets its light; if its single-sided faces alone still say hollow, it stays hollow. This
+    //    step only ever overturns a hollow verdict, so double-sided faces wound outward still
+    //    count (a double-sided bulb inside a single-sided shade glowing inward).
+    // 3. An enclosure surrounds its centroid. A hollow verdict stands only when the triangles that
+    //    voted inward in the vote that gave it block more than `EMISSIVE_ENCLOSURE_COVERAGE` of the
+    //    directions from the centroid ([`blocked_share`]). One plane never blocks more than half,
+    //    so a flat ember quad under crossed cards does not hide the fire, while a lining with a door
+    //    still encloses.
+    // Steps 2 and 3 only turn a hollow verdict into a light, so against the vote alone they can
+    // add a light, never remove one. At room size double-sided triangles vote by their winding, so
+    // a lining or a room of glowing panels is judged by it whatever its seams look like, and a
+    // large closed double-sided shell of mixed winding votes near 0 and is fitted, lighting its
+    // cavity twice (AGENTS.md tells the author how to fix such a model).
     let mut r_sphere = 0.0f32;
     for t in &tris_em {
         for p in t.v {
@@ -2852,29 +2859,35 @@ fn fit_emissive_mesh_tris(
         }
     }
     let r = r_sphere.max(0.01);
-    let room_sized = r_sphere >= emissive_room_min_radius();
 
-    let mut inward_voters: Vec<usize> = Vec::new();
-    let mut outward_sum = 0.0f64;
-    let mut outward_weight = 0.0f64;
-    for (i, t) in tris_em.iter().enumerate() {
-        let d = sub3(t.c, centroid);
-        let d_len = vec3_len(d);
-        if d_len <= 1.0e-5 {
-            continue;
+    // The vote, with or without the double-sided triangles: hollow, and the inward voters.
+    let vote = |with_double_sided: bool| -> (bool, Vec<usize>) {
+        let mut inward_voters: Vec<usize> = Vec::new();
+        let mut outward_sum = 0.0f64;
+        let mut outward_weight = 0.0f64;
+        for (i, t) in tris_em.iter().enumerate() {
+            let d = sub3(t.c, centroid);
+            let d_len = vec3_len(d);
+            if d_len <= 1.0e-5 {
+                continue;
+            }
+            let cos = dot3(t.n, d) / d_len;
+            if t.double_sided && (!with_double_sided || cos.abs() < EMISSIVE_CARD_MAX_COS) {
+                continue;
+            }
+            outward_sum += t.w * f64::from(cos);
+            outward_weight += t.w;
+            if cos < 0.0 {
+                inward_voters.push(i);
+            }
         }
-        let cos = dot3(t.n, d) / d_len;
-        if t.double_sided && (!room_sized || cos.abs() < EMISSIVE_CARD_MAX_COS) {
-            continue;
-        }
-        outward_sum += t.w * f64::from(cos);
-        outward_weight += t.w;
-        if cos < 0.0 {
-            inward_voters.push(i);
-        }
+        (outward_weight > 0.0 && outward_sum < EMISSIVE_HOLLOW_MEAN_COS * outward_weight, inward_voters)
+    };
+    let (mut hollow, mut inward_voters) = vote(true);
+    if hollow && r_sphere < emissive_room_min_radius() {
+        (hollow, inward_voters) = vote(false);
     }
-
-    if outward_weight > 0.0 && outward_sum < EMISSIVE_HOLLOW_MEAN_COS * outward_weight {
+    if hollow {
         let inward: Vec<[[f32; 3]; 3]> = inward_voters
             .iter()
             .map(|&i| {
