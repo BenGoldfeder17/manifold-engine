@@ -4897,13 +4897,15 @@ impl GameSession {
 
     /// Build active colored dynamic point/spot lights for [`manifold_render::FrameScene::dynamic_lights`].
     ///
-    /// The flashlight of a player in a built-in third-person view
-    /// ([`GameSession::third_person_active`]) is one of them: a spot light at the character's eye
-    /// (0.15 cells ahead of it along the aim, [`GameSession::aim_camera`]) pointing along the aim,
-    /// with the headlamp's colour, intensity, range and cone, seen in every view. Like every
-    /// dynamic light it casts no shadows, lights only the cells within 3 cell steps of the
-    /// character (the renderer's dynamic-light reach; the headlamp reaches 12 cells) and takes up
-    /// to 24 of the frame's 256 GPU dynamic-light slots (one per cell it reaches).
+    /// A player's flashlight is one of them whenever it is not the camera headlamp: in a built-in
+    /// third-person view ([`GameSession::third_person_active`]) a spot light at the character's
+    /// eye (0.15 cells ahead of it along the aim, [`GameSession::aim_camera`]), and in first
+    /// person with [`FlashlightMode::Handheld`] a spot at the mode's offset from the eye. Both
+    /// point along the aim, take [`GameSession::flashlight`]'s colour, cone and reach (`range`),
+    /// its `candela` in physical shading (where they are shadowed like any dynamic light) and its
+    /// `intensity` in stylised shading ([`DynamicLightInput::stylised_intensity`]), and are seen
+    /// in every view. Every light takes one entry of the frame's GPU dynamic-light table
+    /// ([`manifold_render::MAX_GPU_DYN_LIGHTS`], 4,096 entries) per cell within its reach.
     pub fn build_dynamic_lights(&self) -> Vec<DynamicLightInput> {
         let mut out = Vec::with_capacity(
             self.dynamic_lights.len()

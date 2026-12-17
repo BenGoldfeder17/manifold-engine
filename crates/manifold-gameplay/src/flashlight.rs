@@ -6,7 +6,8 @@
 //!   casts no shadows; none would be seen from the eye anyway.
 //! - **Handheld**: a real spot light a little away from the eye, in
 //!   [`GameSession::build_dynamic_lights`]. Physical shading shadows it like any dynamic light,
-//!   so held tools and props throw shadows.
+//!   so walls, props and actors throw shadows; view models (held tools) never do, since every
+//!   shadow ray passes through them.
 //! - In a built-in third-person view the flashlight is always a spot light at the character
 //!   (the headlamp would light the character's back), whatever the mode.
 //!

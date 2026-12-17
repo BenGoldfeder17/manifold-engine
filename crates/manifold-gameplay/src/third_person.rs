@@ -61,10 +61,11 @@
 //!   HUD is unchanged.
 //! - **Flashlight.** The camera headlamp is off in a third-person view (it would light the
 //!   character's back); the player's flashlight is a spot light at the character's eye along the
-//!   aim instead ([`GameSession::build_dynamic_lights`]), seen in every view. As a dynamic light it
-//!   casts no shadows and reaches the cells within 3 cell steps of the character (about 6 m,
-//!   against the headlamp's 12 cells), and takes up to 24 of the frame's 256 GPU dynamic-light
-//!   slots.
+//!   aim instead ([`GameSession::build_dynamic_lights`]), seen in every view, with
+//!   [`GameSession::flashlight`]'s colour, cone and reach. In physical shading it is a shadowed
+//!   spot of the flashlight's `candela`; in stylised shading it has its `intensity` and no
+//!   shadows. It takes one entry of the frame's 4,096-entry GPU dynamic-light table per cell
+//!   within its reach.
 //! - **Switching.** A player switches its own view with [`crate::PlayerInput::toggle_view`]
 //!   (`V` and the right-stick click by default) unless its view is [`PlayerView::locked`]; the
 //!   game sets it with [`GameSession::set_view_mode`] either way.
