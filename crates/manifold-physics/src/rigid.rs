@@ -178,6 +178,43 @@ pub(crate) fn unfold_steps(world: &World, root: CellId, depth: u32) -> Vec<Unfol
     }
 }
 
+/// [`unfold_steps`] written into `out` (cleared first), so that a caller flooding round many
+/// cells in a row reuses one buffer: the same cells with the same transforms in the same order.
+/// The common two-step flood (at most 17 cells) finds repeats by a linear search instead of
+/// `unfold`'s hash set.
+pub(crate) fn unfold_steps_into(world: &World, root: CellId, depth: u32, out: &mut Vec<Unfolded>) {
+    const TWO_STEP_CELLS: usize = 17;
+    out.clear();
+    if depth > 2 {
+        out.extend(unfold_steps(world, root, depth));
+        return;
+    }
+    if (root as usize) >= world.len() {
+        return;
+    }
+    // `unfold(world, root, 2, 17, pass_sight)`, step for step.
+    out.push(Unfolded { cell: root, to_root: Xf::IDENTITY, depth: 0, parent: u32::MAX, via_edge: 0 });
+    let mut head = 0;
+    while head < out.len() && out.len() < TWO_STEP_CELLS {
+        let cur = out[head];
+        head += 1;
+        if cur.depth >= 2 {
+            continue;
+        }
+        for e in 0..4u8 {
+            let edge = &world.cell(cur.cell).edges[e as usize];
+            if !pass_sight(edge) || out.iter().any(|u| u.cell == edge.to) {
+                continue;
+            }
+            let to_root = xf_of(e, edge).inverse().then(&cur.to_root);
+            out.push(Unfolded { cell: edge.to, to_root, depth: cur.depth + 1, parent: head as u32 - 1, via_edge: e });
+            if out.len() >= TWO_STEP_CELLS {
+                break;
+            }
+        }
+    }
+}
+
 /// The unfolded appearance of `body`'s cell around the player, if it is within the steps that
 /// body can reach the player from.
 fn player_body_cell<'a>(unfolded: &'a [Unfolded], body: &RigidBody, radius: f32) -> Option<&'a Unfolded> {
@@ -1139,10 +1176,23 @@ impl PhysicsWorld {
         player_blast_hit(&unfolded, center_pos, radius, force, pose, z)
     }
 
-    /// Cast a 3D ray through portals against both world geometry (`march`) AND all rigid body hitboxes!
+    /// Cast a 3D ray through portals against both world geometry (`march`) and the rigid bodies
+    /// (debris and the bodies of actor `ignore_actor` excepted): the nearest hit within
+    /// `max_dist`, with `cell`, `pos`, `normal` and `dir` in the chart of the cell the hit point
+    /// is in.
     ///
-    /// Every body is looked at for each cell the ray walks; for many rays a frame over many
-    /// bodies, build a [`crate::BodyIndex`] once and call [`PhysicsWorld::cast_ray_with`].
+    /// A body is hit as its shape: a `Box` as its footprint turned with the body
+    /// (`half_extents[0]` along its yaw, `half_extents[1]` across) from `z` to
+    /// `z + 2 * half_extents[2]`, a `Cylinder` as a circle over its height and a `Sphere` as a
+    /// ball resting on `z` (sizes taken as their absolute value; a body with a non-finite place
+    /// or size is never hit). In each cell the ray walks, the bodies of the cells round it that
+    /// can reach into it are tested as well, unfolded into its chart through see-through edges as
+    /// the overlap queries do ([`PhysicsWorld::overlap_circle`]), so a body is hit where it
+    /// reaches over a cell edge or a turned, mirrored or lifted link. A ray that starts inside a
+    /// body hits it at distance 0.
+    ///
+    /// This builds a [`crate::BodyIndex`] for the one call (one sort of the body list); for many
+    /// rays a frame build it once and call [`PhysicsWorld::cast_ray_with`].
     pub fn cast_ray(
         &self,
         world: &World,
@@ -1155,8 +1205,8 @@ impl PhysicsWorld {
         self.cast_ray_indexed(None, world, start_cell, origin, dir, max_dist, ignore_actor)
     }
 
-    /// The walk behind [`PhysicsWorld::cast_ray`] and [`PhysicsWorld::cast_ray_with`]: with an
-    /// index only the bodies it lists for each cell are tested, in the same (ascending) order.
+    /// The walk behind [`PhysicsWorld::cast_ray`] and [`PhysicsWorld::cast_ray_with`]: the bodies
+    /// are found through `index` (`None`: one built for the call).
     #[allow(clippy::too_many_arguments, reason = "cast_ray's positional arguments plus the index")]
     pub(crate) fn cast_ray_indexed(
         &self,
@@ -1168,6 +1218,23 @@ impl PhysicsWorld {
         max_dist: f32,
         ignore_actor: Option<&str>,
     ) -> Option<PhysicsRayHit> {
+        self.cast_ray_walk(index, world, start_cell, origin, dir, max_dist, ignore_actor).map(|(hit, _)| hit)
+    }
+
+    /// [`PhysicsWorld::cast_ray_indexed`] that also gives, for a body hit, the map from the
+    /// struck body's own chart into the chart of the hit's cell (identity for a body of that
+    /// cell and for a world hit).
+    #[allow(clippy::too_many_arguments, reason = "cast_ray's positional arguments plus the index")]
+    fn cast_ray_walk(
+        &self,
+        index: Option<&crate::query::BodyIndex>,
+        world: &World,
+        start_cell: CellId,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        ignore_actor: Option<&str>,
+    ) -> Option<(PhysicsRayHit, Xf)> {
         let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
         if len < 1e-8 || (start_cell as usize) >= world.len() {
             return None;
@@ -1191,6 +1258,21 @@ impl PhysicsWorld {
             None
         };
         let mut best_t = best.as_ref().map(|h| h.dist).unwrap_or(max_dist);
+        // For a body hit: the struck body's chart -> the hit cell's chart.
+        let mut best_xf = Xf::IDENTITY;
+
+        let built;
+        let index = match index {
+            Some(index) => index,
+            None => {
+                built = crate::query::BodyIndex::build(&self.bodies);
+                &built
+            }
+        };
+        // Cells whose bodies can reach into a walked cell: as far as the widest indexed body
+        // reaches, and each body only as far as it reaches itself.
+        let around_steps = reach_steps(index.max_footprint());
+        let mut around: Vec<Unfolded> = Vec::new();
 
         let mut cell = start_cell;
         let mut o = origin;
@@ -1223,35 +1305,46 @@ impl PhysicsWorld {
             };
             let seg_limit = t_exit.min(best_t - t_total);
 
-            let listed = index.map(|ix| ix.keys_in(cell));
-            for k in 0..listed.map_or(self.bodies.len(), <[u64]>::len) {
-                let Some(b) = self.bodies.get(listed.map_or(k, |keys| crate::query::BodyIndex::body_of(keys[k])))
-                else {
-                    continue;
-                };
-                if b.pose.cell != cell || b.is_debris {
-                    continue;
-                }
-                if let Some(ign) = ignore_actor
-                    && b.actor_id.as_deref() == Some(ign)
-                {
-                    continue;
-                }
-                if let Some((ht, hn)) = ray_body_intersect(o, rd, b, seg_limit) {
-                    let abs_t = t_total + ht;
-                    if abs_t < best_t {
-                        best_t = abs_t;
-                        best = Some(PhysicsRayHit {
-                            cell,
-                            pos: [o[0] + rd[0] * ht, o[1] + rd[1] * ht, o[2] + rd[2] * ht],
-                            normal: hn,
-                            dist: abs_t,
-                            surf: Surf::Prop,
-                            body_id: Some(b.id),
-                            actor_id: b.actor_id.clone(),
-                            mirrored,
-                            dir: rd,
-                        });
+            // Only the part of the ray inside this cell is tested here (up to `seg_limit`), so
+            // what lies beyond the cell's edges in this chart never counts: the walk meets it in
+            // the next cell, in that cell's chart.
+            if !index.is_empty() {
+                unfold_steps_into(world, cell, around_steps, &mut around);
+            }
+            for u in &around {
+                for &key in index.keys_in(u.cell) {
+                    let Some(b) = self.bodies.get(crate::query::BodyIndex::body_of(key)) else {
+                        continue;
+                    };
+                    // A stale index: the body left the cell it was listed under.
+                    if b.pose.cell != u.cell || b.is_debris {
+                        continue;
+                    }
+                    if u.depth > reach_steps(player_body_reach(&b.shape, 0.0)) {
+                        continue;
+                    }
+                    if let Some(ign) = ignore_actor
+                        && b.actor_id.as_deref() == Some(ign)
+                    {
+                        continue;
+                    }
+                    if let Some((ht, hn)) = ray_body_intersect(o, rd, b, &u.to_root, seg_limit) {
+                        let abs_t = t_total + ht;
+                        if abs_t < best_t {
+                            best_t = abs_t;
+                            best_xf = u.to_root;
+                            best = Some(PhysicsRayHit {
+                                cell,
+                                pos: [o[0] + rd[0] * ht, o[1] + rd[1] * ht, o[2] + rd[2] * ht],
+                                normal: hn,
+                                dist: abs_t,
+                                surf: Surf::Prop,
+                                body_id: Some(b.id),
+                                actor_id: b.actor_id.clone(),
+                                mirrored,
+                                dir: rd,
+                            });
+                        }
                     }
                 }
             }
@@ -1274,7 +1367,10 @@ impl PhysicsWorld {
             cell = edge.to;
         }
 
-        best
+        best.map(|hit| {
+            let xf = if hit.body_id.is_some() { best_xf } else { Xf::IDENTITY };
+            (hit, xf)
+        })
     }
 
     /// Advance all dynamic rigid bodies, force fields, 3D stacking & cross-portal collisions,
@@ -1497,7 +1593,7 @@ impl PhysicsWorld {
                 }
             }
 
-            let ray_hit = self.cast_ray_indexed(
+            let walked = self.cast_ray_walk(
                 shot_index.as_ref(),
                 world,
                 proj.pose.cell,
@@ -1506,6 +1602,10 @@ impl PhysicsWorld {
                 step_len + proj.radius,
                 ignore,
             );
+            // The struck body's chart -> the hit cell's chart (a body can be hit where it
+            // reaches over an edge into the cell the bolt is in).
+            let body_to_hit = walked.as_ref().map_or(Xf::IDENTITY, |(_, xf)| *xf);
+            let ray_hit = walked.map(|(hit, _)| hit);
 
             if let Some((pi, frac, ppos)) = player_hit
                 && ray_hit.as_ref().is_none_or(|h| frac * step_len <= h.dist)
@@ -1524,11 +1624,10 @@ impl PhysicsWorld {
             if let Some(hit) = ray_hit {
                 if let Some(bid) = hit.body_id {
                     let im_scale = 0.45 * (proj.damage / 25.0).clamp(0.4, 3.0);
-                    // `hit.dir` is the bolt's direction in the struck body's own chart.
-                    self.apply_impulse(
-                        bid,
-                        [hit.dir[0] * im_scale, hit.dir[1] * im_scale, hit.dir[2] * im_scale + 0.15],
-                    );
+                    // `hit.dir` is the bolt's direction in the hit cell's chart: carried into the
+                    // struck body's own chart.
+                    let push = body_to_hit.inverse().dir3(hit.dir);
+                    self.apply_impulse(bid, [push[0] * im_scale, push[1] * im_scale, push[2] * im_scale + 0.15]);
                     events.push(PhysicsEvent::ProjectileHitBody {
                         projectile_id: proj.id,
                         owner_id: proj.owner_id.clone(),
@@ -2111,40 +2210,153 @@ fn resolve_body_portal_crossings(world: &World, body: &mut RigidBody, events: &m
     }
 }
 
-fn ray_body_intersect(o: [f32; 3], d: [f32; 3], b: &RigidBody, t_max: f32) -> Option<(f32, [f32; 3])> {
-    let rad = b.shape.radius_xy();
-    let h = b.shape.height();
-    let lo = [b.pose.x - rad, b.pose.y - rad, b.z];
-    let hi = [b.pose.x + rad, b.pose.y + rad, b.z + h];
-
-    let mut t_near = f32::NEG_INFINITY;
-    let mut t_far = f32::INFINITY;
-    let mut axis = 0usize;
-    for i in 0..3 {
-        if d[i].abs() < 1e-9 {
-            if o[i] < lo[i] || o[i] > hi[i] {
-                return None;
-            }
-        } else {
-            let inv = 1.0 / d[i];
-            let (mut t1, mut t2) = ((lo[i] - o[i]) * inv, (hi[i] - o[i]) * inv);
-            if t1 > t2 {
-                std::mem::swap(&mut t1, &mut t2);
-            }
-            if t1 > t_near {
-                t_near = t1;
-                axis = i;
-            }
-            t_far = t_far.min(t2);
-        }
-    }
-    if t_near > t_far || t_far < 0.0 || t_near >= t_max {
+/// Where the ray `o + t * d` (`d` a unit vector; both in the chart of the cell the ray walks)
+/// first meets body `b`, for `t < t_max`: the distance and the unit outward normal there, in that
+/// chart. `to_chart` maps the body's own chart into it (identity for a body of that cell). A
+/// `Box` is its footprint turned with the body from `z` to `z + 2 * half_extents[2]`, a
+/// `Cylinder` a circle over its height, a `Sphere` a ball resting on `z`; sizes count as their
+/// absolute value, and a non-finite place or size is never hit. A ray that starts inside the body
+/// hits it at 0, with the normal of the face it went in by behind its start.
+fn ray_body_intersect(o: [f32; 3], d: [f32; 3], b: &RigidBody, to_chart: &Xf, t_max: f32) -> Option<(f32, [f32; 3])> {
+    let c = to_chart.point([b.pose.x, b.pose.y]);
+    let bottom = b.z + to_chart.dz;
+    let sizes = match b.shape {
+        ColliderShape::Box { half_extents } => half_extents,
+        ColliderShape::Cylinder { radius, height } => [radius, height, 0.0],
+        ColliderShape::Sphere { radius } => [radius, 0.0, 0.0],
+    };
+    let finite = |v: &[f32]| v.iter().all(|x| x.is_finite());
+    if !(finite(&o) && finite(&d) && finite(&c) && bottom.is_finite() && finite(&sizes)) {
         return None;
     }
-    let t = t_near.max(0.0);
-    let mut n = [0.0; 3];
-    n[axis] = if d[axis] > 0.0 { -1.0 } else { 1.0 };
-    Some((t, n))
+    let wide = |v: [f32; 3]| [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])];
+    // The start relative to the centre of the body's foot, in f64 so that no size from user data
+    // overflows.
+    let p = [
+        f64::from(o[0]) - f64::from(c[0]),
+        f64::from(o[1]) - f64::from(c[1]),
+        f64::from(o[2]) - f64::from(bottom),
+    ];
+    let d = wide(d);
+    // Most bodies a walk looks at are nowhere near the ray: rule them out by the circle round
+    // the footprint and the height span before the exact test.
+    let (reach, height) = match b.shape {
+        ColliderShape::Box { half_extents: h } => (f64::from(h[0]).hypot(f64::from(h[1])), 2.0 * f64::from(h[2]).abs()),
+        ColliderShape::Cylinder { radius, height } => (f64::from(radius).abs(), f64::from(height).abs()),
+        ColliderShape::Sphere { radius } => (f64::from(radius).abs(), 2.0 * f64::from(radius).abs()),
+    };
+    let t_end = f64::from(t_max).max(0.0);
+    let flat = d[0] * d[0] + d[1] * d[1];
+    let t_close = if flat > 1e-24 { (-(p[0] * d[0] + p[1] * d[1]) / flat).clamp(0.0, t_end) } else { 0.0 };
+    let margin = 1e-9 * (1.0 + reach);
+    if (p[0] + d[0] * t_close).hypot(p[1] + d[1] * t_close) > reach + margin {
+        return None;
+    }
+    let z_end = if d[2] == 0.0 { p[2] } else { p[2] + d[2] * t_end };
+    if p[2].max(z_end) < -margin || p[2].min(z_end) > height + margin {
+        return None;
+    }
+    let (near, far, n) = match b.shape {
+        ColliderShape::Box { half_extents } => {
+            // The body's heading carried into this chart (a mirror flips only the side axis,
+            // which a box does not tell apart).
+            let (sy, cy) = f64::from(b.pose.yaw).sin_cos();
+            let m = to_chart.m.map(|row| row.map(f64::from));
+            let (co, s) = (m[0][0] * cy + m[0][1] * sy, m[1][0] * cy + m[1][1] * sy);
+            if !(co.is_finite() && s.is_finite()) {
+                return None;
+            }
+            // Into the box frame (turned by -yaw).
+            let into = |v: [f64; 3]| [v[0] * co + v[1] * s, -v[0] * s + v[1] * co, v[2]];
+            let h = wide(half_extents).map(f64::abs);
+            let (near, far, axis) = slab_span(into(p), into(d), [-h[0], -h[1], 0.0], [h[0], h[1], 2.0 * h[2]])?;
+            let sign = if into(d)[axis] > 0.0 { -1.0 } else { 1.0 };
+            // The face's normal, back by +yaw.
+            let n = match axis {
+                0 => [co * sign, s * sign, 0.0],
+                1 => [-s * sign, co * sign, 0.0],
+                _ => [0.0, 0.0, sign],
+            };
+            (near, far, n)
+        }
+        ColliderShape::Cylinder { radius, height } => {
+            let r = f64::from(radius).abs();
+            let side = quadratic_span([p[0], p[1], 0.0], [d[0], d[1], 0.0], r)?;
+            let up = axis_span(p[2], d[2], 0.0, f64::from(height).abs())?;
+            let (near, far) = (side.0.max(up.0), side.1.min(up.1));
+            let n = if up.0 > side.0 {
+                [0.0, 0.0, if d[2] > 0.0 { -1.0 } else { 1.0 }]
+            } else {
+                unit_or([p[0] + d[0] * near, p[1] + d[1] * near, 0.0], [-d[0], -d[1], 0.0])
+            };
+            (near, far, n)
+        }
+        ColliderShape::Sphere { radius } => {
+            let r = f64::from(radius).abs();
+            let q = [p[0], p[1], p[2] - r];
+            let (near, far) = quadratic_span(q, d, r)?;
+            (near, far, unit_or([q[0] + d[0] * near, q[1] + d[1] * near, q[2] + d[2] * near], [-d[0], -d[1], -d[2]]))
+        }
+    };
+    if near > far || far < 0.0 || near >= f64::from(t_max) {
+        return None;
+    }
+    Some((near.max(0.0) as f32, n.map(|v| v as f32)))
+}
+
+/// The `t` span over which `o + t * d` is between `lo` and `hi` along one axis; a ray that does
+/// not move along it is wholly in (an unbounded span) or wholly out (`None`).
+fn axis_span(o: f64, d: f64, lo: f64, hi: f64) -> Option<(f64, f64)> {
+    if d.abs() < 1e-12 {
+        return (o >= lo && o <= hi).then_some((f64::NEG_INFINITY, f64::INFINITY));
+    }
+    let (a, b) = ((lo - o) / d, (hi - o) / d);
+    Some(if a <= b { (a, b) } else { (b, a) })
+}
+
+/// The `t` span over which `o + t * d` is inside the box `lo..hi`, and the axis whose faces it
+/// crosses last on the way in; `None` when it misses.
+fn slab_span(o: [f64; 3], d: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> Option<(f64, f64, usize)> {
+    let (mut near, mut far, mut axis) = (f64::NEG_INFINITY, f64::INFINITY, 2usize);
+    for i in 0..3 {
+        let (t1, t2) = axis_span(o[i], d[i], lo[i], hi[i])?;
+        if t1 > near {
+            near = t1;
+            axis = i;
+        }
+        far = far.min(t2);
+    }
+    (near <= far).then_some((near, far, axis))
+}
+
+/// The `t` span over which `p + t * d` is within `r` of the origin (`p` relative to the centre;
+/// a zero component of `d` and `p` drops that axis, so a circle is a sphere with no z). A ray
+/// with no length in the tested axes is wholly in or wholly out.
+fn quadratic_span(p: [f64; 3], d: [f64; 3], r: f64) -> Option<(f64, f64)> {
+    let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    let (a, half_b, c) = (dot(d, d), dot(p, d), dot(p, p) - r * r);
+    if a < 1e-12 {
+        return (c <= 0.0).then_some((f64::NEG_INFINITY, f64::INFINITY));
+    }
+    let disc = half_b * half_b - a * c;
+    if disc < 0.0 {
+        return None;
+    }
+    let root = disc.sqrt();
+    Some(((-half_b - root) / a, (-half_b + root) / a))
+}
+
+/// `v` scaled to unit length, or `fallback` (also scaled) when `v` has none.
+fn unit_or(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let len = |u: [f64; 3]| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+    let (l, lf) = (len(v), len(fallback));
+    if l > 1e-12 {
+        v.map(|x| x / l)
+    } else if lf > 1e-12 {
+        fallback.map(|x| x / lf)
+    } else {
+        [0.0, 0.0, 1.0]
+    }
 }
 
 /// The player part of a radial explosion over the blast's `unfolded` neighbourhood.
@@ -2272,6 +2484,34 @@ mod tests {
         let unfolded = unfold_player_bodies(&world, root, &[small], BODY_R);
         assert!(unfolded.iter().all(|u| u.depth <= 2));
         assert_eq!(unfolded.len(), 17, "every cell two portal steps can reach");
+
+        // The buffer-reusing flood the ray walk uses lists the same cells the same way.
+        let mut out = Vec::new();
+        for cell in 0..world.len() as CellId {
+            for depth in [0, 2, 3] {
+                unfold_steps_into(&world, cell, depth, &mut out);
+                assert_eq!(out, unfold_steps(&world, cell, depth), "cell {cell} depth {depth}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_reusing_flood_matches_unfold_steps_through_portals() {
+        // A corridor whose two ends are glued together turned and mirrored, and a cell glued
+        // to itself: cells come round to the root by more than one way.
+        let mut b = WorldBuilder::new();
+        let hall = b.euclidean_room(3, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
+        b.link_ex(hall.at(2, 0), 0, hall.at(0, 0), 1, EdgeKind::Open, true, 0.3);
+        let solo = b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0);
+        b.link_ex(solo, 1, solo, 3, EdgeKind::Open, false, 0.0);
+        let world = b.finish(LevelMeta { spawn: Pose::new(hall.base, 0.5, 0.5, 0.0), ..LevelMeta::default() });
+        let mut out = vec![Unfolded { cell: 99, to_root: Xf::IDENTITY, depth: 7, parent: 0, via_edge: 1 }];
+        for cell in 0..world.len() as CellId + 1 {
+            for depth in [1, 2, 4] {
+                unfold_steps_into(&world, cell, depth, &mut out);
+                assert_eq!(out, unfold_steps(&world, cell, depth), "cell {cell} depth {depth}");
+            }
+        }
     }
 
     #[test]

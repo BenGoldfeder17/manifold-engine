@@ -1,7 +1,7 @@
 //! Spatial queries over the rigid bodies of a [`PhysicsWorld`], for game code: which bodies does
 //! a circle or a turned box overlap (zombies, building-placement checks, melee sweeps), how far
-//! to push a circle out of them, and ray casts that look only at the bodies of the cells the ray
-//! walks.
+//! to push a circle out of them, and ray casts ([`PhysicsWorld::cast_ray_with`]: arrows, melee
+//! rays) that look only at the bodies that reach into the cells the ray walks.
 //!
 //! A game registers its obstacles as bodies ([`RigidBody::static_hitbox`] costs nothing in the
 //! solver; `tag` labels them, `blocks_player = false` lets the player through) and asks here,
@@ -12,9 +12,10 @@
 //! cell over is met across a plain, turned, mirrored or lifted link alike.
 //!
 //! Limits: a body is found from at most [`MAX_PLAYER_BODY_STEPS`] portal steps of its centre's
-//! cell; spheres and cylinders are circles and boxes are their turned footprint (heights are
-//! compared only through [`OverlapQuery::z_range`]); rays hit a body inside its own cell only
-//! and as an axis-aligned square of its larger half size, as [`PhysicsWorld::cast_ray`] does.
+//! cell; in the overlap queries spheres and cylinders are circles and boxes are their turned
+//! footprint (heights are compared only through [`OverlapQuery::z_range`]). Rays test the
+//! shapes in 3D, as [`PhysicsWorld::cast_ray`] does: a box is its turned footprint from `z` to its
+//! top, a cylinder a circle over its height, a sphere a ball; colliders are never tilted.
 
 use crate::broadphase::CellBuckets;
 use crate::rigid::{
@@ -66,6 +67,11 @@ impl BodyIndex {
 
     pub(crate) fn keys_in(&self, cell: CellId) -> &[u64] {
         self.buckets.keys_in(cell)
+    }
+
+    /// Largest footprint reach of an indexed body (see the field).
+    pub(crate) fn max_footprint(&self) -> f32 {
+        self.max_footprint
     }
 
     pub(crate) fn body_of(key: u64) -> usize {
@@ -519,9 +525,11 @@ impl PhysicsWorld {
         }
     }
 
-    /// [`PhysicsWorld::cast_ray`] that tests, in each cell the ray walks, only the bodies
-    /// `index` lists for that cell instead of every body: the same hits for an index that is up
-    /// to date.
+    /// [`PhysicsWorld::cast_ray`] over an index built earlier (see [`BodyIndex`] for when it
+    /// goes stale): the same hits for an index that is up to date. For arrows, melee rays and
+    /// line-of-fire checks against the bodies a game registered: a box is hit as its turned
+    /// footprint, a cylinder as a circle, a sphere as a ball, and a body is hit wherever it
+    /// reaches, also over a cell edge or a portal into a cell the ray walks.
     #[allow(clippy::too_many_arguments, reason = "cast_ray's positional arguments plus the index")]
     pub fn cast_ray_with(
         &self,
