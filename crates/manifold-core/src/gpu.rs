@@ -32,7 +32,9 @@ pub struct GpuCell {
     /// noise as `round(noise * 63)`, bits 16-23 sharpness as `round(sharpness * 255)`, bits
     /// 24-31 layer 1's material; `y` the four corner weights of layer 0 (corner `k` in byte
     /// `k`); `z` those of layer 1, or its line word ([`crate::splat::unpack_line_t`]). `w` is
-    /// the UV origin as above.
+    /// the UV origin as above, except that bits 24-31 hold the splat's height-blend strength as
+    /// `round(height_blend * 255)` ([`crate::world::FloorSplat::height_blend`]; zero without
+    /// height blending).
     pub floor_blend: [u32; 4],
     /// The cell's [`crate::world::WaterSurface`] (all zero without one or with one that fails its
     /// check): `x`, `y`, `z` the `f32` bits of the plane's `z`, `gx`, `gy`; `w` bits 0-7 the
@@ -120,7 +122,7 @@ pub fn pack_cell(world: &World, bake: &LightBake, id: CellId) -> GpuCell {
         g.light_src[k] = pack_light_src(l.src, profile);
     }
     g.floor_blend[..3].copy_from_slice(&crate::splat::floor_words(c));
-    g.floor_blend[3] = pack_uv_origin(&c.uv_origin);
+    g.floor_blend[3] = crate::splat::floor_word_w(c);
     if let Some(w) = c.water.filter(|w| w.check().is_ok()) {
         g.water = w.pack();
     }

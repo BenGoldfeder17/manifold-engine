@@ -552,8 +552,9 @@ impl WorldBuilder {
     /// with the same line and width, and next to a line layer (a road's edge or a strip from
     /// [`Self::paint_floor_strip`]) `mat` takes the one corner layer, under the line. A cell whose
     /// `floor_mat` is already `mat` and that has no splat is left as it is. New splats take the
-    /// default border ([`crate::world::FloorSplat::DEFAULT_SHARPNESS`], `DEFAULT_NOISE`); change
-    /// it on `cell_mut(id).floor_splat`.
+    /// default border ([`crate::world::FloorSplat::DEFAULT_SHARPNESS`], `DEFAULT_NOISE`) and no
+    /// height blending; change the border on `cell_mut(id).floor_splat` and add height blending
+    /// over the patch with [`Self::set_floor_height_blend`] (repainting keeps both).
     ///
     /// Returns the number of cells changed. Error (changing nothing) for a wrong length, a weight
     /// that is not finite or outside `0..=1`, or a patch that reaches past the builder. Only the

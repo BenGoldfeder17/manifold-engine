@@ -351,11 +351,24 @@ struct FloorLayers {
 
 const SPLAT_SEED_A: u32 = 0x53504Cu;
 const SPLAT_SEED_B: u32 = 0x53504Du;
+// Material m's height uses seeds SPLAT_HEIGHT_SEED + 2 m and the next one.
+const SPLAT_HEIGHT_SEED: u32 = 0x484700u;
+
+// Procedural height (0..1) of floor material m at texture-space point w (cells), which
+// height-based splat blending compares (`FloorSplat::height_blend`): two octaves of value noise
+// (lattice 0.25 and 0.0625 cells) seeded by the material id. CPU twin:
+// manifold_core::splat::floor_material_height.
+fn floor_mat_height(m: u32, w: vec2<f32>) -> f32 {
+  let seed = SPLAT_HEIGHT_SEED + 2u * m;
+  return 0.65 * world_vnoise(w, 0.25, seed) + 0.35 * world_vnoise(w, 0.0625, seed + 1u);
+}
 
 // Weight of one splat layer: its corner weights (word: SE, NE, NW, SW in bytes 0..3) mixed
-// bilinearly, moved by a noise on texture-space coordinates (none at weights 0 and 1, so cells
-// meet wholly painted and unpainted neighbours exactly) and sharpened around one half.
-fn splat_layer_t(c: Cell, word: u32, p: vec2<f32>, seed: u32) -> f32 {
+// bilinearly, moved by a noise on texture-space coordinates and by dh (height-blend strength
+// times the height of the layer's material less the height under it; 0 = no height blending),
+// neither of which moves weights 0 and 1, so cells meet wholly painted and unpainted
+// neighbours exactly, and sharpened around one half.
+fn splat_layer_t(c: Cell, word: u32, p: vec2<f32>, seed: u32, dh: f32) -> f32 {
   if (word == 0u) { return 0.0; }
   let b = vec4<f32>(f32(word & 0xFFu), f32((word >> 8u) & 0xFFu), f32((word >> 16u) & 0xFFu), f32(word >> 24u)) / 255.0;
   let q = clamp(p, vec2<f32>(0.0), vec2<f32>(1.0));
@@ -365,7 +378,8 @@ fn splat_layer_t(c: Cell, word: u32, p: vec2<f32>, seed: u32) -> f32 {
   let h = max(0.5 * (1.0 - f32((x >> 16u) & 0xFFu) / 255.0), 0.002);
   let wuv = cell_world_uv(c, p);
   let nz = 0.5 * world_vnoise(wuv, 0.5, seed) + 0.5 * world_vnoise(wuv, 0.125, seed ^ 0x9E37u);
-  let a2 = a + (nz - 0.5) * noise * 4.0 * a * (1.0 - a);
+  var a2 = a + (nz - 0.5) * noise * 4.0 * a * (1.0 - a);
+  if (dh != 0.0) { a2 = a2 + dh * 8.0 * a * (1.0 - a); }
   return smoothstep(0.5 - h, 0.5 + h, a2);
 }
 
@@ -387,15 +401,31 @@ fn cell_floor_layers(c: Cell, p: vec2<f32>) -> FloorLayers {
   o.mats = vec3<u32>(cell_floor_mat(c));
   o.w = vec3<f32>(1.0, 0.0, 0.0);
   if (cell_floor_splat_on(c)) {
-    let ta = splat_layer_t(c, c.floor_blend.y, p, SPLAT_SEED_A);
+    o.mats = vec3<u32>(cell_floor_mat(c), c.floor_blend.x & 0xFFu, c.floor_blend.x >> 24u);
+    // Height-based blending: each corner layer's weight moves by how much higher its material
+    // stands than what lies under it (floor_mat for layer 0, floor_mat and layer 0 mixed for
+    // layer 1). Skipped, and the heights not evaluated, at strength 0.
+    let hs = cell_splat_height_blend(c);
+    var wuv = vec2<f32>(0.0);
+    var h_base = 0.0;
+    var h_a = 0.0;
+    var dha = 0.0;
+    if (hs > 0.0) {
+      wuv = cell_world_uv(c, p);
+      h_base = floor_mat_height(o.mats.x, wuv);
+      h_a = floor_mat_height(o.mats.y, wuv);
+      dha = hs * (h_a - h_base);
+    }
+    let ta = splat_layer_t(c, c.floor_blend.y, p, SPLAT_SEED_A, dha);
     // Bit 8 of x: layer 1 is corner weights (set) or a line layer (clear).
     var tb: f32;
     if ((c.floor_blend.x & 0x100u) != 0u) {
-      tb = splat_layer_t(c, c.floor_blend.z, p, SPLAT_SEED_B);
+      var dhb = 0.0;
+      if (hs > 0.0) { dhb = hs * (floor_mat_height(o.mats.z, wuv) - (h_base * (1.0 - ta) + h_a * ta)); }
+      tb = splat_layer_t(c, c.floor_blend.z, p, SPLAT_SEED_B, dhb);
     } else {
       tb = splat_line_t(c.floor_blend.z, p);
     }
-    o.mats = vec3<u32>(cell_floor_mat(c), c.floor_blend.x & 0xFFu, c.floor_blend.x >> 24u);
     o.w = vec3<f32>((1.0 - ta) * (1.0 - tb), ta * (1.0 - tb), tb);
   } else if (cell_floor_blend_on(c)) {
     let t = cell_floor_blend_t(c, p);

@@ -318,6 +318,8 @@ fn sprite_tint(s: Sprite) -> vec3<f32> {
 fn plane_at(pl: vec4<f32>, p: vec2<f32>) -> f32 { return pl.x + pl.y * (p.x - 0.5) + pl.z * (p.y - 0.5); }
 // A floor splat (bit 9, `FloorSplat`) uses the same words in another layout: no line blend then.
 fn cell_floor_splat_on(c: Cell) -> bool { return (c.floor_blend.x & 0x200u) != 0u; }
+// Height-blend strength of a floor splat (`FloorSplat::height_blend`, bits 24-31 of w; 0 = none).
+fn cell_splat_height_blend(c: Cell) -> f32 { return f32(c.floor_blend.w >> 24u) / 255.0; }
 fn cell_floor_blend_on(c: Cell) -> bool { return (c.floor_blend.x & 0x300u) == 0x100u; }
 fn cell_floor_blend_mat(c: Cell) -> u32 { return c.floor_blend.x & 0xFFu; }
 // Blend weight of the second floor material at cell-local p: 0 = floor_mat, 1 = blend mat.
