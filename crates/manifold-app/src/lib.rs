@@ -2124,6 +2124,17 @@ fn redraw_schedule(policy: RedrawPolicy, last_redraw: Instant, now: Instant) -> 
 /// finished session (the pause menu that focus loss opens) but not one that is still `Playing`
 /// (focus was lost while a dialogue kept the menu shut), so the world does not go on in slow
 /// motion in the background. Paused windows draw no frames.
+/// The window loop's per-frame hand-off to the audio engine: the luminaire hum gain (the
+/// session's `ambient_hum_gain()`, from `session.audio.ambient_hum`; applied on every frame,
+/// stepped or not, also while paused) and, when the game stepped, the frame's sound cues and
+/// threat level.
+fn apply_frame_audio(audio: &AudioEngine, hum: f32, step_out: Option<&SessionStepOut>) {
+    audio.set_ambient_hum(hum);
+    if let Some(step_out) = step_out {
+        audio.submit_frame(&step_out.sound_cues, hum, step_out.threat_level);
+    }
+}
+
 fn frame_ticks_game(policy: RedrawPolicy, status: GameStatus) -> bool {
     match policy {
         RedrawPolicy::Continuous => true,
@@ -3115,11 +3126,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
 
                 // The luminaire hum is the session's choice (`session.audio.ambient_hum`, off by
                 // default), applied on every frame, stepped or not.
-                let hum = self.game.session().ambient_hum_gain();
-                self.audio.set_ambient_hum(hum);
-                if let Some(step_out) = &step_out {
-                    self.audio.submit_frame(&step_out.sound_cues, hum, step_out.threat_level);
-                }
+                apply_frame_audio(&self.audio, self.game.session().ambient_hum_gain(), step_out.as_ref());
                 let dirty_cells = step_out.as_ref().map_or(&[][..], |s| s.dirty_cells.as_slice());
 
                 let ui_ctx = self.build_ui_context();
@@ -3852,5 +3859,49 @@ mod tests {
         assert_eq!(stats.visual_build_secs.len(), stats.frames as usize);
         assert!(stats.median_tick_ms() >= 0.0 && stats.p90_tick_ms() >= stats.median_tick_ms());
         assert!(stats.median_visual_ms() >= 0.0 && stats.p90_visual_ms() >= stats.median_visual_ms());
+    }
+
+    /// Issue #164: the luminaire hum follows `session.audio.ambient_hum` on every frame the window
+    /// loop hands to the audio engine (here with no stepped frame, as while paused), with no
+    /// window and no audio device.
+    #[test]
+    fn issue_164_the_frame_hand_off_sets_the_hum_from_the_session() {
+        use manifold_assets::AssetRegistry;
+        use manifold_core::builder::WorldBuilder;
+        use manifold_core::consts::mat;
+        use manifold_core::world::{LevelMeta, Pose};
+        use manifold_gameplay::{AMBIENT_HUM_INDOOR, AMBIENT_HUM_SKY, AmbientHum, GameSession};
+
+        let session_with_sky = |sky: bool| {
+            let mut b = WorldBuilder::new();
+            let r = b.euclidean_room(3, 3, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::CEIL_TILE, false, 0);
+            let mut world = b.finish(LevelMeta { spawn: Pose::new(r.at(1, 1), 0.5, 0.5, 0.0), ..LevelMeta::default() });
+            world.meta.sky.enabled = sky;
+            GameSession::new(world, AssetRegistry::builtin_starter(), PostProfile::CleanModern)
+        };
+        let engine = AudioEngine::silent();
+        let hum_after = |session: &GameSession| {
+            apply_frame_audio(&engine, session.ambient_hum_gain(), None);
+            engine.with_center(|ac| ac.ambient_hum_gain).expect("the audio centre")
+        };
+
+        let mut indoor = session_with_sky(false);
+        assert_eq!(indoor.audio.ambient_hum, AmbientHum::Off, "off by default");
+        assert_eq!(hum_after(&indoor), 0.0);
+        indoor.audio.ambient_hum = AmbientHum::Auto;
+        assert_eq!(hum_after(&indoor), AMBIENT_HUM_INDOOR);
+        assert_eq!(AMBIENT_HUM_INDOOR, 0.045);
+        let mut outdoor = session_with_sky(true);
+        outdoor.audio.ambient_hum = AmbientHum::Auto;
+        assert_eq!(hum_after(&outdoor), AMBIENT_HUM_SKY);
+        assert_eq!(AMBIENT_HUM_SKY, 0.012);
+
+        for (level, want) in [(0.1, 0.1), (0.5, 0.2), (-1.0, 0.0), (f32::NAN, 0.0)] {
+            indoor.audio.ambient_hum = AmbientHum::Level(level);
+            assert_eq!(hum_after(&indoor), want, "Level({level})");
+        }
+        // Back to off: the next frame silences it again.
+        indoor.audio.ambient_hum = AmbientHum::Off;
+        assert_eq!(hum_after(&indoor), 0.0);
     }
 }
