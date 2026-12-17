@@ -7,9 +7,9 @@
 use manifold_assets::gltf_import::load_gltf_bytes;
 use manifold_assets::starter::MeshPlacement;
 use manifold_assets::{
-    AssetRegistry, CoordSpace, LINE_DEFAULT_MAX_WIDTH, LINE_PROXY_FIT, LineBuilder, MeshAsset, MeshImportOptions,
-    MeshNode, MeshOrigin, MeshRecipe, NO_MESH_TEX, TRI_FLAG_DOUBLE_SIDED, TRI_FLAG_HASHED_ALPHA, TRI_FLAG_LINE,
-    cpu_ray_mesh_in_cell, line_segment,
+    AssetRegistry, CoordSpace, INST_FLAG_SAMPLED_EMITTER, LINE_DEFAULT_MAX_WIDTH, LINE_PROXY_FIT, LineBuilder,
+    MeshAsset, MeshImportOptions, MeshNode, MeshOrigin, MeshRecipe, NO_MESH_TEX, TRI_FLAG_DOUBLE_SIDED,
+    TRI_FLAG_HASHED_ALPHA, TRI_FLAG_LINE, cpu_ray_mesh_in_cell, line_segment,
 };
 use manifold_core::WorldBuilder;
 use manifold_core::consts::{CEIL, mat};
@@ -108,6 +108,32 @@ fn a_glowing_line_is_not_extracted_as_an_area_light() {
     let placements =
         [MeshPlacement { mesh_id: "neon", pose: Pose::new(room.at(0, 0), 0.0, 0.0, 0.0), ..Default::default() }];
     assert!(reg.build_gpu_frame(&world, &placements).emissive_lights.is_empty());
+}
+
+#[test]
+fn a_glowing_lines_placement_opt_out_still_drops_its_glow_from_bounce_light() {
+    // A glowing line gives no area light, so by default its instance keeps its glow on bounce,
+    // rough-reflection and probe hits (no `INST_FLAG_SAMPLED_EMITTER`). `emits_light: false` on the
+    // placement promises the glow lights nothing, so the instance is flagged.
+    let mut b = WorldBuilder::new();
+    let room = b.euclidean_room(1, 1, 0.0, CEIL, mat::CONCRETE, mat::PLASTER, mat::CEIL_TILE, false, 0);
+    let world = b.finish(LevelMeta::default());
+    let mut reg = AssetRegistry::empty();
+    reg.add_mesh(line_mesh("neon", 1.0, 4.0), false).unwrap();
+    let flagged = |emits_light: bool| {
+        let placements = [MeshPlacement {
+            mesh_id: "neon",
+            pose: Pose::new(room.at(0, 0), 0.0, 0.0, 0.0),
+            emits_light,
+            ..Default::default()
+        }];
+        let frame = reg.build_gpu_frame(&world, &placements);
+        assert!(frame.emissive_lights.is_empty(), "a line is never an area light");
+        assert!(!frame.instances.is_empty());
+        frame.instances.iter().all(|i| (i.meta[2] & INST_FLAG_SAMPLED_EMITTER) != 0)
+    };
+    assert!(!flagged(true), "a lit line keeps its glow in bounce light");
+    assert!(flagged(false), "an opted-out line glows only to the camera and in sharp reflections");
 }
 
 #[test]
