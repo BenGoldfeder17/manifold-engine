@@ -354,3 +354,62 @@ fn a_mirroring_transform_keeps_each_corner_colour_with_its_corner() {
     let n = corner(idx[0]).normal;
     assert!(face[0] * n[0] + face[1] * n[1] + face[2] * n[2] > 0.0, "face {face:?} against normal {n:?}");
 }
+
+/// One `add_tri_colors` call turns the part to vertex colours; a triangle built from shared
+/// vertices (`add_vertex` + `add_indexed_tri`) in the same part is still drawn in its own colour,
+/// as the `add_vertex` rustdoc says, whatever colour its vertices hold.
+#[test]
+fn an_indexed_triangle_keeps_its_colour_in_a_part_with_vertex_colours() {
+    let mut pb = PartBuilder::new(0);
+    let ids: Vec<u32> = QUAD.iter().zip(UVS).map(|(p, uv)| pb.add_vertex(*p, [0.0, -1.0, 0.0], uv, [1.0; 4])).collect();
+    pb.add_indexed_tri([ids[0], ids[1], ids[2]], RED, 0.5, 0.0).unwrap();
+    pb.add_indexed_tri([ids[0], ids[2], ids[3]], RED, 0.5, 0.0).unwrap();
+    pb.add_quad_colors(
+        [[2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [3.0, 0.0, 1.0], [2.0, 0.0, 1.0]],
+        UVS,
+        [0.0, -1.0, 0.0],
+        [RED, GREEN, BLUE, GREY],
+        0.5,
+        0.0,
+    );
+    let part = pb.finish();
+    assert!(part.surface.vertex_colors);
+    for tri in &part.tris[..2] {
+        for i in tri.indices {
+            assert_eq!(part.vertices[i as usize].color, RED, "the triangle's colour, not the vertex's white");
+        }
+    }
+    // The gradient triangles keep theirs.
+    assert_eq!(part.vertices[part.tris[2].indices[1] as usize].color, GREEN);
+
+    let mesh = MeshAsset::finish_full_with_options(
+        "mixed",
+        "test",
+        "",
+        CoordSpace::ManifoldZUp,
+        root(),
+        vec![part],
+        Vec::new(),
+        Vec::new(),
+        MeshImportOptions::scale(1.0).keep_origin(),
+    );
+    let drawn: Vec<GpuMeshTri> = mesh.rest_triangles().into_iter().filter(|t| t.has_vertex_colors()).collect();
+    assert_eq!(drawn.len(), 4);
+    let red_tris =
+        drawn.iter().filter(|t| t.vertex_colors().unwrap().iter().all(|c| c[0] > 0.99 && c[1] < 0.01)).count();
+    assert_eq!(red_tris, 2, "both indexed triangles draw red");
+
+    // Vertices that already hold the triangle's colour stay shared (no copies).
+    let mut pb = PartBuilder::new(0);
+    let ids: Vec<u32> = QUAD.iter().zip(UVS).map(|(p, uv)| pb.add_vertex(*p, [0.0, -1.0, 0.0], uv, RED)).collect();
+    pb.add_indexed_tri([ids[0], ids[1], ids[2]], RED, 0.5, 0.0).unwrap();
+    pb.add_tri_colors(
+        [QUAD[0], QUAD[1], QUAD[2]],
+        [UVS[0], UVS[1], UVS[2]],
+        [0.0, -1.0, 0.0],
+        [RED, GREEN, BLUE],
+        0.5,
+        0.0,
+    );
+    assert_eq!(pb.finish().vertices.len(), 4 + 3);
+}

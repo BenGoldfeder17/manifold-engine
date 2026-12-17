@@ -500,9 +500,12 @@ pub(crate) enum PoseKind {
 
 /// Skinning data of a mesh ([`MeshAsset::skin`]).
 ///
-/// Invariant: `parts.len() == MeshAsset::parts.len()` and `parts[i]` corresponds to
-/// `MeshAsset::parts[i]`. Any code that adds, removes, splits, or reorders `MeshAsset::parts`
-/// must keep `MeshSkin::parts` aligned.
+/// Invariant: `parts[i]` corresponds to `MeshAsset::parts[i]`, and `with_skin` and the builder
+/// require `parts.len() == MeshAsset::parts.len()`. `AssetRegistry::add_mesh` and
+/// [`MeshAsset::validate`] also accept a shorter list, as the posing code always has: a part
+/// without an entry is posed by its node like a rigid part (for example a part added to the mesh
+/// after `with_skin`); a longer list is refused. Any code that adds, removes, splits, or reorders
+/// `MeshAsset::parts` must keep `MeshSkin::parts` aligned.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MeshSkin {
     pub skins: Vec<Skin>,
@@ -580,8 +583,9 @@ pub struct MeshAsset {
     pub import: MeshImportOptions,
     pub rest_bvh: BuiltBvh,
     /// Optional linear-blend skinning data (per-skin joints/IBMs and per-part vertex influences).
-    /// When `Some`, `skin.parts.len() == self.parts.len()` and each skinned part ignores its node's
-    /// own transform (glTF 2.0 rule).
+    /// When `Some`, `skin.parts[i]` belongs to `self.parts[i]` (`with_skin` needs one entry per
+    /// part; `add_mesh` accepts fewer, and a part without an entry is posed by its node) and each
+    /// skinned part ignores its node's own transform (glTF 2.0 rule).
     pub skin: Option<MeshSkin>,
     /// Which poses the sizing bounds are taken over ([`MeshBounds::Animation`] by default; set
     /// through [`MeshBuilder::rest_pose_bounds`], or here before [`MeshAsset::refresh`]).
@@ -905,13 +909,16 @@ impl MeshAsset {
     }
 
     pub(crate) fn with_skin_without_bvh(mut self, skin: MeshSkin) -> Result<Self, String> {
-        self.check_skin(&skin)?;
+        self.check_skin(&skin, true)?;
         // A skin without a skinned part moves no vertex, so the bounds are unchanged.
         let moves_vertices = skin.parts.iter().any(Option::is_some) || self.is_skinned();
+        // A mesh whose clips were changed by hand is stale already: do not mark it current when
+        // nothing is measured here.
+        let was_current = !self.needs_refresh();
         self.skin = Some(skin);
         if moves_vertices {
             self.compute_normalization();
-        } else {
+        } else if was_current {
             self.sized_stamp = self.sizing_stamp();
         }
         Ok(self)
@@ -922,7 +929,7 @@ impl MeshAsset {
     /// `finish_full_without_bvh` followed by `with_skin_without_bvh`, which measures twice.
     pub(crate) fn sized_with_skin_without_bvh(mut self, skin: Option<MeshSkin>) -> Result<Self, String> {
         if let Some(skin) = skin {
-            self.check_skin(&skin)?;
+            self.check_skin(&skin, true)?;
             self.skin = Some(skin);
         }
         self.compute_normalization();
@@ -1580,6 +1587,9 @@ pub struct PartBuilder {
     smooth: bool,
     double_sided: bool,
     vertex_colors: bool,
+    /// Triangles added with [`PartBuilder::add_indexed_tri`] and the colour each was given: if the
+    /// part turns to vertex colours (`add_tri_colors`), these keep their own colour.
+    indexed_colors: Vec<(usize, [f32; 4])>,
 }
 
 mod part_ext;
@@ -1597,6 +1607,7 @@ impl PartBuilder {
             smooth: false,
             double_sided: false,
             vertex_colors: false,
+            indexed_colors: Vec::new(),
         }
     }
 
@@ -2207,7 +2218,10 @@ impl PartBuilder {
         self.tris.len() - before
     }
 
-    pub fn finish(self) -> MeshPart {
+    pub fn finish(mut self) -> MeshPart {
+        if self.vertex_colors {
+            self.recolour_indexed_tris();
+        }
         MeshPart {
             node_idx: self.node_idx,
             vertices: self.vertices,

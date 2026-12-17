@@ -101,6 +101,9 @@ fn bits3(v: [f32; 3]) -> [u32; 3] {
     v.map(|c| if c == 0.0 { 0 } else { c.to_bits() })
 }
 
+/// A triangle with the angle it makes at one of its corners, and that corner's position.
+type Corner = (usize, f32, [f32; 3]);
+
 impl PartBuilder {
     // ------------------------------------------------------------------
     // Transform
@@ -179,7 +182,10 @@ impl PartBuilder {
     /// Add one vertex and return its index, for [`PartBuilder::add_indexed_tri`]. Any number of
     /// triangles may share it. `normal` need not be unit length; a zero normal makes every
     /// triangle that uses the vertex take its face normal there. `color` is the vertex colour
-    /// stored in the part (the colour that is drawn is the triangle's).
+    /// stored in the part (the colour that is drawn is the triangle's, also in a part where
+    /// [`PartBuilder::add_tri_colors`] makes other triangles draw per-vertex colours: when the
+    /// part is finished, a triangle whose shared vertices hold another colour gets vertices of its
+    /// own with the triangle's colour).
     pub fn add_vertex(&mut self, pos: [f32; 3], normal: [f32; 3], uv: [f32; 2], color: [f32; 4]) -> u32 {
         let (pos, normal) = match &self.xf {
             None => (pos, normal),
@@ -199,8 +205,30 @@ impl PartBuilder {
             return Err(format!("vertex index {bad} is out of range (the builder has {count} vertices)"));
         }
         let indices = if self.xf.is_some_and(|x| x.flip) { [indices[0], indices[2], indices[1]] } else { indices };
+        self.indexed_colors.push((self.tris.len(), color));
         self.push_indexed(indices, color, rough, emit);
         Ok(())
+    }
+
+    /// In a part that draws vertex colours, a triangle from [`PartBuilder::add_indexed_tri`] gets
+    /// vertices of its own that carry the colour it was given, where the vertices it shares hold
+    /// another colour: such a triangle is drawn in its own colour, as in a part without vertex
+    /// colours. Triangles whose vertices already hold that colour are left on the shared vertices.
+    pub(super) fn recolour_indexed_tris(&mut self) {
+        for &(ti, color) in &self.indexed_colors {
+            let Some(t) = self.tris.get_mut(ti) else { continue };
+            let differs = t.indices.iter().any(|&i| {
+                self.vertices.get(i as usize).is_some_and(|v| v.color.map(f32::to_bits) != color.map(f32::to_bits))
+            });
+            if !differs {
+                continue;
+            }
+            for idx in &mut t.indices {
+                let Some(&v) = self.vertices.get(*idx as usize) else { continue };
+                self.vertices.push(MeshVertex { color, ..v });
+                *idx = (self.vertices.len() - 1) as u32;
+            }
+        }
     }
 
     fn push_indexed(&mut self, indices: [u32; 3], color: [f32; 4], rough: f32, emit: f32) {
@@ -304,8 +332,10 @@ impl PartBuilder {
 
     /// Recompute the normals of everything added so far for smooth shading, and share vertices.
     ///
-    /// Corners that lie at the same position (within a hundred-thousandth of the builder's
-    /// extent) are treated as one point; each corner gets the average of the face normals of the
+    /// Corners that lie at the same position (each coordinate within a hundred-thousandth of the
+    /// builder's extent of the other's, however a rounding boundary falls between them) are
+    /// treated as one point: a corner counts the triangles at every corner that close to it, so
+    /// two corners that differ by float noise get the same normal. Each corner gets the average of the face normals of the
     /// triangles around that point whose faces are within `crease_angle_rad` of its own
     /// triangle's face, each weighted by the angle the triangle makes at the point. So `0` keeps every face flat, about 0.5 (30 degrees) rounds a
     /// sphere or a trunk while keeping the edges of a box sharp, and `PI` smooths everything. The
@@ -326,7 +356,11 @@ impl PartBuilder {
         }
         let extent = (0..3).map(|k| hi[k] - lo[k]).fold(0.0f32, f32::max);
         let extent = if extent.is_finite() && extent > 0.0 { extent } else { 1.0e-4 };
-        let cell = (extent * 1.0e-5) as f64;
+        // Corners closer than `tol` along every axis are one point. Points are binned in cells of
+        // four times that, and a corner looks in every cell its `tol` box reaches, so two corners
+        // within `tol` of each other meet however the cell borders fall between them.
+        let tol = (extent * 1.0e-5) as f64;
+        let cell = tol * 4.0;
         let corner = |t: &StaticTri, c: usize| self.vertices.get(t.indices[c] as usize).map(|v| v.pos);
         // Unit face normals; zero for a triangle narrower than a millionth of the extent (it has
         // no face to speak of); `None` for a triangle with a bad index.
@@ -341,10 +375,15 @@ impl PartBuilder {
                 Some(if dot3(n, n).sqrt() > 1.0e-6 * extent * longest { normalize3(n) } else { [0.0; 3] })
             })
             .collect();
-        let key = |p: [f32; 3]| p.map(|c| (c as f64 / cell).round() as i64);
+        let key = |p: [f32; 3]| p.map(|c| (c as f64 / cell).floor() as i64);
+        // The cells (per axis, first and last index) that hold every point within `tol` of `p`.
+        let reach = |p: [f32; 3]| {
+            p.map(|c| (((c as f64 - tol) / cell).floor() as i64, ((c as f64 + tol) / cell).floor() as i64))
+        };
         // Triangles around each point (a `BTreeMap`, so the order never depends on hashing), each
-        // with the angle it makes there, so a face counts the same however it is split.
-        let mut around: BTreeMap<[i64; 3], Vec<(usize, f32)>> = BTreeMap::new();
+        // with the angle it makes there, so a face counts the same however it is split, and the
+        // corner's position.
+        let mut around: BTreeMap<[i64; 3], Vec<Corner>> = BTreeMap::new();
         for (ti, t) in self.tris.iter().enumerate() {
             if faces[ti].is_none() {
                 continue;
@@ -352,7 +391,7 @@ impl PartBuilder {
             let p = t.indices.map(|i| self.vertices[i as usize].pos);
             for c in 0..3 {
                 let angle = corner_angle(p[c], p[(c + 1) % 3], p[(c + 2) % 3]);
-                around.entry(key(p[c])).or_default().push((ti, angle));
+                around.entry(key(p[c])).or_default().push((ti, angle, p[c]));
             }
         }
         let mut vertices: Vec<MeshVertex> = Vec::with_capacity(self.vertices.len());
@@ -363,7 +402,13 @@ impl PartBuilder {
             for c in 0..3 {
                 let old = self.vertices[t.indices[c] as usize];
                 let mut sum = [0.0f32; 3];
-                for &(other, angle) in &around[&key(old.pos)] {
+                let [rx, ry, rz] = reach(old.pos);
+                let cells =
+                    (rx.0..=rx.1).flat_map(|x| (ry.0..=ry.1).flat_map(move |y| (rz.0..=rz.1).map(move |z| [x, y, z])));
+                for &(other, angle, at) in cells.filter_map(|k| around.get(&k)).flatten() {
+                    if !(0..3).all(|k| (at[k] as f64 - old.pos[k] as f64).abs() <= tol) {
+                        continue;
+                    }
                     // A triangle without area has no face of its own: it takes every face.
                     if let Some(other_unit) = faces[other]
                         && (unit == [0.0; 3] || dot3(unit, other_unit) >= cos_crease)

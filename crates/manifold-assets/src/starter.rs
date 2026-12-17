@@ -878,6 +878,11 @@ pub struct AssetRegistry {
     /// Split mesh groups (`<slug>` -> `["<slug>__0", "<slug>__1", ...]`), expanded transparently in
     /// [`AssetRegistry::build_gpu_frame`] / [`AssetRegistry::build_gpu_frame_with_clips`].
     mesh_groups: HashMap<String, Vec<String>>,
+    /// Ids of meshes that left the registry (the chunks of a replaced split group, a single mesh a
+    /// group replaced) and the slot of [`AssetRegistry::meshes`] each held. Adding a mesh under
+    /// such an id again reuses its slot, so reloading a split group that comes out with another
+    /// number of chunks each time does not grow the list.
+    retired_meshes: HashMap<String, usize>,
     shadow_proxies: HashMap<usize, usize>,
     /// Mesh index -> the mesh reflection, GI and probe rays see in its place.
     secondary_proxies: HashMap<usize, usize>,
@@ -1006,6 +1011,7 @@ struct GroupUndo {
     mesh_materials: Vec<crate::GpuMeshMaterial>,
     mesh_materials_revision: u64,
     mesh_material_slots: crate::mesh_material_slots::MeshMaterialSlots,
+    retired: HashMap<String, usize>,
 }
 
 impl GroupUndo {
@@ -1047,6 +1053,7 @@ impl GroupUndo {
             mesh_materials: reg.mesh_materials.clone(),
             mesh_materials_revision: reg.mesh_materials_revision,
             mesh_material_slots: reg.mesh_material_slots.clone(),
+            retired: reg.retired_meshes.clone(),
         }
     }
 
@@ -1069,6 +1076,11 @@ impl GroupUndo {
         reg.meshes.truncate(self.meshes);
         for id in &self.new_ids {
             reg.mesh_lookup.remove(id);
+        }
+        // A slot a chunk took over from the retired ones is retired again (its mesh is unused).
+        reg.retired_meshes = self.retired;
+        for &i in reg.retired_meshes.values() {
+            reg.meshes[i].material_ids.clear();
         }
         reg.mesh_groups.extend(self.groups);
         let [std, large, huge] = self.layers;
@@ -1233,6 +1245,7 @@ impl AssetRegistry {
             mesh_lookup,
             handle_uid: crate::mesh_handle::next_registry_uid(),
             mesh_groups: HashMap::new(),
+            retired_meshes: HashMap::new(),
             shadow_proxies: HashMap::new(),
             secondary_proxies: HashMap::new(),
             mesh_lods: HashMap::new(),
@@ -1285,6 +1298,7 @@ impl AssetRegistry {
             mesh_lookup: HashMap::new(),
             handle_uid: crate::mesh_handle::next_registry_uid(),
             mesh_groups: HashMap::new(),
+            retired_meshes: HashMap::new(),
             shadow_proxies: HashMap::new(),
             secondary_proxies: HashMap::new(),
             mesh_lods: HashMap::new(),
@@ -1741,6 +1755,11 @@ impl AssetRegistry {
 
     /// Register `group_id` as an alias expanding to `chunk_ids` in the frame builder. Every id in
     /// `chunk_ids` must already be present in the registry and `chunk_ids` must be non-empty.
+    ///
+    /// The group does not own its chunks' lifetime beyond what it was registered with: when a
+    /// group (from [`AssetRegistry::add_mesh_group`]) that lists a chunk is replaced by one that
+    /// does not, or by a single mesh, the chunk is freed (it leaves the registry), whichever
+    /// aliases still name it.
     pub fn register_mesh_group(&mut self, group_id: impl Into<String>, chunk_ids: Vec<String>) -> Result<(), String> {
         let group_id = group_id.into();
         if chunk_ids.is_empty() {
@@ -1764,6 +1783,10 @@ impl AssetRegistry {
     ///   entries whenever chunks share identical `Arc` texture buffers and materials) and records
     ///   `group_id` in [`AssetRegistry::mesh_group`] so placements of `group_id` expand cleanly in
     ///   [`AssetRegistry::build_gpu_frame`].
+    ///
+    /// Replacing a group (`replace` is `true`) with fewer chunks, or with one mesh of the group's
+    /// id, takes the chunks the new group no longer has out of the registry and gives back their
+    /// material table entries ([`AssetRegistry::mesh`] no longer finds them).
     ///
     /// Errors: those of [`AssetRegistry::add_mesh`] for any chunk, or a chunk id or `group_id`
     /// that exists while `replace` is false. As with `add_mesh`, an error leaves the registry as it
@@ -1821,10 +1844,46 @@ impl AssetRegistry {
             if !indices.contains(&(old_idx as u16)) {
                 let ids = std::mem::take(&mut self.meshes[old_idx].material_ids);
                 self.release_mesh_materials(&ids);
+                self.retired_meshes.insert(group_id.clone(), old_idx);
             }
         }
-        self.mesh_groups.insert(group_id, chunk_ids);
+        // Chunks of a group this call replaced that the new group no longer has leave the registry.
+        if let Some(old_chunks) = self.mesh_groups.insert(group_id, chunk_ids.clone()) {
+            self.free_group_chunks(&old_chunks, &chunk_ids);
+        }
         Ok(indices)
+    }
+
+    /// Take the chunks `old_chunks` of a replaced group, except the ids in `keep`, out of the
+    /// registry and give back their material table entries (the meshes stay in
+    /// [`AssetRegistry::meshes`] unused, like any replaced mesh's layers).
+    fn free_group_chunks(&mut self, old_chunks: &[String], keep: &[String]) {
+        for cid in old_chunks.iter().filter(|c| !keep.contains(c)) {
+            if let Some(i) = self.mesh_lookup.remove(cid) {
+                self.invalidate_mesh_geometry(i);
+                let ids = std::mem::take(&mut self.meshes[i].material_ids);
+                self.release_mesh_materials(&ids);
+                self.retired_meshes.insert(cid.clone(), i);
+            }
+        }
+    }
+
+    /// Put a mesh whose id is not registered into [`AssetRegistry::meshes`]: in the slot a mesh of
+    /// that id left, if one did, else at the end. Returns its index.
+    fn place_new_mesh(&mut self, mesh: MeshAsset) -> usize {
+        let i = match self.retired_meshes.remove(&mesh.id) {
+            Some(i) => {
+                self.invalidate_mesh_geometry(i);
+                self.meshes[i] = mesh;
+                i
+            }
+            None => {
+                self.meshes.push(mesh);
+                self.meshes.len() - 1
+            }
+        };
+        self.mesh_lookup.insert(self.meshes[i].id.clone(), i);
+        i
     }
 
     /// Register the chunks of [`AssetRegistry::add_mesh_group`] in order (chunk 0 through
@@ -1899,12 +1958,7 @@ impl AssetRegistry {
                         undo.replaced(i as u16, Some(old));
                         i as u16
                     }
-                    None => {
-                        let i = self.meshes.len();
-                        self.mesh_lookup.insert(chunk.id.clone(), i);
-                        self.meshes.push(chunk);
-                        i as u16
-                    }
+                    None => self.place_new_mesh(chunk) as u16,
                 }
             } else {
                 let (idx, old) = self.add_mesh_keeping_old(chunk, replace)?;
@@ -2100,11 +2154,18 @@ impl AssetRegistry {
     /// [`AssetRegistry::mesh_materials`] (1,023 usable). Materials with identical records
     /// (same factors, flags and absolute layer words, so untextured materials and materials on
     /// shared layers) share one entry across meshes, and a replaced mesh gives its entries back
-    /// for reuse (at a full table, in time for its replacement's new materials);
+    /// for reuse (at a full table, in time for its replacement's new materials; a mesh that
+    /// replaces a split group of its id takes every chunk of the group out and gives theirs back);
     /// [`AssetRegistry::mesh_material_slots_used`] reports the count. A material that
     /// finds the table full renders without its maps, with a warning.
     pub fn add_mesh(&mut self, mesh: MeshAsset, replace: bool) -> Result<u16, String> {
-        self.add_mesh_keeping_old(mesh, replace).map(|(idx, _)| idx)
+        // A split group this mesh replaces (same id as the group) loses all its chunks.
+        let old_group = if replace { self.mesh_groups.get(&mesh.id).cloned() } else { None };
+        let idx = self.add_mesh_keeping_old(mesh, replace).map(|(idx, _)| idx)?;
+        if let Some(old_chunks) = old_group {
+            self.free_group_chunks(&old_chunks, &[]);
+        }
+        Ok(idx)
     }
 
     /// [`AssetRegistry::add_mesh`], also handing back the mesh it replaced (whose
@@ -2390,12 +2451,7 @@ impl AssetRegistry {
                 self.release_mesh_materials(&old.material_ids);
                 (i, Some(old))
             }
-            None => {
-                let i = self.meshes.len();
-                self.mesh_lookup.insert(mesh.id.clone(), i);
-                self.meshes.push(mesh);
-                (i, None)
-            }
+            None => (self.place_new_mesh(mesh), None),
         };
         Ok((idx as u16, old))
     }
@@ -2682,7 +2738,9 @@ impl AssetRegistry {
     /// force it on or off, `None` restores the default, which orders the BVH of a static mesh
     /// that has alpha cut-out triangles (foliage cards), where rays cross many overlapping boxes.
     /// An ordered BVH lets a ray reach the near side of the mesh first whatever its direction,
-    /// for eight times the mesh's BVH nodes in memory (32 bytes each); animated meshes and trees
+    /// for eight times the mesh's BVH nodes in memory (32 bytes each), sixteen times for the
+    /// default layout of a mesh whose cut-out cards have transparent areas (the boxes are also
+    /// clipped to the opaque part, [`crate::bvh_clip::CLIPPED_BVH_COPIES`]); animated meshes and trees
     /// with more than [`crate::bvh_ordered::ORDERED_BVH_MAX_NODES`] nodes are never ordered.
     /// Takes effect in the next frame built. Error: an unknown id.
     pub fn set_ordered_bvh(&mut self, mesh_id: &str, ordered: Option<bool>) -> Result<(), String> {
