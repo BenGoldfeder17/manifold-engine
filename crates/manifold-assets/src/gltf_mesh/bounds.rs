@@ -102,6 +102,44 @@ impl MeshAsset {
         acc
     }
 
+    /// The first `(part, vertex)` whose rest-pose position is not finite although the mesh's own
+    /// numbers are (finite values that overflow under the node or joint transforms), if any. Only
+    /// vertices a triangle uses count. Not a sizing measurement: the pose counter is untouched.
+    pub(super) fn rest_pose_overflow(&self) -> Option<(usize, usize)> {
+        let world_mats = self.node_world_matrices(None, 0.0);
+        let joint_mats = skin_joint_matrices(self.skin.as_ref(), &world_mats);
+        let finite = |p: [f32; 3]| p.iter().all(|x| x.is_finite());
+        for (part_idx, part) in self.parts.iter().enumerate() {
+            let part_skin = self.skin.as_ref().and_then(|s| s.parts.get(part_idx)).and_then(Option::as_ref);
+            let skinned = part_skin.and_then(|ps| joint_mats.get(ps.skin).map(|jm| (ps, jm)));
+            let node = world_mats.get(part.node_idx).copied().unwrap_or(MAT4_IDENTITY);
+            let bad = |vi: usize| -> bool {
+                let Some(v) = part.vertices.get(vi) else {
+                    return false;
+                };
+                match skinned {
+                    Some((ps, jm)) => match (ps.joints.get(vi), ps.weights.get(vi)) {
+                        (Some(&js), Some(&ws)) => !finite(mat4_transform_point(&blend_skin_matrix(jm, js, ws), v.pos)),
+                        _ => false,
+                    },
+                    None => !finite(mat4_transform_point(&node, v.pos)),
+                }
+            };
+            let mut seen = vec![false; part.vertices.len()];
+            for st in &part.tris {
+                for vi in st.indices.map(|i| i as usize) {
+                    if let Some(s) = seen.get_mut(vi)
+                        && !std::mem::replace(s, true)
+                        && bad(vi)
+                    {
+                        return Some((part_idx, vi));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Fold the padded box of every triangle of one pose into `acc`. Only positions are posed (no
     /// normals, tangents or packed triangles); the result is bit for bit the union of
     /// `GpuMeshTri::aabb` over `evaluate_raw_tris(clip, time_secs)`, which is what sizing used

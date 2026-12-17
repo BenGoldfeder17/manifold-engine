@@ -8,21 +8,43 @@ fn finite3(v: [f32; 3]) -> bool {
 
 impl MeshAsset {
     /// Check that every number the mesh's geometry is built from is finite, so a broken generator
-    /// gives an error that names the mesh instead of a broken BVH. `AssetRegistry::add_mesh` (and
-    /// `add_mesh_group`) call it and refuse the mesh; [`super::MeshBuilder::build`] calls it too.
+    /// gives an error that names the mesh instead of a broken BVH or NaN texture coordinates on the
+    /// GPU. `AssetRegistry::add_mesh` (and `add_mesh_group`) call it and refuse the mesh;
+    /// [`super::MeshBuilder::build`] calls it too.
     ///
-    /// Reported (the first problem found, as `mesh '<id>': ...` with the part, vertex, node, clip
-    /// or channel index): a vertex position, a node's translation, rotation, scale or base matrix,
-    /// a clip duration, a keyframe time or value of a well-formed channel, [`MeshAsset::norm_offset`]
-    /// or [`MeshAsset::norm_scale`] that is NaN or infinite, a `norm_scale` that is not positive,
-    /// and, for a skinned mesh, everything [`MeshAsset::with_skin`] refuses.
+    /// Reported (the first problem found, as `mesh '<id>': ...` with the part, vertex, triangle,
+    /// node, clip or channel index): a vertex position, texture coordinate or colour, a vertex
+    /// tangent, a triangle's `metallic` or `alpha_cutoff`, a node's translation, rotation, scale or
+    /// base matrix, a clip duration, a keyframe time or value of a well-formed channel,
+    /// [`MeshAsset::norm_offset`] or [`MeshAsset::norm_scale`] that is NaN or infinite, a
+    /// `norm_scale` that is not positive, for a skinned mesh everything [`MeshAsset::with_skin`]
+    /// refuses, and finite values that overflow when the rest pose is evaluated (a vertex whose
+    /// posed position is not finite).
     ///
-    /// Not checked: normals, texture coordinates, colours and tangents (a NaN normal falls back to
-    /// the face normal), triangle indices out of range (such triangles are left out, as before),
-    /// huge but finite values, and texture data. The cost is one pass over the vertices and keys.
+    /// Not checked: normals (a normal that is NaN, zero or missing falls back to the face normal,
+    /// which is how a mesh without normals is written), triangle indices out of range (such
+    /// triangles are left out, as before), overflow in a clip's poses other than the rest pose,
+    /// huge but finite values, and texture data. The glTF importer replaces non-finite texture
+    /// coordinates, colours and tangents of a file and says so in its import report, so a `.glb`
+    /// is refused only for the values that shape it. The cost is two passes over the vertices
+    /// (one of them posing the positions) and one over the keys.
     pub fn validate(&self) -> Result<(), String> {
         self.validate_source()?;
-        self.validate_norm()
+        self.validate_norm()?;
+        self.validate_rest_pose()
+    }
+
+    /// The overflow part of [`MeshAsset::validate`]: every vertex a triangle uses stays finite
+    /// when the rest pose's node or joint transforms are applied. Call after `validate_source`.
+    pub(super) fn validate_rest_pose(&self) -> Result<(), String> {
+        match self.rest_pose_overflow() {
+            Some((pi, vi)) => Err(format!(
+                "mesh '{}': part {pi} vertex {vi} is not finite in the rest pose (its position overflows \
+                 when the node or joint transforms are applied)",
+                self.id
+            )),
+            None => Ok(()),
+        }
     }
 
     /// The normalisation part of [`MeshAsset::validate`].
@@ -40,11 +62,33 @@ impl MeshAsset {
     pub(super) fn validate_source(&self) -> Result<(), String> {
         let id = &self.id;
         for (pi, part) in self.parts.iter().enumerate() {
-            if let Some((vi, v)) = part.vertices.iter().enumerate().find(|(_, v)| !finite3(v.pos)) {
-                return Err(format!(
-                    "mesh '{id}': part {pi} vertex {vi} has a non-finite position ({}, {}, {})",
-                    v.pos[0], v.pos[1], v.pos[2]
-                ));
+            let tangents = &part.surface.tangents;
+            for (vi, v) in part.vertices.iter().enumerate() {
+                let what = if !finite3(v.pos) {
+                    return Err(format!(
+                        "mesh '{id}': part {pi} vertex {vi} has a non-finite position ({}, {}, {})",
+                        v.pos[0], v.pos[1], v.pos[2]
+                    ));
+                } else if !v.uv.iter().all(|x| x.is_finite()) {
+                    format!("texture coordinate ({}, {})", v.uv[0], v.uv[1])
+                } else if !v.color.iter().all(|x| x.is_finite()) {
+                    format!("colour ({}, {}, {}, {})", v.color[0], v.color[1], v.color[2], v.color[3])
+                } else if let Some(t) = tangents.get(vi).filter(|t| !t.iter().all(|x| x.is_finite())) {
+                    format!("tangent ({}, {}, {}, {})", t[0], t[1], t[2], t[3])
+                } else {
+                    continue;
+                };
+                return Err(format!("mesh '{id}': part {pi} vertex {vi} has a non-finite {what}"));
+            }
+            for (ti, tri) in part.tris.iter().enumerate() {
+                let (what, value) = if !tri.metallic.is_finite() {
+                    ("metallic", tri.metallic)
+                } else if !tri.alpha_cutoff.is_finite() {
+                    ("alpha_cutoff", tri.alpha_cutoff)
+                } else {
+                    continue;
+                };
+                return Err(format!("mesh '{id}': part {pi} triangle {ti} has a non-finite {what} ({value})"));
             }
         }
         for (ni, node) in self.nodes.iter().enumerate() {

@@ -535,7 +535,8 @@ pub struct MeshAsset {
     pub sizing_bounds: MeshBounds,
     /// Fingerprint of the clips and skin the normalisation was last computed for (see
     /// [`MeshAsset::needs_refresh`]).
-    pub(crate) sized_stamp: u64,
+    #[doc(hidden)]
+    pub sized_stamp: u64,
 }
 
 /// Normalised rest-pose bounding box and centroid of one triangle in local engine cells.
@@ -844,6 +845,18 @@ impl MeshAsset {
         } else {
             self.sized_stamp = self.sizing_stamp();
         }
+        Ok(self)
+    }
+
+    /// For a mesh from [`MeshAsset::assemble`] (not sized yet): attach `skin` if there is one,
+    /// with the checks of [`MeshAsset::with_skin`], and size the mesh once. The result equals
+    /// `finish_full_without_bvh` followed by `with_skin_without_bvh`, which measures twice.
+    pub(crate) fn sized_with_skin_without_bvh(mut self, skin: Option<MeshSkin>) -> Result<Self, String> {
+        if let Some(skin) = skin {
+            self.check_skin(&skin)?;
+            self.skin = Some(skin);
+        }
+        self.compute_normalization();
         Ok(self)
     }
 

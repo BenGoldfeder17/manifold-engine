@@ -150,8 +150,9 @@ fn a_group_with_one_bad_chunk_adds_nothing() {
 
 #[test]
 fn what_validate_does_not_check_still_loads() {
-    // Normals and texture coordinates are not part of the check (a NaN normal falls back to the
-    // face normal), and a channel that is not well formed is never sampled.
+    // Normals are not part of the check (a NaN normal falls back to the face normal), and a
+    // channel that is not well formed is never sampled. Texture coordinates, colours and
+    // tangents are checked: see `issue_155_non_finite_attributes.rs`.
     let mut m = boxy("tolerated");
     m.parts[0].vertices[0].normal = [f32::NAN; 3];
     m.animations.push(bend_clip("unused", 99, 1.0, 1.0));

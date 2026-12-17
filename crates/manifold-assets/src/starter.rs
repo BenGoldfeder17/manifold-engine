@@ -1473,9 +1473,11 @@ impl AssetRegistry {
     ///
     /// Errors: the id exists and `replace` is false; the texture layers would exceed
     /// [`MAX_MESH_TEXTURE_LAYERS`]; a layer has the wrong size; a triangle names a layer that
-    /// does not exist; more than 65 535 meshes; a non-finite vertex position, node transform,
-    /// clip key, skin value or normalisation ([`MeshAsset::validate`]; the error names the mesh
-    /// and the part and vertex, node or clip). An error leaves the registry as it was. Layers of
+    /// does not exist; more than 65 535 meshes; a non-finite vertex position, texture
+    /// coordinate, colour or tangent, triangle `metallic` or `alpha_cutoff`, node transform,
+    /// clip key, skin value or normalisation, or a rest pose that overflows
+    /// ([`MeshAsset::validate`]; the error names the mesh and the part and vertex or triangle,
+    /// node or clip). An error leaves the registry as it was. Layers of
     /// a replaced mesh stay in the arrays (unused).
     ///
     /// A mesh whose clips were changed by hand after it was finished

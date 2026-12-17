@@ -358,6 +358,7 @@ impl MeshBuilder {
             mesh.skin = Some(skin);
         }
         mesh.validate_source()?;
+        mesh.validate_rest_pose()?;
         if self.generate_tangents {
             for pi in 0..mesh.parts.len() {
                 let part = &mesh.parts[pi];
