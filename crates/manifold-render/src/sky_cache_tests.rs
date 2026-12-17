@@ -797,8 +797,8 @@ fn reference_sun_matches_the_renderer_under_clouds() {
                 }
             }
             match coverage {
-                c if c == 0.0 => assert_eq!(dimmed, 0, "{model:?}: no coverage, no dimming"),
-                c if c == 1.0 => assert!(darkest < 0.3, "{model:?}: an overcast sky dims the sun to {darkest}"),
+                0.0 => assert_eq!(dimmed, 0, "{model:?}: no coverage, no dimming"),
+                1.0 => assert!(darkest < 0.3, "{model:?}: an overcast sky dims the sun to {darkest}"),
                 _ => assert!(dimmed > 0 && clear.is_some(), "{model:?}: half cover dims some directions ({dimmed})"),
             }
         }
