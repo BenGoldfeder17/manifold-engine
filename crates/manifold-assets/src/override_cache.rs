@@ -36,10 +36,14 @@ const MAGIC: &[u8; 4] = b"MFOC";
 /// Bumped whenever the file layout or the set of stored [`MaterialOverride`] fields changes;
 /// files of another version are ignored.
 const FORMAT_VERSION: u32 = 1;
-/// Largest side of a stored map (texels). The registry keeps at most `2048x2048` anyway.
-const MAX_SIDE: u32 = 8192;
-/// Largest cache file read (three `4096x4096` maps and the header).
-const MAX_FILE_BYTES: u64 = 3 * 4096 * 4096 * 4 + 4096;
+/// Largest side of a stored map (texels). The registry keeps at most `2048x2048` anyway; a larger
+/// map is not stored (the bake still is used, and `set_material_override_cached` warns).
+const MAX_SIDE: u32 = 4096;
+/// Room for everything in a cache file but the texels (the header is under 100 bytes).
+const MAX_HEADER_BYTES: u64 = 4096;
+/// Largest cache file read: three maps of the largest side that `store` writes, and the header,
+/// so every file `store` writes can be read back.
+const MAX_FILE_BYTES: u64 = 3 * (MAX_SIDE as u64) * (MAX_SIDE as u64) * 4 + MAX_HEADER_BYTES;
 const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
 
@@ -106,15 +110,20 @@ impl OverrideCache {
     /// Store `o` under `key`, replacing an earlier entry. The file appears complete or not at all
     /// (it is written beside its final name and renamed). Errors: the folder cannot be created or
     /// written, or an image whose `rgba` length is not `width * height * 4` or whose side is zero
-    /// or above 8192.
+    /// or above 4096. `o` is stored as it is: [`AssetRegistry::set_material_override_cached`]
+    /// stores only overrides the registry accepted.
     pub fn store(&self, key: u64, o: &MaterialOverride) -> Result<(), String> {
-        let bytes = encode(key, o)?;
+        self.write_entry(key, &encode(key, o)?)
+    }
+
+    /// Write an encoded entry beside its final name and rename it into place.
+    fn write_entry(&self, key: u64, bytes: &[u8]) -> Result<(), String> {
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| format!("override cache: cannot create '{}': {e}", self.dir.display()))?;
         let path = self.path(key);
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
         let tmp = self.dir.join(format!("{key:016x}.{}.{nanos}.tmp", std::process::id()));
-        let written = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &path));
+        let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &path));
         if let Err(e) = written {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("override cache: cannot write '{}': {e}", path.display()));
@@ -125,7 +134,8 @@ impl OverrideCache {
     /// The override stored under `key`, or else the result of `bake`, stored for next time.
     /// Returns the override and `true` when it came from the cache (`bake` did not run). A store
     /// that fails is reported in the third value and otherwise ignored: the bake is still
-    /// returned.
+    /// returned. The bake is stored without being checked against a registry; to cache only
+    /// overrides a registry accepts, use [`AssetRegistry::set_material_override_cached`].
     pub fn get_or_bake(
         &self,
         key: u64,
@@ -163,9 +173,12 @@ impl OverrideCache {
 impl AssetRegistry {
     /// [`AssetRegistry::set_material_override`] with the override taken from `cache` under `key`
     /// when it is there, and otherwise from `bake`, whose result is stored for the next run.
-    /// `Ok(true)` = cache hit (`bake` did not run), `Ok(false)` = baked. A cache folder that
-    /// cannot be written adds a warning to [`AssetRegistry::warnings`] and is otherwise ignored.
-    /// Errors are those of `set_material_override` (the entry stays in the cache either way).
+    /// `Ok(true)` = cache hit (`bake` did not run), `Ok(false)` = baked. A bake is stored only
+    /// after `set_material_override` accepted it, so an override the registry refuses (a bad
+    /// scale, a non-finite colour) is never cached and the next start bakes again. A cache folder
+    /// that cannot be written, or a map whose side is above 4096 (the registry keeps at most
+    /// 2048), adds a warning to [`AssetRegistry::warnings`] and is otherwise ignored. Errors are
+    /// those of `set_material_override`.
     pub fn set_material_override_cached(
         &mut self,
         slot: u8,
@@ -173,12 +186,18 @@ impl AssetRegistry {
         key: u64,
         bake: impl FnOnce() -> MaterialOverride,
     ) -> Result<bool, String> {
-        let (o, hit, problem) = cache.get_or_bake(key, bake);
-        if let Some(msg) = problem {
+        if let Some(o) = cache.load(key) {
+            self.set_material_override(slot, o)?;
+            return Ok(true);
+        }
+        let o = bake();
+        // Encoded before the registry takes the override, written only once it accepted it.
+        let entry = encode(key, &o);
+        self.set_material_override(slot, o)?;
+        if let Err(msg) = entry.and_then(|bytes| cache.write_entry(key, &bytes)) {
             self.warnings.push(msg);
         }
-        self.set_material_override(slot, o)?;
-        Ok(hit)
+        Ok(false)
     }
 }
 
@@ -198,7 +217,10 @@ fn checksum(bytes: &[u8]) -> u64 {
 
 fn image_len(img: &AtlasImage) -> Result<usize, String> {
     if img.width == 0 || img.height == 0 || img.width > MAX_SIDE || img.height > MAX_SIDE {
-        return Err(format!("override cache: image size {}x{} is not in 1..={MAX_SIDE}", img.width, img.height));
+        return Err(format!(
+            "override cache: image size {}x{} is not in 1..={MAX_SIDE} per side, so it is not cached",
+            img.width, img.height
+        ));
     }
     let want = img.width as usize * img.height as usize * 4;
     if img.rgba.len() != want {
@@ -404,5 +426,24 @@ mod tests {
         assert_eq!(decode(&good, key), Some(o));
         let header = forged(key, 2, 1);
         assert_eq!(&good[..header.len() - 8], &header[..header.len() - 8]);
+    }
+
+    /// Every file `store` can write is small enough for `load` to read: three maps of the largest
+    /// side plus the header fit under the read limit, and one texel wider is refused by `store`
+    /// instead of being written on every start and never read back (#133).
+    #[test]
+    fn the_largest_storable_entry_is_readable() {
+        let px = |side: u32| AtlasImage { width: side, height: 1, rgba: vec![9; side as usize * 4] };
+        let o = MaterialOverride::new(px(1)).with_normal(px(1)).with_orm(px(1));
+        let header = encode(1, &o).unwrap().len() as u64 - 3 * 4;
+        assert!(header <= MAX_HEADER_BYTES, "header {header} bytes");
+        let largest = 3 * u64::from(MAX_SIDE) * u64::from(MAX_SIDE) * 4 + header;
+        assert!(largest <= MAX_FILE_BYTES, "a full-size entry of {largest} bytes would never load");
+
+        assert!(encode(1, &MaterialOverride::new(px(MAX_SIDE))).is_ok());
+        let err = encode(1, &MaterialOverride::new(px(MAX_SIDE + 1))).unwrap_err();
+        assert!(err.contains("not cached"), "{err}");
+        let tall = AtlasImage { width: 1, height: MAX_SIDE + 1, rgba: vec![9; (MAX_SIDE as usize + 1) * 4] };
+        assert!(encode(1, &MaterialOverride::new(px(4)).with_orm(tall)).is_err());
     }
 }

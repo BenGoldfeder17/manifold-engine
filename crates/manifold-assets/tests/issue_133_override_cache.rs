@@ -133,6 +133,38 @@ fn the_bake_runs_once_and_the_second_start_gets_the_same_bytes() {
 }
 
 #[test]
+fn an_override_the_registry_refuses_is_never_cached() {
+    let (cache, dir) = temp_cache("refused");
+    let (key, slot) = (77u64, GAME_MATERIAL_FIRST + 1);
+    let bakes = Cell::new(0);
+    // A generator bug: an image two cells wide on a slot without world_uv.
+    let mut reg = AssetRegistry::builtin_starter();
+    let err = reg
+        .set_material_override_cached(slot, &cache, key, || {
+            bakes.set(bakes.get() + 1);
+            MaterialOverride::new(paint(16, 4)).with_scale(2.0)
+        })
+        .unwrap_err();
+    assert!(err.contains("scale"), "{err}");
+    assert_eq!(reg.custom_pbr_slots[slot as usize], u32::MAX, "nothing was set");
+    assert!(!cache.path(key).exists() && cache.load(key).is_none(), "the refused bake was cached");
+
+    // Once the generator is fixed, the same key bakes again (instead of repeating the error from
+    // the cache), and that bake is the one stored.
+    let fixed = || {
+        bakes.set(bakes.get() + 1);
+        MaterialOverride::new(paint(16, 4)).with_scale(0.5)
+    };
+    assert!(!reg.set_material_override_cached(slot, &cache, key, fixed).unwrap());
+    assert_eq!(bakes.get(), 2);
+    let mut next_start = AssetRegistry::builtin_starter();
+    assert!(next_start.set_material_override_cached(slot, &cache, key, fixed).unwrap());
+    assert_eq!(bakes.get(), 2);
+    assert_eq!(next_start.custom_pbr_scale[slot as usize], 0.5);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn damaged_and_foreign_files_fall_back_to_the_bake_and_are_rewritten() {
     let (cache, dir) = temp_cache("damaged");
     let key = 0xABCD_EF01_2345_6789u64;
@@ -201,6 +233,30 @@ fn a_cache_folder_that_cannot_be_written_only_costs_the_bake() {
     }
     assert_ne!(reg.custom_pbr_slots[GAME_MATERIAL_FIRST as usize], u32::MAX);
     assert_eq!(reg.warnings.iter().filter(|w| w.contains("override cache")).count(), 2, "{:?}", reg.warnings);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A map wider than the cache stores (4096) is drawn as usual but not written, and each start
+/// says so: before, such a file was written on every start and never read back, silently.
+#[test]
+fn a_map_too_large_for_the_cache_is_drawn_and_reported() {
+    let (cache, dir) = temp_cache("too_large");
+    let wide = AtlasImage { width: 4100, height: 2, rgba: vec![128; 4100 * 2 * 4] };
+    let bakes = Cell::new(0);
+    for start in 1..=2 {
+        let mut reg = AssetRegistry::builtin_starter();
+        let hit = reg
+            .set_material_override_cached(GAME_MATERIAL_FIRST, &cache, 9, || {
+                bakes.set(bakes.get() + 1);
+                MaterialOverride::new(wide.clone())
+            })
+            .unwrap();
+        assert!(!hit && bakes.get() == start);
+        assert_ne!(reg.custom_pbr_slots[GAME_MATERIAL_FIRST as usize], u32::MAX, "the override is set");
+        let notes: Vec<_> = reg.warnings.iter().filter(|w| w.contains("override cache")).collect();
+        assert!(notes.len() == 1 && notes[0].contains("4100x2") && notes[0].contains("not cached"), "{notes:?}");
+        assert!(!cache.path(9).exists());
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
