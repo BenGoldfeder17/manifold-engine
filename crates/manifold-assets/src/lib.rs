@@ -99,8 +99,8 @@ pub use forge::{
 pub use forge::{MESH_INTERPOLATIONS, MeshClipRecipe, MeshTrackRecipe};
 pub use forge::{MeshImportResult, import_mesh_file_with_options, import_mesh_file_with_report};
 pub use frame_cache::{
-    CACHE_KEEP_BUILDS, DEFAULT_MESH_POOL_BUDGET_TRIS, FrameBuildStats, MAX_POSE_THREADS, POSE_PARALLEL_MIN_TRIS,
-    TOPOLOGY_MAX_AGE_BUILDS,
+    CACHE_KEEP_BUILDS, DEFAULT_MESH_POOL_BUDGET_TRIS, FrameBuildStats, FrameBuildTimings, MAX_POSE_THREADS,
+    POSE_PARALLEL_MIN_TRIS, TOPOLOGY_MAX_AGE_BUILDS,
 };
 pub use gltf_mesh::{
     AnimChannel, AnimationClip, ChannelValues, CoordSpace, ImportLimits, Interpolation, MESH_TEX_BYTES, MeshAsset,

@@ -6,7 +6,7 @@
 use crate::env::{PHYSICAL_MAX_RAY_STEPS, PHYSICAL_PRIMARY_RANGE};
 use manifold_assets::{AtlasImage, CpuMeshHit, MeshGpuFrame, cpu_ray_mesh_in_cell_layers, cpu_ray_view_model_layers};
 use manifold_core::consts::EPS;
-use manifold_core::march::{Surf, is_open_sky_cell, march, snap_to_edge};
+use manifold_core::march::{Surf, entry_below_floor, is_open_sky_cell, march, snap_to_edge};
 use manifold_core::solid::{Tag, open_boundary_edge, ray_solid_at};
 use manifold_core::topo::{EDGE_A, EDGE_N, EDGE_T, pass_link, unfold_all, xf_of};
 use manifold_core::view::Camera;
@@ -215,7 +215,8 @@ fn trace_primary_with_mesh_layers_impl<L: AsRef<[u8]>>(
     const SURF_SKY: u32 = 12;
     let miss = |cell, t, steps| CpuPrimaryHit { surf: 0, cell, t, portal_steps: steps, mesh: None, view_model: false };
     let runout = |cell, d: [f32; 3], t_total, steps| {
-        if physical && d[2] >= 0.0 && is_open_sky_cell(world.cell(cell)) {
+        // Both shading models: a rising ray that runs out under open sky is sky.
+        if d[2] >= 0.0 && is_open_sky_cell(world.cell(cell)) {
             CpuPrimaryHit { surf: SURF_SKY, cell, t: t_total, portal_steps: steps, mesh: None, view_model: false }
         } else {
             miss(cell, t_max, steps)
@@ -291,8 +292,10 @@ fn trace_primary_with_mesh_layers_impl<L: AsRef<[u8]>>(
         // Entering inside a riser, soffit or solid: the hit is on the entry plane.
         let nc = world.cell(cell);
         let back = [EDGE_N[edge.to_edge as usize][0], EDGE_N[edge.to_edge as usize][1]];
-        let entry = if o[2] < nc.floor.at(o[0], o[1]) - EPS {
-            Some(Surf::Riser)
+        let gap = nc.floor.at(o[0], o[1]) - o[2];
+        let entry = if gap > EPS {
+            // A riser, or the floor of a twist wedge (`entry_below_floor`).
+            Some(entry_below_floor(world, cell, edge.to_edge, gap).0)
         } else if nc.ceil_mat != manifold_core::consts::mat::SKY && o[2] > nc.ceil.at(o[0], o[1]) + EPS {
             Some(Surf::Soffit)
         } else {

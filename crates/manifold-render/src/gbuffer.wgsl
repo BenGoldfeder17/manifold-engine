@@ -231,7 +231,8 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
 
   let inst_count = u.counts.w;
   let cell_count = u.counts.y;
-  let t_max = select(60.0, select(160.0, env.ranges.x, env.ranges.x > 0.0), PHYSICAL);
+  // `RenderConfig::view_range` through `env.ranges.x` (60 cells stylised, 160 physical by default).
+  let t_max = select(select(60.0, 160.0, PHYSICAL), env.ranges.x, env.ranges.x > 0.0);
   let max_steps = select(u32(MAX_RAY_STEPS), GBUFFER_PHYS_MAX_RAY_STEPS, PHYSICAL);
 
   var hit_surf = SURF_MISS;
@@ -464,10 +465,11 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
     state = WALK_CELL;
   }
 
-  // Physical run-out rule (R50a): a rising ray that runs out of range or steps inside an open-sky
-  // cell becomes SURF_SKY at the current cell and distance; every other run-out becomes far-field
-  // SURF_MISS at the current cell and t_max.
-  if (PHYSICAL && hit_surf == SURF_MISS && cell < cell_count) {
+  // Run-out rule (R50a; stylised too since #93): a rising ray that runs out of range or steps
+  // inside an open-sky cell becomes SURF_SKY at the current cell and distance. Every other run-out
+  // is a miss: in physical shading the far field at the current cell and t_max, in stylised
+  // shading as initialised above (painted in the fog colour).
+  if (hit_surf == SURF_MISS && cell < cell_count) {
     let c_end = cells[cell];
     let open_sky_cell = cell_ceil_mat(c_end) == MAT_SKY || (cell_flags(c_end) & FLAG_OPEN_BOUNDARY) != 0u;
     if (d.z >= 0.0 && open_sky_cell) {
@@ -476,7 +478,7 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
       hit_pos = o;
       hit_n = vec3<f32>(0.0, 0.0, -1.0);
       hit_t = t_total;
-    } else {
+    } else if (PHYSICAL) {
       hit_cell = cell;
       hit_pos = o;
       hit_t = t_max;

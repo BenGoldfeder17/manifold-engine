@@ -830,6 +830,44 @@ fn test_solid_box(
   }
 }
 
+// `manifold_core::consts::{FLOOR_CONTINUES_MAX_STEP, TWIST_RISER_MAX}`.
+const FLOOR_CONTINUES_MAX_STEP: f32 = 0.02;
+const TWIST_RISER_MAX: f32 = 0.25;
+
+// True when the floor continues across edge e2 of cell b (index b_id): open edge, linked back
+// through the same edge pair, same floor height at the shared edge's midpoint. Twin of
+// `manifold_core::solid::entry_floor_continues`.
+fn entry_floor_continues(b_id: u32, b: Cell, e2: u32) -> bool {
+  let to = b.e_to[e2];
+  if (to == NO_CELL || to >= arrayLength(&cells)) {
+    return false;
+  }
+  let info = b.e_info[e2];
+  if (edge_kind(info) != KIND_OPEN) {
+    return false;
+  }
+  let e = edge_to_edge(info);
+  let a = cells[to];
+  let a_info = a.e_info[e];
+  if (a.e_to[e] != b_id || edge_kind(a_info) != KIND_OPEN || edge_to_edge(a_info) != e2
+      || edge_flip(a_info) != edge_flip(info)) {
+    return false;
+  }
+  return abs(edge_floor_z(b, e2) + b.e_dz[e2] - edge_floor_z(a, e)) <= FLOOR_CONTINUES_MAX_STEP;
+}
+
+// Where secondary rays (shadow, reflection, GI) leave a hit on `surf` at `p` in cell `cell_idx`,
+// before the offset along the normal. A floor hit on a twist wedge lies on the entry edge up to
+// TWIST_RISER_MAX below the cell's floor plane; a ray started there could leave the cell still
+// under the floor and stop on the next wedge or riser, so it starts on the plane instead. Other
+// hits are unchanged. Twin of `manifold_core::march::secondary_ray_base`.
+fn wedge_ray_base(cell_idx: u32, surf: u32, p: vec3<f32>) -> vec3<f32> {
+  if (surf != SURF_FLOOR || cell_idx >= arrayLength(&cells)) {
+    return p;
+  }
+  return vec3<f32>(p.xy, max(p.z, plane_at(cells[cell_idx].floor, p.xy)));
+}
+
 fn march_cell_step(
   cell_idx: u32,
   o: vec3<f32>,
@@ -861,6 +899,13 @@ fn march_cell_step(
     let fz_at = plane_at(fl, o.xy);
     if (o.z < fz_at - GEO_EPS) {
       res.hit_entry = true;
+      if (fz_at - o.z <= TWIST_RISER_MAX && entry_floor_continues(cell_idx, c, entry_edge)) {
+        // The wedge between two twisted terrain planes: this cell's floor, not a riser
+        // (`manifold_core::march::entry_below_floor`).
+        res.surf = SURF_FLOOR;
+        res.n = plane_normal_wgsl(fl.y, fl.z, 1.0);
+        return res;
+      }
       res.surf = SURF_RISER;
       res.index = entry_edge;
       res.n = back_n;
@@ -914,17 +959,16 @@ fn march_cell_step(
 
   let c_den = d.z - cl.y * d.x - cl.z * d.y;
   if (c_den > 0.0) {
-    let dz_c = plane_at(cl, o.xy) - o.z;
-    if (!is_sky || dz_c >= 0.0) {
-      let tc = max(dz_c / c_den, 0.0);
-      if (tc < res.best_t) {
-        res.best_t = tc;
-        res.hit_inside = true;
-        res.surf = select(SURF_CEIL, SURF_SKY, is_sky);
-        res.index = 255u;
-        res.part = 0u;
-        res.n = plane_normal_wgsl(cl.y, cl.z, -1.0);
-      }
+    // At or above the ceiling plane and rising relative to it: a hit at t = 0, also for a sky lid
+    // (a rising ray that enters a sky-ceiling cell above its lid becomes sky right there).
+    let tc = max((plane_at(cl, o.xy) - o.z) / c_den, 0.0);
+    if (tc < res.best_t) {
+      res.best_t = tc;
+      res.hit_inside = true;
+      res.surf = select(SURF_CEIL, SURF_SKY, is_sky);
+      res.index = 255u;
+      res.part = 0u;
+      res.n = plane_normal_wgsl(cl.y, cl.z, -1.0);
     }
   }
 

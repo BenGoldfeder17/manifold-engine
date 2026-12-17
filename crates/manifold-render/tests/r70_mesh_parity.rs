@@ -104,7 +104,7 @@ fn parity_limits_match_the_shaders() {
     let step_decl = format!("const MAX_RAY_STEPS: i32 = {PARITY_MAX_STEPS};");
     assert!(src.contains(&step_decl), "gbuffer shader source missing `{step_decl}`");
     assert!(
-        src.contains("let t_max = select(60.0, select(160.0, env.ranges.x, env.ranges.x > 0.0), PHYSICAL);"),
+        src.contains("let t_max = select(select(60.0, 160.0, PHYSICAL), env.ranges.x, env.ranges.x > 0.0);"),
         "gbuffer shader source missing physical/stylised t_max declaration"
     );
     assert_eq!(PARITY_RANGE, 60.0);

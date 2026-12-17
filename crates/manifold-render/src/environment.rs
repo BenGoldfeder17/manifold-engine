@@ -1391,7 +1391,9 @@ impl Renderer {
     }
 
     /// [`Self::set_backdrop`] for a backdrop that is shared (between views, or with the game that
-    /// owns it): the pixels are not copied.
+    /// owns it): the pixels are not copied. The same `Arc` (or `None`) again costs one pointer
+    /// comparison, so it may be offered every frame: `manifold-app` does that for every view with
+    /// `GameSession::sky_backdrop` (`GameSession::set_backdrop`).
     pub fn set_backdrop_shared(&mut self, backdrop: Option<Arc<Backdrop>>) {
         self.env.sky.set_backdrop(backdrop);
     }

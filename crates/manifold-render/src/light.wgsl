@@ -192,6 +192,8 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   spec_accum = acc.spec;
 
   let quality = u.mode_flags.x;
+  // Secondary rays of a twist-wedge floor hit start on the floor plane (`wedge_ray_base`).
+  let ray_base = wedge_ray_base(hit_cell, hit_surf, hit_pos);
   let pixel_seed = hash_u32(u32(ip.x) + u32(ip.y) * 4099u, u.mode_flags.z * 7919u + 17u);
   var pp = phys_begin_pixel(ps, h, ip, pixel_seed);
 
@@ -265,10 +267,10 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         job = job + 1u;
         var js: JobStart;
         if (jid < 4u) {
-          js = start_light_job_styl(jid, c, hit_pos, geom_n, shade_n, pixel_seed, time, light_lin, cell_count);
+          js = start_light_job_styl(jid, c, ray_base, geom_n, shade_n, pixel_seed, time, light_lin, cell_count);
         } else {
           js = start_job_styl(
-            jid, hit_pos, geom_n, shade_n, inc_dir, view_dir, f0, rough, gloss, metallic,
+            jid, ray_base, geom_n, shade_n, inc_dir, view_dir, f0, rough, gloss, metallic,
             pixel_seed, quality, sky_on
           );
         }
@@ -470,7 +472,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         if (sr.mirror) {
           refl_bounces = refl_bounces + 1u;
           refl_throughput = refl_throughput * vec3<f32>(0.93, 0.95, 0.97);
-          r_o = sec_pos + cur_step.n * 0.005;
+          r_o = wedge_ray_base(r_cell, cur_step.surf, sec_pos) + cur_step.n * 0.005;
           r_d = reflect(r_d, cur_step.n);
           r_t = sec_t;
           r_crossed = false;
@@ -490,7 +492,18 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         continue;
       }
       if ((r_t + cur_step.t_exit) > r_tmax || r_steps >= 24u) {
-        if (active_job == 5u) {
+        // The primary run-out rule: a level or rising ray that runs out in an open-sky cell sees
+        // the sky, as if it had reached the lid; any other run-out is a miss (fog colour in a
+        // reflection, nothing for GI).
+        let rc = cells[r_cell];
+        if (r_d.z >= 0.0 && (cell_ceil_mat(rc) == MAT_SKY || (cell_flags(rc) & FLAG_OPEN_BOUNDARY) != 0u)) {
+          let sky_rad = eval_sky_radiance(r_d);
+          if (active_job == 5u) {
+            spec_accum = spec_accum + sky_rad * refl_throughput;
+          } else {
+            diff_irrad = diff_irrad + min(sky_rad, vec3<f32>(3.5)) * (0.52 * diff_energy);
+          }
+        } else if (active_job == 5u) {
           spec_accum = spec_accum + srgb_to_lin(u.fog_info.rgb) * refl_throughput;
         }
         ray_active = false;

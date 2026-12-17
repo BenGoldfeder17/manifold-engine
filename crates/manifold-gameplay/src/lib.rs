@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod avatar;
+mod backdrop;
 pub mod damage;
 pub mod flashlight;
 pub mod level_manager;
@@ -1647,8 +1648,9 @@ pub struct GameSession {
     /// Physical shading: a cylindrical horizon backdrop (distant hills, a skyline) composited
     /// into the sky of every view, or `None` (default). `manifold-app` hands it to the renderers
     /// each frame (`Renderer::set_backdrop_shared`); replacing the `Arc` re-uploads the sky, so
-    /// build it once and keep it. It is not part of the world: [`GameSession::replace_world`]
-    /// keeps it, a new session starts without one, and checkpoints do not save it.
+    /// build it once and keep it ([`GameSession::set_backdrop`] keeps the `Arc` when given an
+    /// equal image). It is not part of the world: [`GameSession::replace_world`] keeps it, a new
+    /// session starts without one, and checkpoints do not save it.
     pub sky_backdrop: Option<std::sync::Arc<manifold_core::world::Backdrop>>,
     /// Physical shading, `SkyModel::Map`: the environment map of every view
     /// (`manifold_render::load_environment_hdr(path)?.prepare()`), or `None` (default; `Map`
@@ -5602,9 +5604,11 @@ pub struct FrameStats {
     /// frame, the size it will use), in pixels.
     pub render_size: (u32, u32),
     /// Duration of the last frame in seconds (headless: the fixed step,
-    /// `manifold_app::HEADLESS_DT`).
+    /// `manifold_app::HEADLESS_DT`, unless `manifold_app::AppOptions::headless_frame_timing`
+    /// asks for a measured or simulated frame time).
     pub frame_secs: f32,
-    /// Frames per second, smoothed over the last frames (headless: `1 / frame_secs`).
+    /// Frames per second, smoothed over the last frames (headless: `1 / frame_secs`; smoothed
+    /// with a measured frame time).
     pub fps: f32,
     /// The shading model frames are drawn with (the same value as [`GameSession::shading`]):
     /// `config.shading` in `adjust_render_config` is the model that was asked for, this is the

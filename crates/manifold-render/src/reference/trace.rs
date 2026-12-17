@@ -17,7 +17,7 @@ use manifold_assets::{
 };
 use manifold_core::consts::{EPS, mat};
 use manifold_core::gpu::{GpuCell, LightBake, pack_cell};
-use manifold_core::march::{Surf, march, snap_to_edge};
+use manifold_core::march::{Surf, entry_below_floor, march, snap_to_edge};
 use manifold_core::solid::{SlabPart, Tag, open_boundary_edge, ray_solid_at};
 use manifold_core::topo::{EDGE_N, Xf, pass_link, unfold_within, xf_of};
 use manifold_core::world::CellId;
@@ -666,21 +666,26 @@ pub(crate) fn trace(
         let nc = world.cell(cell);
         let e2 = edge.to_edge;
         let back = [EDGE_N[e2 as usize][0], EDGE_N[e2 as usize][1], 0.0];
-        let entry = if o[2] < nc.floor.at(o[0], o[1]) - EPS {
-            Some((Surf::Riser, e2, SlabPart::Whole))
+        let gap = nc.floor.at(o[0], o[1]) - o[2];
+        let entry = if gap > EPS {
+            // A riser, or the floor of a twist wedge (`entry_below_floor`).
+            let (surf, n, index) = entry_below_floor(world, cell, e2, gap);
+            Some((surf, index, SlabPart::Whole, n))
         } else if nc.ceil_mat != mat::SKY && o[2] > nc.ceil.at(o[0], o[1]) + EPS {
-            Some((Surf::Soffit, e2, SlabPart::Whole))
+            Some((Surf::Soffit, e2, SlabPart::Whole, back))
         } else {
-            ray_solid_at(nc, [o[0] - back[0] * EPS, o[1] - back[1] * EPS], o[2], o[2]).map(tag_hit)
+            ray_solid_at(nc, [o[0] - back[0] * EPS, o[1] - back[1] * EPS], o[2], o[2])
+                .map(tag_hit)
+                .map(|(surf, index, part)| (surf, index, part, back))
         };
-        if let Some((surf, index, part)) = entry {
+        if let Some((surf, index, part, n)) = entry {
             return TraceHit {
                 kind: HitKind::Cell { surf, index, part },
                 cell,
                 pos: o,
                 dir: d,
-                ng: back,
-                ns: back,
+                ng: n,
+                ns: n,
                 entering: true,
                 t: t_total,
                 steps,

@@ -230,9 +230,15 @@ fn physical_hits_120_cell_wall_and_mesh_with_full_cpu_parity() {
         rep_styl_world.mismatches
     );
     let g_styl = r_styl.read_gbuffer(&ctx.device, &ctx.queue).expect("styl gbuffer");
+    // Past 60 cells a stylised ray runs out: a falling one misses, and since #93 a level or rising
+    // one under open sky is SURF_SKY at the distance walked (at most 60 cells).
     let styl_misses = g_styl.samples.iter().filter(|s| s.surf == GBufferSample::SURF_MISS).count();
+    let styl_sky_runouts = g_styl.samples.iter().filter(|s| s.surf == 12 && s.t > 55.0 && s.t <= 60.0).count();
     let styl_far_wall = g_styl.samples.iter().filter(|s| s.surf == GBufferSample::SURF_WALL && s.t > 100.0).count();
-    assert!(styl_misses > 100, "stylised mode should miss past 60 cells, got {styl_misses} misses");
+    assert!(
+        styl_misses > 0 && styl_sky_runouts > 0 && styl_misses + styl_sky_runouts > 100,
+        "stylised mode should run out past 60 cells, got {styl_misses} misses and {styl_sky_runouts} sky run-outs"
+    );
     assert_eq!(styl_far_wall, 0, "stylised mode must not hit wall past 60 cells");
 
     // Physical mode: hits both the 120-cell far wall and the 110-cell mesh, saturates portal_steps

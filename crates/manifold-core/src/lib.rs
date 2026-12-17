@@ -46,7 +46,7 @@ pub use blueprint::{
 };
 pub use builder::{Anchor, AnchorKind, Patch, Piece, PieceFn, PieceParams, Port, WorldBuilder};
 pub use gpu::{GpuCell, LIGHTS_PER_CELL, LightBake, LightRef, pack_cell, pack_cells};
-pub use march::{Hit, Surf, clear_line, is_open_sky_cell, march, march_physical};
+pub use march::{Hit, Surf, clear_line, is_open_sky_cell, march, march_physical, march_primary};
 pub use motion::{Body, Moved, can_stand, try_move};
 pub use nav::{
     NavOptions, NavPath, NavPoint, NavSteer, PathFollower, cell_path, direction_to, door_point, find_path,

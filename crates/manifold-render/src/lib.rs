@@ -79,8 +79,9 @@ pub use device::{
 };
 pub use device::{GPU_TIMESTAMPS_ENV, OPTIONAL_FEATURES, features_to_request, required_features};
 pub use env::{
-    DEFAULT_PHYSICAL_EV100, EV100_UNITY, EnvUniforms, PHYSICAL_MAX_RAY_STEPS, PHYSICAL_PRIMARY_RANGE, STYL_TO_NITS,
-    ev100_to_exposure, gradient_sky_sh, sun_disc_radiance,
+    DEFAULT_PHYSICAL_EV100, EV100_UNITY, EnvUniforms, MIN_PRIMARY_RANGE, MIN_SUN_SHADOW_REACH, PHYSICAL_MAX_RAY_STEPS,
+    PHYSICAL_PRIMARY_RANGE, STYL_TO_NITS, STYLISED_PRIMARY_RANGE, SUN_SHADOW_REACH, ev100_to_exposure, gradient_sky_sh,
+    sun_disc_radiance,
 };
 pub use env_map::{
     EnvironmentMap, ExtractedSun, GRADIENT_SKY_NITS_PER_LUX, PreparedEnvironment, load_environment_hdr,
@@ -127,7 +128,7 @@ use manifold_assets::{
     AtlasRect, GpuBvhNode, GpuMeshInst, GpuMeshTri, MESH_TEX_SIZE, MeshGpuFrame, decal_atlas, decor_atlas, sprite_atlas,
 };
 use manifold_core::gpu::GpuCell;
-use manifold_core::march::{Surf, march, march_physical};
+use manifold_core::march::{Surf, march_physical, march_primary};
 use manifold_core::view::{Camera, GpuSprite, HudState, MAX_SPRITES, PostEffectsState, SpriteInst};
 use manifold_core::view::{MAX_DECALS_PER_CELL, MAX_PLACED_DECALS, PlacedDecal};
 use manifold_core::world::{SkySettings, World};
@@ -332,6 +333,25 @@ pub struct RenderConfig {
     /// (`--quality medium` is `High`, so it runs there too).
     #[serde(default = "default_fog_shafts")]
     pub fog_shafts: bool,
+    /// Primary-ray range in cells: how far the camera sees before a ray "runs out". `0` (the
+    /// default) means the shading model's own range, [`STYLISED_PRIMARY_RANGE`] (60) or
+    /// [`PHYSICAL_PRIMARY_RANGE`] (160), which is also the largest value: the range can only be
+    /// shortened (down to [`MIN_PRIMARY_RANGE`]), to save walk time in a foggy or enclosed level.
+    /// Non-finite and negative values mean the default; [`RenderConfig::primary_range`] gives the
+    /// range in use. A ray that runs out while rising under open sky is sky; any other is a miss
+    /// (the fog colour in stylised shading, the far field in physical).
+    #[serde(default)]
+    pub view_range: f32,
+    /// Physical shading only: how far a sun shadow ray is walked, in cells along the ray. `0`
+    /// (the default) means [`SUN_SHADOW_REACH`] (96), which is also the largest value; smaller
+    /// values (down to [`MIN_SUN_SHADOW_REACH`]) make a low sun cheaper, since the walk of a
+    /// shadow ray grows with its horizontal run. An unblocked ray that runs out of reach is lit
+    /// in an open-sky cell (sky ceiling or `flag::OPEN_BOUNDARY`) and shadowed elsewhere, so a
+    /// shorter reach only drops the shadows of occluders farther away than the reach. It applies
+    /// to the pixel, reflection and probe sun rays alike. Non-finite and negative values mean
+    /// the default; [`RenderConfig::effective_sun_shadow_reach`] gives the reach in use.
+    #[serde(default)]
+    pub sun_shadow_reach: f32,
 }
 
 fn default_fog_shafts() -> bool {
@@ -352,6 +372,8 @@ impl Default for RenderConfig {
             denoise: Denoise::Filtered,
             physical: PhysicalOptions::default(),
             fog_shafts: true,
+            view_range: 0.0,
+            sun_shadow_reach: 0.0,
         }
     }
 }
@@ -410,6 +432,34 @@ impl RenderConfig {
             PHYSICAL_RCAS_SHARPNESS
         } else {
             self.rcas_sharpness
+        }
+    }
+
+    /// The primary-ray range in cells that `shading` traces with: [`RenderConfig::view_range`]
+    /// clamped to [`MIN_PRIMARY_RANGE`]..=the model's default, or that default
+    /// ([`STYLISED_PRIMARY_RANGE`], [`PHYSICAL_PRIMARY_RANGE`]) when `view_range` is 0, negative
+    /// or not finite. Written to `EnvUniforms.ranges.x`; pass it to the CPU twins
+    /// (`march_primary`, `march_physical`, [`trace_primary_with_mesh_layers`]).
+    pub fn primary_range(&self, shading: ShadingModel) -> f32 {
+        let default = match shading {
+            ShadingModel::Stylised => STYLISED_PRIMARY_RANGE,
+            ShadingModel::Physical => PHYSICAL_PRIMARY_RANGE,
+        };
+        if self.view_range.is_finite() && self.view_range > 0.0 {
+            self.view_range.clamp(MIN_PRIMARY_RANGE, default)
+        } else {
+            default
+        }
+    }
+
+    /// The reach in cells of physical sun shadow rays: [`RenderConfig::sun_shadow_reach`] clamped
+    /// to [`MIN_SUN_SHADOW_REACH`]..=[`SUN_SHADOW_REACH`], or [`SUN_SHADOW_REACH`] when it is 0,
+    /// negative or not finite. Written to `EnvUniforms.ranges.z`.
+    pub fn effective_sun_shadow_reach(&self) -> f32 {
+        if self.sun_shadow_reach.is_finite() && self.sun_shadow_reach > 0.0 {
+            self.sun_shadow_reach.clamp(MIN_SUN_SHADOW_REACH, SUN_SHADOW_REACH)
+        } else {
+            SUN_SHADOW_REACH
         }
     }
 }
@@ -3599,6 +3649,8 @@ impl Renderer {
         let ids_map = ids_stage.slice(..).get_mapped_range().expect(READBACK_FAILED);
 
         let aspect = rw as f32 / rh as f32;
+        let primary_range =
+            self.config.primary_range(if phys { ShadingModel::Physical } else { ShadingModel::Stylised });
         let mut total = 0usize;
         let mut exact_matches = 0usize;
         let mut max_dist_diff = 0.0f32;
@@ -3612,9 +3664,9 @@ impl Renderer {
                 let nx = ((px as f32 + 0.5) / rw as f32) * 2.0 - 1.0;
                 let dir = camera.ray(nx, ny, aspect);
                 let cpu_hit = if phys {
-                    march_physical(world, camera.cell, camera.pos, dir, PHYSICAL_PRIMARY_RANGE, PHYSICAL_MAX_RAY_STEPS)
+                    march_physical(world, camera.cell, camera.pos, dir, primary_range, PHYSICAL_MAX_RAY_STEPS)
                 } else {
-                    march(world, camera.cell, camera.pos, dir, PARITY_RANGE, PARITY_MAX_STEPS)
+                    march_primary(world, camera.cell, camera.pos, dir, primary_range, PARITY_MAX_STEPS)
                 };
 
                 let p_off = (px * 16) as usize;
