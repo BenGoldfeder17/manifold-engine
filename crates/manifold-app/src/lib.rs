@@ -16,6 +16,9 @@
 
 #![forbid(unsafe_code)]
 
+mod export_audio;
+pub use export_audio::{EXPORT_AUDIO_FRAMES, export_game_audio};
+
 use manifold_assets::AtlasImage;
 use manifold_audio::{AudioBus, AudioEngine};
 use manifold_core::view::{GameStatus, MAX_PLAYERS, PostProfile};
@@ -103,6 +106,12 @@ pub struct AppOptions {
     /// a window or touching a GPU, print median/p90 tick & visual-build timings plus player state,
     /// and exit cleanly.
     pub simulate_secs: Option<f32>,
+    /// Export the sounds the game registers from code and exit (`--export-audio <dir>`; default
+    /// `None`): no window or GPU; [`export_game_audio`] runs [`EXPORT_AUDIO_FRAMES`] frames and
+    /// writes them to `<dir>/registered_sounds/`, for `manifold audio list --dir <game assets>
+    /// --dir <engine assets> --dir <dir>` and the other CLI audio tools (it prints that command
+    /// with the game's assets search path).
+    pub export_audio: Option<PathBuf>,
 }
 
 impl Default for AppOptions {
@@ -121,6 +130,7 @@ impl Default for AppOptions {
             start_view: None,
             target_fps: None,
             simulate_secs: None,
+            export_audio: None,
         }
     }
 }
@@ -290,6 +300,7 @@ pub const APP_FLAGS: &[&str] = &[
     "--third-person",
     "--first-person",
     "--simulate",
+    "--export-audio",
 ];
 
 /// Whether `flag` is one of [`APP_FLAGS`] (exactly; `--size=800x600` is not).
@@ -481,6 +492,10 @@ impl AppOptions {
                         Ok(secs) if secs.is_finite() && secs > 0.0 => opts.simulate_secs = Some(secs),
                         _ => eprintln!("manifold-app: ignoring --simulate '{v}' (expected seconds above 0)"),
                     }
+                    i += 1;
+                }
+                ("--export-audio", Some(v)) => {
+                    opts.export_audio = Some(PathBuf::from(v));
                     i += 1;
                 }
                 ("--", _) => break,
@@ -976,6 +991,12 @@ pub fn verify_world(
 /// Returns `Err` with a readable message when the window, surface, GPU adapter or device
 /// cannot be created.
 pub fn run_game<G: ManifoldGame + 'static>(mut game: G, opts: AppOptions) -> Result<(), String> {
+    if let Some(dir) = &opts.export_audio {
+        let report = export_game_audio(&mut game, EXPORT_AUDIO_FRAMES, dir)?;
+        let assets = opts.resolved_assets_dirs();
+        print!("{}", export_audio::describe_audio_export(&report, dir, EXPORT_AUDIO_FRAMES, &assets));
+        return Ok(());
+    }
     if let Some(secs) = opts.simulate_secs {
         let stats = run_headless_simulate(&mut game, &opts, secs, |_, _| Vec::new());
         let p = &game.session().player;

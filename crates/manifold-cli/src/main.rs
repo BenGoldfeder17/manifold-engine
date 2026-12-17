@@ -15,7 +15,6 @@ mod reference_cmd;
 use manifold_assets::{
     AssetRegistry, AtlasImage, bake_starter_content, starter_euclidean_blueprint, starter_non_euclidean_blueprint,
 };
-use manifold_audio::AudioCenter;
 use manifold_core::blueprint::LevelBlueprint;
 use manifold_core::validate::validate;
 use manifold_core::view::PostProfile;
@@ -137,7 +136,7 @@ fn subcommand_usage(cmd: &str) -> Option<String> {
     let text = match cmd {
         "info" => "manifold info\n  List GPU adapters, backends and upscaler support.".to_string(),
         "bake-assets" => "manifold bake-assets [--dir assets]\n  Write the Starter Content pack into --dir (default ./assets).".to_string(),
-        "audio" => "manifold audio list [--dir assets]\n  List the Audio Center catalog and report clips that failed to load.\nmanifold audio preview <slug> [--out out/audio_preview.wav] [--secs 2.5] [--dir assets]\n  Render one asset alone (no ambience hum) to a 16-bit stereo WAV (0.1-30 s).\nmanifold audio validate [--dir assets]\n  Check audio/score.toml, audio/palette.toml, every clip they use (exists and decodes), stem\n  lengths, tempo data, and the audio rule actions and music tracks of every level; exit 1 on errors.\nmanifold audio score [--dir assets]\n  Print the resolved score: parameters, states and layers, transitions, auto rules, stingers,\n  bindings, mix routes, per-level states (and the palette's entries).\nmanifold audio timeline <timeline.toml> [--out out/audio_timeline.wav] [--dir assets]\n  Render a scripted timeline offline (deterministic) and print peak, RMS, clicks and transitions.\n  Keys: seconds, sample_rate, hum, ambience, [[cue]] at, state, state_now, fade, params, stinger,\n  event, music, stop_music, level.\nmanifold audio init-score [--dir assets] [--force]\n  Write commented audio/score.toml and audio/palette.toml templates to start from.\nmanifold audio cut <in.wav|.ogg> [--out-dir out/audio_cuts] [--prefix clip] [--threshold 0.03] [--min-silence 0.15] [--min-clip 0.08] [--pad 0.02] [--fade 0.01]\n  Split a field recording into separate WAV clips by RMS loudness with click-free edge fades.\nmanifold audio loop <in.wav|.ogg> [--out out/audio_loop.wav] [--secs 2.0] [--fade 0.15] [--highpass 0] [--half-rate]\n  Find the steadiest stretch of a recording, optionally high-pass and halve sample rate, and equal-power crossfade a seamless WAV loop.".to_string(),
+        "audio" => "manifold audio list [--dir assets]\n  List the Audio Center catalog (bus, length, channels, sample memory, file) and report clips that failed to load.\n  --dir may be repeated (earlier folders win) for list, preview, validate, score and timeline: after a game\n  binary ran with --export-audio out/game_audio, --dir assets --dir out/game_audio also shows the\n  sounds the game registers from code.\nmanifold audio preview <slug> [--out out/audio_preview.wav] [--secs 2.5] [--dir assets]\n  Render one asset alone (no ambience hum) to a 16-bit stereo WAV (0.1-30 s).\nmanifold audio validate [--dir assets]\n  Check audio/score.toml, audio/palette.toml, every clip they use (exists and decodes), stem\n  lengths, tempo data, and the audio rule actions and music tracks of every level; exit 1 on errors.\nmanifold audio score [--dir assets]\n  Print the resolved score: parameters, states and layers, transitions, auto rules, stingers,\n  bindings, mix routes, per-level states (and the palette's entries).\nmanifold audio timeline <timeline.toml> [--out out/audio_timeline.wav] [--dir assets]\n  Render a scripted timeline offline (deterministic) and print peak, RMS, clicks and transitions.\n  Keys: seconds, sample_rate, hum, ambience, [[cue]] at, state, state_now, fade, params, stinger,\n  event, music, stop_music, level.\nmanifold audio init-score [--dir assets] [--force]\n  Write commented audio/score.toml and audio/palette.toml templates to start from.\nmanifold audio cut <in.wav|.ogg> [--out-dir out/audio_cuts] [--prefix clip] [--threshold 0.03] [--min-silence 0.15] [--min-clip 0.08] [--pad 0.02] [--fade 0.01]\n  Split a field recording into separate WAV clips by RMS loudness with click-free edge fades.\nmanifold audio loop <in.wav|.ogg> [--out out/audio_loop.wav] [--secs 2.0] [--fade 0.15] [--highpass 0] [--half-rate]\n  Find the steadiest stretch of a recording, optionally high-pass and halve sample rate, and equal-power crossfade a seamless WAV loop.".to_string(),
         "levels" => "manifold levels list [--dir assets]\nmanifold levels validate [--dir assets] [--strict]\n  List or validate every level in level_playlist.toml (exit 1 if any fails; warnings are printed, and --strict also fails on any warning).".to_string(),
         "validate" => format!("manifold validate [WORLD SOURCE]\n  Print the validation report as JSON (errors, warnings, reachability_warnings); exit 1 if the world has errors.\n  --strict  also exit 1 if there are any warnings.\n{WORLD_FLAGS}"),
         "shot" => format!("manifold shot [WORLD SOURCE] [OPTIONS]\n  Render a screenshot PNG.\nOPTIONS:\n  --out <file.png>  (default out/shot.png)   --size WxH (default 1280x720)\n  --quality off|low|high|ultra   --shading stylised|physical\n  --upscale auto|dlss|tsr|bilinear (metalfx = tsr)\n  --preset native|quality|balanced|performance|ultra   --debug <view>\n  --backend auto|vulkan|dx12|metal   --frames <1-64> (default 4)\n  --showcase <index|name>   --no-hud   --cpu (CPU ray-cast preview, no GPU)\n  --third-person  (player 0's built-in third-person view, snapped fully out)\n  --ui-screen hud|dialogue|pause|codex|codex-npcs|levels|settings|controls\n  --talk-npc <npc_id>   (error if the NPC does not exist)\n{WORLD_FLAGS}"),
@@ -244,7 +243,7 @@ fn cmd_bake_assets(args: &[String]) -> Result<(), String> {
 
 fn cmd_audio(args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
-    let mut dir = PathBuf::from("assets");
+    let dirs = audio_cmd::audio_dirs(args);
     let mut out_path = PathBuf::from(match sub {
         "timeline" => "out/audio_timeline.wav",
         "loop" => "out/audio_loop.wav",
@@ -264,10 +263,8 @@ fn cmd_audio(args: &[String]) -> Result<(), String> {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--dir" if i + 1 < args.len() => {
-                dir = PathBuf::from(&args[i + 1]);
-                i += 1;
-            }
+            // Read by `audio_dirs`.
+            "--dir" if i + 1 < args.len() => i += 1,
             "--out" if i + 1 < args.len() => {
                 out_path = PathBuf::from(&args[i + 1]);
                 i += 1;
@@ -316,15 +313,20 @@ fn cmd_audio(args: &[String]) -> Result<(), String> {
     }
 
     match sub {
-        "validate" => return audio_cmd::validate(&dir),
-        "score" => return audio_cmd::print_score(&dir),
+        "validate" => return audio_cmd::validate(&dirs),
+        "score" => return audio_cmd::print_score(&dirs),
         "timeline" => {
             let file = args.get(1).filter(|s| !s.starts_with("--")).ok_or(
                 "usage: manifold audio timeline <timeline.toml> [--out out/audio_timeline.wav] [--dir assets]",
             )?;
-            return audio_cmd::timeline(&dir, Path::new(file), &out_path);
+            return audio_cmd::timeline(&dirs, Path::new(file), &out_path);
         }
-        "init-score" => return audio_cmd::init_score(&dir, force),
+        "init-score" => {
+            let [dir] = dirs.as_slice() else {
+                return Err("`manifold audio init-score` writes into one folder: give --dir once".into());
+            };
+            return audio_cmd::init_score(dir, force);
+        }
         "cut" => {
             let file = args.get(1).filter(|s| !s.starts_with("--")).ok_or(
                 "usage: manifold audio cut <in.wav|.ogg> [--out-dir out/audio_cuts] [--prefix clip] [--threshold 0.03] [--min-silence 0.15] [--min-clip 0.08] [--pad 0.02] [--fade 0.01]",
@@ -360,31 +362,11 @@ fn cmd_audio(args: &[String]) -> Result<(), String> {
         _ => {}
     }
 
-    let mut center =
-        if dir.is_dir() { AudioCenter::load_from_dir(&dir, 22_050) } else { AudioCenter::builtin_starter(22_050) };
+    let mut center = audio_cmd::load_center(&dirs, 22_050);
 
     match sub {
         "list" | "status" => {
-            let status = center.inspect();
-            println!(
-                "=== Manifold Audio Center ({} registered assets, {} loaded PCM clips) ===",
-                status.registered_assets, status.loaded_pcm_clips
-            );
-            for err in center.load_errors() {
-                println!("  [LOAD ERROR] {err}");
-            }
-            for e in center.entries() {
-                println!(
-                    "  [{:3}] {:<32} | bus={:<8} | cat={:<11} | {:4.2}s | loop={:<5} | {}",
-                    e.clip_id,
-                    e.id,
-                    e.bus.as_str(),
-                    e.category,
-                    e.duration_secs,
-                    e.looping,
-                    e.path
-                );
-            }
+            print!("{}", center.describe_catalog());
             Ok(())
         }
         "preview" => {

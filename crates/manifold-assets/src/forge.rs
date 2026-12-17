@@ -3669,7 +3669,9 @@ fn keep_mesh_source(
 }
 
 /// Import an external `.wav` or `.ogg` audio file into `assets/audio/` or `assets/music/` and
-/// register it in `assets/audio/audio_center.toml`.
+/// register it in `assets/audio/audio_center.toml`. An Ogg Vorbis file with damaged packets is
+/// imported (the engine skips them when it loads the file); what was skipped is printed on
+/// stderr as a warning.
 pub fn import_audio_file(
     audio_path: &Path,
     assets_dir: &Path,
@@ -3687,8 +3689,17 @@ pub fn import_audio_file(
     ensure_catalogs_readable(assets_dir)?;
     // Decode once: rejects files that are not playable and gives the real duration.
     let bytes = fs::read(audio_path).map_err(|e| format!("read '{}': {e}", audio_path.display()))?;
-    let clip = if ext == "wav" { manifold_audio::decode_wav(&bytes) } else { manifold_audio::decode_ogg(&bytes) }
-        .map_err(|e| format!("'{}' is not a playable .{ext} file: {e}", audio_path.display()))?;
+    let clip = if ext == "wav" {
+        manifold_audio::decode_wav(&bytes)
+    } else {
+        manifold_audio::decode_ogg_report(&bytes).map(|d| {
+            for w in d.warnings() {
+                eprintln!("warning: '{}': {w}", audio_path.display());
+            }
+            d.clip
+        })
+    }
+    .map_err(|e| format!("'{}' is not a playable .{ext} file: {e}", audio_path.display()))?;
     let duration_secs = clip.duration_secs();
     let subdir = if is_music { "music" } else { "audio" };
     let target_dir = assets_dir.join(subdir);

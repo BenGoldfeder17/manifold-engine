@@ -29,7 +29,7 @@ pub use npc::{
     ActiveNpcDialogue, NpcEntity, NpcStepContext, NpcStepOutcome, QuestEntry, QuestStatus, ShotSpec,
     aim_projectile_at_player,
 };
-pub use session_audio::{AudioCommand, AudioEmitterDef, SessionAudio};
+pub use session_audio::{AudioCommand, AudioEmitterDef, SessionAudio, SoundRegistration};
 pub use third_person::{OWN_BODY_HIDE_DIST, PlayerView, THIRD_PERSON_AIM_RANGE, ThirdPersonRig, ViewMode};
 pub use weapon::{
     CarriedWeapon, FireMode, MuzzleFlash, WeaponBlast, WeaponDef, WeaponProjectile, WeaponRecoil, WeaponSounds,
@@ -2892,10 +2892,12 @@ impl GameSession {
     /// as a count of cell crossings. That range is the mixer's cut-off for the default rolloff
     /// and a catalog entry gain of 1; a palette sound with a smaller `rolloff` or a larger entry
     /// gain can be cut early, so give it an explicit range with
-    /// [`GameSession::play_sfx_at_range`]. Nothing is queued when the listener cannot hear the
+    /// [`GameSession::play_sfx_at_range`]. A sound this session registered with its own gain or
+    /// rolloff ([`GameSession::register_sound_with`]) is heard as far as those carry it
+    /// ([`GameSession::sound_hearing_range`]). Nothing is queued when the listener cannot hear the
     /// spot. Returns whether it was queued; [`ManifoldGame::sync_audio`] plays the queue.
     pub fn play_sfx_at(&mut self, cell: CellId, pos: [f32; 3], slug: &str, gain: f32) -> bool {
-        let range = manifold_audio::audible_distance(gain).min(MAX_SFX_RANGE);
+        let range = self.sound_hearing_range(slug, gain);
         self.play_sfx_at_range(cell, pos, slug, gain, range)
     }
 

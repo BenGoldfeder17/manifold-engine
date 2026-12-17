@@ -1074,6 +1074,7 @@ dependencies = [
  "cpal",
  "lewton",
  "manifold-core",
+ "ogg",
  "serde",
  "toml",
 ]

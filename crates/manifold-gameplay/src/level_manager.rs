@@ -663,6 +663,7 @@ impl LevelManager {
         );
 
         self.current_index = idx;
+        session.inherit_sound_registrations(&self.session);
         self.session = session;
         self.respawn_timer = None;
         self.progress.current_level_id = desc.id.clone();
@@ -738,6 +739,7 @@ impl LevelManager {
         carry_local_players(&self.session, &mut session);
         session.messages = self.messages.clone();
         session.builtin_message("level_reloaded", &[("level", &desc.id)], 2.5);
+        session.inherit_sound_registrations(&self.session);
         self.session = session;
         self.respawn_timer = None;
         self.world_generation = self.world_generation.wrapping_add(1);
@@ -813,6 +815,7 @@ impl LevelManager {
             carry_local_players(&self.session, &mut session);
             session.hud.level = (self.current_index + 1) as u32;
             session.has_level_manager = true;
+            session.inherit_sound_registrations(&self.session);
             self.session = session;
         }
         self.respawn_timer = None;

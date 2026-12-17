@@ -1,39 +1,59 @@
 //! Offline audio editing tools (`manifold audio cut` and `manifold audio loop`): split field
 //! recordings into individual clips by loudness and carve clean, crossfaded seamless loops.
 
-use crate::{AudioClip, decode_ogg, decode_wav, encode_wav_pcm16};
+use crate::{AudioClip, decode_ogg_report, decode_wav, encode_wav_pcm16};
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::fs;
 use std::path::Path;
 
-/// Decode a `.wav` or `.ogg` file from disk into an [`AudioClip`].
+/// Decode a `.wav` or `.ogg` file from disk into an [`AudioClip`]. An Ogg Vorbis file with
+/// damaged packets still decodes ([`crate::decode_ogg_report`]); what was skipped is printed on
+/// stderr. Use [`decode_audio_file_report`] to get those lines instead.
 pub fn decode_audio_file(path: &Path) -> Result<AudioClip, String> {
+    let (clip, warnings) = decode_audio_file_report(path)?;
+    for w in warnings {
+        eprintln!("manifold-audio: '{}': {w}", path.display());
+    }
+    Ok(clip)
+}
+
+/// [`decode_audio_file`] that returns the decoder's warnings (skipped Vorbis packets, decoding
+/// that stopped early) instead of printing them; empty for a clean file and for every WAV.
+pub fn decode_audio_file_report(path: &Path) -> Result<(AudioClip, Vec<String>), String> {
     let bytes = fs::read(path).map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
+    let ogg = |bytes: &[u8]| {
+        decode_ogg_report(bytes).map(|d| {
+            let warnings = d.warnings();
+            (d.clip, warnings)
+        })
+    };
     if bytes.len() >= 4 && &bytes[..4] == b"RIFF" {
-        return decode_wav(&bytes);
+        return decode_wav(&bytes).map(|c| (c, Vec::new()));
     }
     if bytes.len() >= 4 && &bytes[..4] == b"OggS" {
-        return decode_ogg(&bytes);
+        return ogg(&bytes);
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
-        "wav" => decode_wav(&bytes),
-        "ogg" => decode_ogg(&bytes),
+        "wav" => decode_wav(&bytes).map(|c| (c, Vec::new())),
+        "ogg" => ogg(&bytes),
         _ => Err(format!("unsupported audio format for '{}' (expected .wav or .ogg)", path.display())),
     }
 }
 
-/// Encode an [`AudioClip`] to 16-bit PCM WAV bytes (mono when left == right, else stereo).
+/// Encode an [`AudioClip`] to 16-bit PCM WAV bytes (mono for a mono clip or when left == right,
+/// else stereo).
 pub fn encode_clip_wav(clip: &AudioClip) -> Vec<u8> {
-    let n = clip.samples_left.len().min(clip.samples_right.len());
-    let mono = clip.samples_left[..n].iter().zip(&clip.samples_right[..n]).all(|(l, r)| (l - r).abs() <= 1.0e-6);
+    let n = clip.len_frames();
+    let right = clip.right();
+    let mono = clip.is_mono() || clip.samples_left[..n].iter().zip(&right[..n]).all(|(l, r)| (l - r).abs() <= 1.0e-6);
     if mono {
         encode_wav_pcm16(&clip.samples_left[..n], clip.sample_rate.max(1), 1)
     } else {
         let mut interleaved = Vec::with_capacity(n * 2);
         for i in 0..n {
             interleaved.push(clip.samples_left[i]);
-            interleaved.push(clip.samples_right[i]);
+            interleaved.push(right[i]);
         }
         encode_wav_pcm16(&interleaved, clip.sample_rate.max(1), 2)
     }
@@ -69,9 +89,11 @@ pub struct AudioCutSegment {
     pub clip: AudioClip,
 }
 
-/// Split a recording into individual non-silent clips by windowed RMS loudness.
+/// Split a recording into individual non-silent clips by windowed RMS loudness. The clips of a
+/// mono recording are mono.
 pub fn cut_audio_by_loudness(clip: &AudioClip, opts: &AudioCutOptions) -> Vec<AudioCutSegment> {
-    let n = clip.samples_left.len().min(clip.samples_right.len());
+    let n = clip.len_frames();
+    let clip_right = clip.right();
     let sr = clip.sample_rate;
     if n == 0 || sr == 0 {
         return Vec::new();
@@ -91,7 +113,7 @@ pub fn cut_audio_by_loudness(clip: &AudioClip, opts: &AudioCutOptions) -> Vec<Au
         let e = (s + win).min(n);
         let mut sum_sq = 0.0f32;
         for i in s..e {
-            let m = 0.5 * (clip.samples_left[i] + clip.samples_right[i]);
+            let m = 0.5 * (clip.samples_left[i] + clip_right[i]);
             sum_sq += m * m;
         }
         let rms = (sum_sq / (e - s).max(1) as f32).sqrt();
@@ -141,7 +163,7 @@ pub fn cut_audio_by_loudness(clip: &AudioClip, opts: &AudioCutOptions) -> Vec<Au
         let s = raw_s.saturating_sub(pad_samples);
         let e = (raw_e + pad_samples).min(n);
         let mut left = clip.samples_left[s..e].to_vec();
-        let mut right = clip.samples_right[s..e].to_vec();
+        let mut right = clip_right[s..e].to_vec();
         let len = left.len();
         let fade = fade_samples.min(len / 2);
         for k in 0..fade {
@@ -153,6 +175,9 @@ pub fn cut_audio_by_loudness(clip: &AudioClip, opts: &AudioCutOptions) -> Vec<Au
             right[tail] *= g;
         }
         let peak = left.iter().chain(&right).fold(0.0f32, |acc, &v| acc.max(v.abs()));
+        if clip.is_mono() {
+            right = Vec::new();
+        }
         out.push(AudioCutSegment {
             start_secs: s as f32 / sr as f32,
             end_secs: e as f32 / sr as f32,
@@ -214,14 +239,14 @@ fn downsample_half(samples: &[f32]) -> Vec<f32> {
 }
 
 /// Extract the steadiest stretch of `clip`, apply optional high-pass / half-rate processing, and
-/// equal-power crossfade the seam into a click-free loop.
+/// equal-power crossfade the seam into a click-free loop. The loop of a mono clip is mono.
 pub fn make_seamless_loop(clip: &AudioClip, opts: &AudioLoopOptions) -> Result<AudioClip, String> {
-    let n = clip.samples_left.len().min(clip.samples_right.len());
+    let n = clip.len_frames();
     if n < 8 || clip.sample_rate == 0 {
         return Err("audio clip is too short or has a zero sample rate".into());
     }
     let mut left = clip.samples_left[..n].to_vec();
-    let mut right = clip.samples_right[..n].to_vec();
+    let mut right = clip.right()[..n].to_vec();
     let mut sr = clip.sample_rate;
 
     if opts.highpass_hz.is_finite() && opts.highpass_hz > 0.0 {
@@ -297,6 +322,9 @@ pub fn make_seamless_loop(clip: &AudioClip, opts: &AudioLoopOptions) -> Result<A
         }
     }
 
+    if clip.is_mono() {
+        out_r = Vec::new();
+    }
     Ok(AudioClip { samples_left: out_l, samples_right: out_r, sample_rate: sr })
 }
 

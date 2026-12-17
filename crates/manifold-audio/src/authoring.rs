@@ -299,12 +299,14 @@ impl AudioCenter {
         o
     }
 
-    /// Check the loaded audio content: load errors, clips the score and palette use that have
+    /// Check the loaded audio content: load errors, files that loaded with skipped packets (as
+    /// warnings), clips the score and palette use that have
     /// no decoded audio, stems of one state with different lengths, tempo data, beat / bar
     /// sync from states without tempo, and a game score in which nothing plays the level track.
     pub fn validate_content(&self) -> AudioValidation {
         let mut v = AudioValidation::default();
         v.errors.extend(self.load_errors.iter().cloned());
+        v.warnings.extend(self.load_warnings.iter().map(|w| format!("audio file loaded with a work-around: {w}")));
         let d = &self.director;
         let s = &d.score;
         let needs_pcm = |slug: &str, ctx: &str, v: &mut AudioValidation| {
@@ -320,8 +322,8 @@ impl AudioCenter {
             for l in &st.layers {
                 if let ClipRef::Slug(slug) = &l.clip {
                     needs_pcm(slug, &ctx, &mut v);
-                    if let Some(c) = self.clip(slug) {
-                        lens.push((slug.clone(), c.duration_secs_f64(), c.sample_rate));
+                    if let Some(c) = self.stored_clip(slug) {
+                        lens.push((slug.clone(), c.duration_secs_f64(), c.sample_rate()));
                     }
                 }
             }
