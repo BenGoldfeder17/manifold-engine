@@ -20,8 +20,9 @@ pub const HURT_FLASH_SECS: f32 = 0.45;
 
 /// Take `amount` health from `p` (player `player`), start its hurt feedback and report
 /// [`GameEvent::PlayerDamaged`]. Returns the health removed: 0 (and nothing happens) for an
-/// amount that is not finite and positive, a down player, or a player without health left.
-/// Death is the caller's business.
+/// amount that is NaN or not positive, a down player, or a player without health left. An
+/// infinite amount takes all the health, as the engine's own sources always did (the public
+/// calls refuse it before getting here). Death is the caller's business.
 pub(crate) fn apply_hurt(
     p: &mut CharacterController,
     player: usize,
@@ -30,7 +31,7 @@ pub(crate) fn apply_hurt(
     from: Option<(CellId, [f32; 2])>,
     events: &mut Vec<GameEvent>,
 ) -> f32 {
-    if !amount.is_finite() || amount <= 0.0 || p.down || p.health.is_nan() || p.health <= 0.0 {
+    if amount.is_nan() || amount <= 0.0 || p.down || p.health.is_nan() || p.health <= 0.0 {
         return 0.0;
     }
     let removed = amount.min(p.health);
@@ -134,7 +135,7 @@ impl GameSession {
     }
 
     fn damage_player_at(&mut self, player: usize, amount: f32, source: &str, from: Option<(CellId, [f32; 2])>) -> f32 {
-        if self.status != GameStatus::Playing || player >= self.player_count() {
+        if self.status != GameStatus::Playing || player >= self.player_count() || !amount.is_finite() {
             return 0.0;
         }
         let mut events = std::mem::take(&mut self.pending_events);

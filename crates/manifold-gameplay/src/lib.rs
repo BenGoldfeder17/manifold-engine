@@ -2870,7 +2870,7 @@ impl GameSession {
                             player
                         };
                         self.hurt_player(who, amount, "rule", None, events_out);
-                    } else {
+                    } else if !amount.is_nan() {
                         let p = self.rule_target_mut(player);
                         p.health = (p.health - amount).max(0.0);
                     }
@@ -3464,6 +3464,14 @@ impl GameSession {
             if !events.is_empty() {
                 self.note_audio_events(&events);
             }
+            if matches!(self.status, GameStatus::GameOver | GameStatus::Victory) {
+                // The game has ended, not stopped: the hurt flash of the last hit fades out
+                // instead of staying on the end screen.
+                for g in &mut self.guests {
+                    g.tick_hurt(dt);
+                }
+                self.player.tick_hurt(dt);
+            }
             return SessionStepOut {
                 event_players: vec![None; events.len()],
                 events,
@@ -4054,7 +4062,8 @@ impl GameSession {
                     }
                 }
                 PhysicsEvent::ProjectileHitPlayer { damage, owner_id, player, .. } => {
-                    if player >= self.player_count() {
+                    // A shot with a NaN damage does nothing (it used to zero the health).
+                    if player >= self.player_count() || damage.is_nan() {
                         continue;
                     }
                     if damage > 0.0 {
