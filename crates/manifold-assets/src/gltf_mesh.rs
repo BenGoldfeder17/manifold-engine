@@ -263,6 +263,14 @@ impl Interpolation {
     }
 }
 
+/// Keyframe values of one [`AnimChannel`]: the node's local translation, rotation or scale at each
+/// key (relative to its parent).
+///
+/// A channel **replaces** that component of the node's own transform while its clip plays; the
+/// values are not offsets added to the node's rest value. To move a node resting at `[0, 0, 1]`
+/// up by 0.25 the key is `[0, 0, 1.25]`, and to turn a node from its rest rotation the key is
+/// `quat_mul(rest, delta)` ([`crate::math::quat_mul`]). Components without a channel in the clip
+/// keep the node's own value.
 #[derive(Clone, Debug)]
 pub enum ChannelValues {
     Translation(Vec<[f32; 3]>),
@@ -283,8 +291,11 @@ impl ChannelValues {
     }
 }
 
+/// Keyframes of one component (translation, rotation or scale) of one node. The sampled value
+/// replaces the node's own, see [`ChannelValues`].
 #[derive(Clone, Debug)]
 pub struct AnimChannel {
+    /// Index into [`MeshAsset::nodes`].
     pub node_idx: usize,
     pub times: Vec<f32>,
     pub values: ChannelValues,
@@ -333,11 +344,18 @@ impl AnimationClip {
     }
 }
 
+/// One node of a mesh's hierarchy. `translation`, `rotation` and `scale` are its rest transform
+/// relative to its parent (the rest pose, [`MeshAsset::rest_triangles`]). An animation channel
+/// replaces the component it targets while its clip plays (see [`ChannelValues`]); the others
+/// keep these values.
 #[derive(Clone, Debug)]
 pub struct MeshNode {
     pub name: String,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
+    /// A local matrix given by an imported file in place of translation / rotation / scale. It is
+    /// used while no channel of the playing clip targets the node; as soon as one does, the node
+    /// is posed from `translation`, `rotation` and `scale` (with the channel's values) instead.
     pub base_matrix: Option<Mat4>,
     pub translation: [f32; 3],
     pub rotation: Quat,
@@ -384,6 +402,11 @@ pub struct StaticTri {
 
 #[derive(Clone, Debug)]
 pub struct MeshPart {
+    /// The node this part is attached to. The part's vertices are in that node's space: the
+    /// node's world transform (its own translation, rotation and scale on top of its parents')
+    /// is applied to them, so a vertex at `[0.1, 0, 0]` on a node at `[1, 0, 0]` is at
+    /// `[1.1, 0, 0]`, and the part turns about the node's origin. Skinned parts are the
+    /// exception (see [`MeshAsset::skin`]).
     pub node_idx: usize,
     pub vertices: Vec<MeshVertex>,
     pub tris: Vec<StaticTri>,
@@ -1156,10 +1179,41 @@ impl MeshAsset {
     }
 
     /// Normalised posed triangles of clip `clip` at `time_secs`, in the mesh's own order (before
-    /// BVH reordering). An unknown clip gives the rest pose.
+    /// BVH reordering). An unknown clip gives the rest pose; call [`MeshAsset::rest_triangles`]
+    /// to ask for the rest pose outright.
     pub fn posed_triangles(&self, clip: usize, time_secs: f32) -> Vec<GpuMeshTri> {
         let clip = self.animations.get(clip).filter(|c| c.is_playable()).map(|_| clip);
         self.normalized(self.evaluate_raw_tris(clip, time_secs))
+    }
+
+    /// Normalised triangles of the rest pose, in the mesh's own order: every node at its own
+    /// translation, rotation and scale (or matrix), with no animation clip applied. For an
+    /// animated mesh this is not clip 0 at time 0 (that is `posed_triangles(0, 0.0)`). Like
+    /// [`MeshAsset::posed_triangles`], the triangles carry no opacity micromaps.
+    pub fn rest_triangles(&self) -> Vec<GpuMeshTri> {
+        self.normalized(self.evaluate_raw_tris(None, 0.0))
+    }
+
+    /// World matrix of every node in the rest pose: `node_world_matrices(None, 0.0)`.
+    pub fn rest_node_world_matrices(&self) -> Vec<Mat4> {
+        self.node_world_matrices(None, 0.0)
+    }
+
+    /// BVH of the rest pose ([`MeshAsset::rest_triangles`]). The public `rest_bvh` field of an
+    /// animated mesh holds clip 0 at time 0 instead, so it is not the rest pose there.
+    ///
+    /// The triangles of the result carry opacity micromaps, for static and animated meshes
+    /// alike (it is a fixed pose). A static mesh returns a copy of its cached BVH; an animated
+    /// mesh builds a new one on every call, so keep the result instead of calling this per frame.
+    pub fn rest_pose_bvh(&self) -> BuiltBvh {
+        match self.rest_bvh_ref() {
+            Some(rest) => rest.clone(),
+            None => {
+                let mut tris = self.rest_triangles();
+                pack_opacity_micromap(&mut tris, self);
+                build_bvh(&tris)
+            }
+        }
     }
 
     fn normalized(&self, mut tris: Vec<GpuMeshTri>) -> Vec<GpuMeshTri> {
@@ -1173,7 +1227,10 @@ impl MeshAsset {
         tris
     }
 
-    /// World matrix of every node for clip `clip` at `time_secs` (`None` = rest pose).
+    /// World matrix of every node for clip `clip` at `time_secs` (`None` = rest pose). Each
+    /// channel of the clip replaces the translation, rotation or scale of its node (it is not
+    /// added to the node's own value); a node the clip has no channel for keeps its rest
+    /// transform.
     pub fn node_world_matrices(&self, clip: Option<usize>, time_secs: f32) -> Vec<Mat4> {
         let mut local_t: Vec<[f32; 3]> = self.nodes.iter().map(|n| n.translation).collect();
         let mut local_r: Vec<Quat> = self.nodes.iter().map(|n| n.rotation).collect();
@@ -1369,20 +1426,29 @@ impl MeshAsset {
             }
             let m = world_mats.get(part.node_idx).copied().unwrap_or(MAT4_IDENTITY);
             let nmat = normal_matrix(&m);
+            // A node that mirrors (negative determinant: an odd number of negative scales) turns
+            // every triangle inside out, and the cofactor matrix then points normals inward.
+            // Reverse the winding and the normals (and the tangent handedness) so the surface
+            // still faces out, as glTF asks of a mirrored node.
+            let mirrored = mat4_linear_det(&m) < 0.0;
+            let n_sign = if mirrored { -1.0f32 } else { 1.0 };
             let posed_tan: Vec<[f32; 4]> = if has_tangents {
                 part.surface
                     .tangents
                     .iter()
                     .map(|t| {
                         let td = map_p(mat4_transform_dir(&m, [t[0], t[1], t[2]]));
-                        [td[0], td[1], td[2], t[3]]
+                        [td[0], td[1], td[2], t[3] * n_sign]
                     })
                     .collect()
             } else {
                 Vec::new()
             };
             for (tri_idx, st) in part.tris.iter().enumerate() {
-                let [i0, i1, i2] = st.indices.map(|i| i as usize);
+                let [i0, mut i1, mut i2] = st.indices.map(|i| i as usize);
+                if mirrored {
+                    std::mem::swap(&mut i1, &mut i2);
+                }
                 let (Some(va), Some(vb), Some(vc)) =
                     (part.vertices.get(i0), part.vertices.get(i1), part.vertices.get(i2))
                 else {
@@ -1397,7 +1463,7 @@ impl MeshAsset {
                 // Per-vertex normals; a vertex without one uses the face normal. Equal vertex
                 // normals (the usual case for procedural meshes) keep the triangle flat-shaded.
                 let vn = |v: &MeshVertex| {
-                    let n_raw = map_p(mat3_mul_vec(&nmat, v.normal));
+                    let n_raw = map_p(mat3_mul_vec(&nmat, v.normal)).map(|c| c * n_sign);
                     if (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]) > 1e-12 {
                         oct_encode_snorm16(normalize3(n_raw))
                     } else {
@@ -1604,6 +1670,11 @@ fn normal_matrix(m: &Mat4) -> [[f32; 3]; 3] {
     out
 }
 
+/// Determinant of the upper-left 3x3 of `m`: negative when `m` mirrors.
+fn mat4_linear_det(m: &Mat4) -> f32 {
+    dot3([m[0][0], m[0][1], m[0][2]], cross3([m[1][0], m[1][1], m[1][2]], [m[2][0], m[2][1], m[2][2]]))
+}
+
 fn mat3_mul_vec(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     [
         m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
@@ -1685,6 +1756,14 @@ fn sample_quat(times: &[f32], v: &[Quat], interp: Interpolation, t: f32) -> Quat
 /// map `u` around the circumference (`i / sides`) and `v` up the side (`0` at the bottom), with
 /// caps mapped planar around `(0.5, 0.5)`; spheres map `u` around and `v` from the top pole (`0`)
 /// to the bottom pole (`1`); tori map `u` around the ring and `v` around the tube.
+///
+/// Everything is in the space of the builder's node (see [`MeshPart::node_idx`]). By default every
+/// triangle gets three vertices of its own and one normal (flat shading). For shared vertices and
+/// smooth shading use [`PartBuilder::add_vertex`] with [`PartBuilder::add_indexed_tri`],
+/// [`PartBuilder::add_indexed_mesh`], [`PartBuilder::add_tri_smooth`],
+/// [`PartBuilder::set_smooth`] (curved primitives) or [`PartBuilder::smooth_normals`] (everything
+/// added so far). [`PartBuilder::set_transform`] turns, moves or scales what is added next, and
+/// the `*_lean` primitives make the same shapes from fewer triangles.
 pub struct PartBuilder {
     node_idx: usize,
     vertices: Vec<MeshVertex>,
@@ -1692,7 +1771,13 @@ pub struct PartBuilder {
     tex_layer: u32,
     metallic: f32,
     alpha_cutoff: f32,
+    /// Transform applied to what is added (`set_transform`).
+    xf: Option<part_ext::PartXf>,
+    /// Smooth normals on curved primitives (`set_smooth`).
+    smooth: bool,
 }
+
+mod part_ext;
 
 impl PartBuilder {
     pub fn new(node_idx: usize) -> Self {
@@ -1703,6 +1788,8 @@ impl PartBuilder {
             tex_layer: NO_MESH_TEX,
             metallic: 0.0,
             alpha_cutoff: 0.0,
+            xf: None,
+            smooth: false,
         }
     }
 
@@ -1736,6 +1823,7 @@ impl PartBuilder {
         rough: f32,
         emit: f32,
     ) {
+        let (pts, uvs, [normal, ..]) = self.xf_corners(pts, uvs, [normal; 3]);
         let base = self.vertices.len() as u32;
         for i in 0..3 {
             self.vertices.push(MeshVertex { pos: pts[i], normal, uv: uvs[i], color });
@@ -1881,20 +1969,23 @@ impl PartBuilder {
             let p01 = [center_xy[0] + c0 * r1, center_xy[1] + s0 * r1, z1];
             let cap = |c: f32, s: f32| [0.5 + 0.5 * c, 0.5 + 0.5 * s];
 
+            let (n0, n1) = (normalize3([c0, s0, slope_z]), normalize3([c1, s1, slope_z]));
             if r1 <= 1e-4 {
-                self.add_tri_uv(
+                self.tri_sn(
                     [p00, p10, [center_xy[0], center_xy[1], z1]],
                     [[u0, 0.0], [u1, 0.0], [0.5 * (u0 + u1), 1.0]],
                     side_n,
+                    [n0, n1, side_n],
                     color,
                     rough,
                     emit,
                 );
             } else {
-                self.add_quad_uv(
+                self.quad_sn(
                     [p00, p10, p11, p01],
                     [[u0, 0.0], [u1, 0.0], [u1, 1.0], [u0, 1.0]],
                     side_n,
+                    [n0, n1, n1, n0],
                     color,
                     rough,
                     emit,
@@ -1947,10 +2038,11 @@ impl PartBuilder {
             let p11 = [x1, cy + c1 * radius, cz + s1 * radius];
             let p01 = [x1, cy + c0 * radius, cz + s0 * radius];
             let cap = |c: f32, s: f32| [0.5 + 0.5 * c, 0.5 + 0.5 * s];
-            self.add_quad_uv(
+            self.quad_sn(
                 [p00, p01, p11, p10],
                 [[u0, 0.0], [u0, 1.0], [u1, 1.0], [u1, 0.0]],
                 [0.0, cm, sm],
+                [[0.0, c0, s0], [0.0, c0, s0], [0.0, c1, s1], [0.0, c1, s1]],
                 color,
                 rough,
                 emit,
@@ -2005,14 +2097,15 @@ impl PartBuilder {
                     ([center[0] + radius * n[0], center[1] + radius * n[1], center[2] + radius * n[2]], n)
                 };
                 let (p00, n00) = pt(sv0, cv0, su0, cu0);
-                let (p10, _) = pt(sv0, cv0, su1, cu1);
+                let (p10, n10) = pt(sv0, cv0, su1, cu1);
                 let (p11, n11) = pt(sv1, cv1, su1, cu1);
-                let (p01, _) = pt(sv1, cv1, su0, cu0);
+                let (p01, n01) = pt(sv1, cv1, su0, cu0);
                 let avg_n = normalize3([n00[0] + n11[0], n00[1] + n11[1], n00[2] + n11[2]]);
-                self.add_quad_uv(
+                self.quad_sn(
                     [p00, p01, p11, p10],
                     [[tu0, tv0], [tu0, tv1], [tu1, tv1], [tu1, tv0]],
                     avg_n,
+                    [n00, n01, n11, n10],
                     color,
                     rough,
                     emit,
@@ -2051,14 +2144,15 @@ impl PartBuilder {
                     ([center[0] + rad * ca, center[1] + rad * sa, center[2] + minor_r * sb], [cb * ca, cb * sa, sb])
                 };
                 let (p00, n00) = pt(sa0, ca0, b0);
-                let (p10, _) = pt(sa1, ca1, b0);
+                let (p10, n10) = pt(sa1, ca1, b0);
                 let (p11, n11) = pt(sa1, ca1, b1);
-                let (p01, _) = pt(sa0, ca0, b1);
+                let (p01, n01) = pt(sa0, ca0, b1);
                 let n = normalize3([n00[0] + n11[0], n00[1] + n11[1], n00[2] + n11[2]]);
-                self.add_quad_uv(
+                self.quad_sn(
                     [p00, p10, p11, p01],
                     [[tu0, tv0], [tu1, tv0], [tu1, tv1], [tu0, tv1]],
                     n,
+                    [n00, n10, n11, n01],
                     color,
                     rough,
                     emit,
