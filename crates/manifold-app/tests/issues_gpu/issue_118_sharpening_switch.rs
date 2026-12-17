@@ -75,6 +75,7 @@ fn shot(game: &mut Switcher, opts: &AppOptions, name: &str) {
 
 #[test]
 fn switching_models_in_the_hook_moves_the_sharpening_default() {
+    let _gpu = crate::gpu_lock();
     let opts = AppOptions::from_args(&args(&["--shading", "physical", "--quality", "off", "--size", "160x90"]));
     let ctx = match create_headless_context(opts.backend) {
         Ok(ctx) => ctx,

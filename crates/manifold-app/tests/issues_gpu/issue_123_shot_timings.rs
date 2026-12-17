@@ -22,6 +22,7 @@ fn args(list: &[&str]) -> Vec<String> {
 
 #[test]
 fn headless_timing_flag_parses() {
+    let _gpu = crate::gpu_lock();
     assert_eq!(AppOptions::default().headless_frame_timing, HeadlessFrameTiming::Fixed);
     let parse = |v: &str| AppOptions::from_args(&args(&["--headless-timing", v])).headless_frame_timing;
     assert_eq!(parse("fixed"), HeadlessFrameTiming::Fixed);
@@ -42,6 +43,7 @@ fn headless_timing_flag_parses() {
 
 #[test]
 fn timing_report_names_passes_and_cpu_parts() {
+    let _gpu = crate::gpu_lock();
     let pass = |frame: u64, gbuffer: f64, post: f64| PassTimings {
         passes: vec![(PassId::Gbuffer, gbuffer), (PassId::Post, post)],
         traced_ms: gbuffer,
@@ -193,6 +195,7 @@ fn check_frame_timings(stats: &ScriptedShotStats, frames: usize, views: usize) {
 
 #[test]
 fn every_frame_of_a_shot_is_broken_down() {
+    let _gpu = crate::gpu_lock();
     let o = opts(320, 180);
     if no_gpu(&o) {
         return;
@@ -214,6 +217,7 @@ fn every_frame_of_a_shot_is_broken_down() {
 
 #[test]
 fn split_screen_shot_is_broken_down_per_view() {
+    let _gpu = crate::gpu_lock();
     let mut o = opts(320, 240);
     o.local_players = 2;
     if no_gpu(&o) {
@@ -233,6 +237,7 @@ fn split_screen_shot_is_broken_down_per_view() {
 /// frame: before the fix it handed back its last drawn frame again on every later frame.
 #[test]
 fn split_screen_view_without_a_player_is_not_timed() {
+    let _gpu = crate::gpu_lock();
     let mut o = opts(320, 240);
     o.local_players = 2;
     if no_gpu(&o) {
@@ -270,6 +275,7 @@ fn split_screen_view_without_a_player_is_not_timed() {
 /// no target set, and the default mode ignores `target_fps` as before.
 #[test]
 fn fixed_timing_ignores_target_fps() {
+    let _gpu = crate::gpu_lock();
     let mut o = opts(640, 480);
     o.target_fps = Some(240.0);
     if no_gpu(&o) {
@@ -300,6 +306,7 @@ fn fixed_timing_ignores_target_fps() {
 /// window's controller and the options' tunables (`AppOptions::dynamic_resolution`).
 #[test]
 fn simulated_slow_frames_lower_the_traced_height() {
+    let _gpu = crate::gpu_lock();
     let mut o = opts(640, 480);
     o.target_fps = Some(60.0);
     o.headless_frame_timing = HeadlessFrameTiming::Simulated(1.0 / 20.0);
@@ -337,6 +344,7 @@ fn simulated_slow_frames_lower_the_traced_height() {
 /// Measured mode hands the game the real time of the frame before.
 #[test]
 fn measured_timing_reports_the_previous_frame() {
+    let _gpu = crate::gpu_lock();
     let mut o = opts(320, 180);
     o.headless_frame_timing = HeadlessFrameTiming::Measured;
     if no_gpu(&o) {

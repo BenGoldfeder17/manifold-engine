@@ -67,6 +67,7 @@ fn args(list: &[&str]) -> Vec<String> {
 
 #[test]
 fn a_new_session_is_stylised_and_replace_world_keeps_what_was_set() {
+    let _gpu = crate::gpu_lock();
     let mut s = GameSession::new(world(), AssetRegistry::builtin_starter(), PostProfile::CleanModern);
     assert_eq!(s.shading, ShadingModel::Stylised);
     assert!(s.physical_post_defaults);
@@ -80,6 +81,7 @@ fn a_new_session_is_stylised_and_replace_world_keeps_what_was_set() {
 
 #[test]
 fn the_game_knows_the_active_model_from_its_first_step() {
+    let _gpu = crate::gpu_lock();
     let stylised = AppOptions::from_args(&args(&["--size", "160x90"]));
     let ctx = match create_headless_context(stylised.backend) {
         Ok(ctx) => ctx,
