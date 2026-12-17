@@ -340,7 +340,11 @@ pub struct RenderConfig {
     /// Physical mode only: shadow the fog's sun glow (`HeightFog::phase_g`) so haze in the shade
     /// does not glow and light shafts appear (default `true`). It adds a quarter-resolution pass
     /// that runs only with fog, a sun glow, the sun or moon up and ray quality `High` or `Ultra`
-    /// (`--quality medium` is `High`, so it runs there too).
+    /// (`--quality medium` is `High`, so it runs there too). Its shader is built when a physical
+    /// renderer at one of those qualities is prepared, whether or not the level has fog, so that
+    /// no frame waits for it: measured on one machine, about 40 ms more at start-up, and about 1 s
+    /// more the first time after a shader or driver change. A game without fog avoids that with
+    /// `fog_shafts = false`.
     #[serde(default = "default_fog_shafts")]
     pub fog_shafts: bool,
     /// Primary-ray range in cells: how far the camera sees before a ray "runs out". `0` (the
