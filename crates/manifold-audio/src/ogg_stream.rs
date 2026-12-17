@@ -166,9 +166,13 @@ impl LinkEnd {
         let mut head = 0;
         if self.pages == 0 {
             // Trust the first page's count only when it is whole (the first packet of a stream
-            // gives no frames, so a page with one packet says nothing).
-            if self.page_packets >= 2 && !self.page_damaged {
-                self.start = granule as i64 - self.frames.saturating_sub(self.ahead) as i64;
+            // gives no frames, so a page with one packet says nothing), and only when the
+            // granule position is one: a value of 2^63 or more is negative in the Ogg format
+            // (-1 is filtered out before), i.e. damage.
+            let given = i64::try_from(self.frames.saturating_sub(self.ahead)).ok();
+            let start = i64::try_from(granule).ok().zip(given).and_then(|(g, n)| g.checked_sub(n));
+            if let Some(start) = start.filter(|_| self.page_packets >= 2 && !self.page_damaged) {
+                self.start = start;
             }
         } else if self.start < 0 {
             let lead_in = self.start.unsigned_abs();
@@ -435,26 +439,31 @@ fn run_stream(input: &[u8], pcm: bool, plan: bool) -> Result<(OggDecode, Option<
             (None, link.empty_packet(page_end))
         } else {
             packets += 1;
-            let nominal = get_decoded_sample_count(&ident, &setup, &pck.data).ok().map(|e| e as u64);
             let had_overlap = !pwr.is_empty();
             let raw_start = out.raw;
-            let n = match read_audio_packet_generic::<InterleavedSamples<i16>>(&ident, &setup, &pck.data, &mut pwr) {
-                Ok(dec) => {
-                    out.plan_packet(&pck.data, raw_start, fresh);
-                    fresh = false;
-                    Some(out.push(&dec.samples, dec.channel_count.max(1)))
-                }
-                // A packet the decoder cannot read (cut short, a header where audio belongs) is
-                // skipped, as libvorbis does; the next packet overlaps with the one before.
-                Err(_) => {
-                    skipped += 1;
-                    // One that failed after taking the overlap state leaves it empty: the next
-                    // packet starts afresh.
-                    fresh |= had_overlap && pwr.is_empty();
-                    None
-                }
-            };
-            (n, link.packet(n.unwrap_or(0) as u64, n.and(nominal), page_end))
+            let (n, nominal) =
+                match read_audio_packet_generic::<InterleavedSamples<i16>>(&ident, &setup, &pck.data, &mut pwr) {
+                    Ok(dec) => {
+                        out.plan_packet(&pck.data, raw_start, fresh);
+                        fresh = false;
+                        // Asked only of a packet that decoded: lewton's `get_decoded_sample_count`
+                        // indexes the mode table with the packet's mode number unchecked, so a
+                        // damaged packet whose mode number is past the last mode would panic there
+                        // (the decode itself refuses it with an error).
+                        let nominal = get_decoded_sample_count(&ident, &setup, &pck.data).ok().map(|e| e as u64);
+                        (Some(out.push(&dec.samples, dec.channel_count.max(1))), nominal)
+                    }
+                    // A packet the decoder cannot read (cut short, a header where audio belongs) is
+                    // skipped, as libvorbis does; the next packet overlaps with the one before.
+                    Err(_) => {
+                        skipped += 1;
+                        // One that failed after taking the overlap state leaves it empty: the next
+                        // packet starts afresh.
+                        fresh |= had_overlap && pwr.is_empty();
+                        (None, None)
+                    }
+                };
+            (n, link.packet(n.unwrap_or(0) as u64, nominal, page_end))
         };
         if head > 0 {
             // The link's frames are the last `before + n` of the clip; its lead-in is at their start.
