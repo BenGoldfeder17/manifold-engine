@@ -470,7 +470,18 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         continue;
       }
       if ((r_t + cur_step.t_exit) > r_tmax || r_steps >= 24u) {
-        if (active_job == 5u) {
+        // The primary run-out rule: a level or rising ray that runs out in an open-sky cell sees
+        // the sky, as if it had reached the lid; any other run-out is a miss (fog colour in a
+        // reflection, nothing for GI).
+        let rc = cells[r_cell];
+        if (r_d.z >= 0.0 && (cell_ceil_mat(rc) == MAT_SKY || (cell_flags(rc) & FLAG_OPEN_BOUNDARY) != 0u)) {
+          let sky_rad = eval_sky_radiance(r_d);
+          if (active_job == 5u) {
+            spec_accum = spec_accum + sky_rad * refl_throughput;
+          } else {
+            diff_irrad = diff_irrad + min(sky_rad, vec3<f32>(3.5)) * (0.52 * diff_energy);
+          }
+        } else if (active_job == 5u) {
           spec_accum = spec_accum + srgb_to_lin(u.fog_info.rgb) * refl_throughput;
         }
         ray_active = false;
