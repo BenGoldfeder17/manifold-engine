@@ -78,9 +78,10 @@ impl AssetRegistry {
     }
 
     /// Choose what [`AssetRegistry::add_large_texture_layer`],
-    /// [`AssetRegistry::add_huge_texture_layer`] and [`AssetRegistry::set_material_override`] do
-    /// from now on when the picture's class is full: demote with a warning (default) or return an
-    /// error. The policy is part of the registry and is cloned with it.
+    /// [`AssetRegistry::add_huge_texture_layer`] (and their `_of_kind` forms) and
+    /// [`AssetRegistry::set_material_override`] do from now on when the picture's class is full:
+    /// demote with a warning (default) or return an error. The policy is part of the registry and
+    /// is cloned with it.
     pub fn set_texture_overflow(&mut self, overflow: TextureOverflow) {
         self.texture_overflow = overflow;
     }

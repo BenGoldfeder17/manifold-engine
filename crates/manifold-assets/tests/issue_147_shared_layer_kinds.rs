@@ -128,3 +128,26 @@ fn set_mesh_layer_kind_retags_a_layer_and_bumps_its_revision() {
     assert!(reg.set_mesh_layer_kind(MeshTexClass::Huge.word(0), MeshLayerKind::Data).is_err());
     assert!(reg.set_mesh_layer_kind(manifold_assets::NO_MESH_TEX, MeshLayerKind::Data).is_err());
 }
+
+#[test]
+fn a_layer_of_any_kind_follows_the_overflow_policy() {
+    // Issue #135's `TextureOverflow::Error` covers the `_of_kind` forms too: a layer that does
+    // not fit is an error and nothing is stored, instead of being reduced as its kind.
+    let mut reg = AssetRegistry::empty();
+    reg.set_large_texture_capacity(0);
+    reg.set_huge_texture_capacity(0);
+    reg.set_texture_overflow(manifold_assets::TextureOverflow::Error);
+    let normal = solid_layer(LARGE_MESH_TEX_SIZE, [128, 128, 255, 255]);
+    let err = reg.add_large_texture_layer_of_kind(normal, MeshLayerKind::Normal).unwrap_err();
+    assert!(err.contains("1024 array is full"), "{err}");
+    let orm = solid_layer(HUGE_MESH_TEX_SIZE, [255, 128, 0, 255]);
+    let err = reg.add_huge_texture_layer_of_kind(orm.clone(), MeshLayerKind::Data).unwrap_err();
+    assert!(err.contains("2048 array is full"), "{err}");
+    assert!(reg.mesh_textures.is_empty() && reg.large_mesh_textures.is_empty() && reg.huge_mesh_textures.is_empty());
+    assert!(reg.warnings.is_empty(), "{:?}", reg.warnings);
+    // With the default policy the same call reduces the layer and keeps its kind.
+    reg.set_texture_overflow(manifold_assets::TextureOverflow::Demote);
+    let w = reg.add_huge_texture_layer_of_kind(orm, MeshLayerKind::Data).unwrap();
+    assert_eq!(mesh_tex_class(w), Some(MeshTexClass::Standard));
+    assert_eq!(reg.mesh_layer_kind(false, w as usize), MeshLayerKind::Data);
+}
