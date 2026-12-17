@@ -14,6 +14,7 @@
 
 pub mod avatar;
 pub mod level_manager;
+mod nav;
 pub mod npc;
 mod players;
 pub mod session_audio;

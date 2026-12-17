@@ -21,8 +21,10 @@ use crate::rigid::{
     BodyId, ColliderShape, MAX_PLAYER_BODY_STEPS, PhysicsRayHit, PhysicsWorld, RigidBody, circle_box_contact_xy,
     player_body_reach, reach_steps, unfold_steps,
 };
-use manifold_core::topo::Xf;
+use manifold_core::topo::{Unfolded, Xf};
 use manifold_core::world::{CellId, World};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 /// The bodies of a body list grouped by cell: a snapshot taken by [`BodyIndex::build`] (or
@@ -234,6 +236,17 @@ impl Probe {
     }
 }
 
+/// The cells around `cell` a query shape reaching `reach` from its centre can meet a body
+/// from, unfolded into `cell`'s chart.
+fn query_cells(index: &BodyIndex, world: &World, cell: CellId, reach: f32, query: &OverlapQuery) -> Vec<Unfolded> {
+    let cap = query.max_steps.unwrap_or(MAX_PLAYER_BODY_STEPS).min(MAX_PLAYER_BODY_STEPS);
+    let depth = reach_steps(index.max_footprint + reach).min(cap);
+    let mut cells = unfold_steps(world, cell, depth);
+    // `unfold_steps` floods at least two steps.
+    cells.retain(|u| u.depth <= depth);
+    cells
+}
+
 impl PhysicsWorld {
     /// A [`BodyIndex`] of the bodies as they are now.
     pub fn body_index(&self) -> BodyIndex {
@@ -250,9 +263,27 @@ impl PhysicsWorld {
         probe: Probe,
         query: &OverlapQuery,
         filter: impl Fn(&RigidBody) -> bool,
-        mut visit: impl FnMut(BodyOverlap) -> ControlFlow<B>,
+        visit: impl FnMut(BodyOverlap) -> ControlFlow<B>,
     ) -> Option<B> {
         if (cell as usize) >= world.len() || index.is_empty() || !probe.is_valid() {
+            return None;
+        }
+        let cells = query_cells(index, world, cell, probe.reach(), query);
+        self.visit_overlaps_in(index, &cells, probe, query, filter, visit)
+    }
+
+    /// [`PhysicsWorld::visit_overlaps`] over cells unfolded earlier by [`query_cells`] for the
+    /// same query cell, index, reach and step cap.
+    fn visit_overlaps_in<B>(
+        &self,
+        index: &BodyIndex,
+        cells: &[Unfolded],
+        probe: Probe,
+        query: &OverlapQuery,
+        filter: impl Fn(&RigidBody) -> bool,
+        mut visit: impl FnMut(BodyOverlap) -> ControlFlow<B>,
+    ) -> Option<B> {
+        if !probe.is_valid() {
             return None;
         }
         if let Some((low, high)) = query.z_range
@@ -261,12 +292,7 @@ impl PhysicsWorld {
             return None;
         }
         let reach = probe.reach();
-        let cap = query.max_steps.unwrap_or(MAX_PLAYER_BODY_STEPS).min(MAX_PLAYER_BODY_STEPS);
-        let depth = reach_steps(index.max_footprint + reach).min(cap);
-        let mut cells = unfold_steps(world, cell, depth);
-        // `unfold_steps` floods at least two steps.
-        cells.retain(|u| u.depth <= depth);
-        for u in &cells {
+        for u in cells {
             for at in index.in_cell(u.cell) {
                 let Some(b) = self.bodies.get(at) else {
                     continue;
@@ -448,6 +474,42 @@ impl PhysicsWorld {
     ) -> [f32; 2] {
         let hits = self.overlap_circle_with(index, world, cell, center, radius, query, filter);
         hits.iter().fold([0.0, 0.0], |p, h| [p[0] + h.normal[0] * h.depth, p[1] + h.normal[1] * h.depth])
+    }
+
+    /// An obstacle test for `manifold_core::nav::find_path`: the returned closure is true where
+    /// a circle of `radius` at a point of a cell overlaps a body that passes `filter` (pass the
+    /// agent's radius; filter out the agent's own body and its target's). `above_floor` keeps
+    /// only bodies that overlap that height band above the floor under the point, for example
+    /// `Some((STEP_MAX, agent.height))` so that bodies low enough to step on and bodies
+    /// overhead do not block; `None` counts bodies at any height. Debris never blocks.
+    ///
+    /// The closure reads the bodies as they are when it is called, through `index` (see
+    /// [`BodyIndex`] for when that goes stale), and remembers the cells around each cell it is
+    /// asked about, so make one per path query rather than keeping it.
+    pub fn nav_blocker<'a>(
+        &'a self,
+        world: &'a World,
+        index: &'a BodyIndex,
+        radius: f32,
+        above_floor: Option<(f32, f32)>,
+        filter: impl Fn(&RigidBody) -> bool + 'a,
+    ) -> impl Fn(CellId, [f32; 2]) -> bool + 'a {
+        // Cell -> its unfolded surroundings (lookups only).
+        let seen: RefCell<HashMap<CellId, Vec<Unfolded>>> = RefCell::new(HashMap::new());
+        move |cell, pos| {
+            if (cell as usize) >= world.len() || index.is_empty() || !radius.is_finite() {
+                return false;
+            }
+            let mut query = OverlapQuery::default();
+            if let Some((low, high)) = above_floor {
+                let floor = world.cell(cell).floor.at(pos[0], pos[1]);
+                query.z_range = Some((floor + low, floor + high));
+            }
+            let mut seen = seen.borrow_mut();
+            let cells = seen.entry(cell).or_insert_with(|| query_cells(index, world, cell, radius.abs(), &query));
+            let probe = Probe::Circle { center: pos, radius };
+            self.visit_overlaps_in(index, cells, probe, &query, &filter, |_| ControlFlow::Break(())).is_some()
+        }
     }
 
     /// [`PhysicsWorld::cast_ray`] that tests, in each cell the ray walks, only the bodies

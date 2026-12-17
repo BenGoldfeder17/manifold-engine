@@ -900,27 +900,7 @@ fn hunt_along_path(npc: &mut NpcEntity, ctx: &NpcStepContext, speed: f32, body: 
 
 /// Middle of the doorway (just past the edge) on the shortest walkable path down `dist_map`.
 fn next_portal_step_xy(world: &World, cell: u32, dist_map: &[u32]) -> Option<[f32; 2]> {
-    if (cell as usize) >= world.len() {
-        return None;
-    }
-    let mut best_edge = None;
-    let mut best_d = u32::MAX;
-    for e in 0..4u8 {
-        let edge = &world.cell(cell).edges[e as usize];
-        if can_walk(world, cell, e) {
-            let nd = dist_map.get(edge.to as usize).copied().unwrap_or(u32::MAX);
-            if nd < best_d {
-                best_d = nd;
-                best_edge = Some(e);
-            }
-        }
-    }
-    best_edge.map(|e| match e {
-        0 => [1.05, 0.5],
-        1 => [0.5, 1.05],
-        2 => [-0.05, 0.5],
-        _ => [0.5, -0.05],
-    })
+    manifold_core::nav::next_step_edge(world, cell, dist_map).map(manifold_core::nav::door_point)
 }
 
 /// Move one frame along `dir`; returns `true` when the move was blocked (slid or stopped).
