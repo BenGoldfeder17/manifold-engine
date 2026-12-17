@@ -20,6 +20,14 @@ pub const STYL_TO_NITS: f32 = 614.4;
 /// Default primary view range in physical shading mode (cells), written to `EnvUniforms.ranges.x`.
 pub const PHYSICAL_PRIMARY_RANGE: f32 = 160.0;
 
+/// Default primary view range in stylised shading mode (cells), written to `EnvUniforms.ranges.x`.
+/// The stylised depth encoding (`far_z = 64` in `resolve.wgsl`) and the walk's 192 portal steps
+/// are sized for it, so [`crate::RenderConfig::view_range`] cannot raise it.
+pub const STYLISED_PRIMARY_RANGE: f32 = 60.0;
+
+/// Shortest primary view range [`crate::RenderConfig::view_range`] can ask for (cells).
+pub const MIN_PRIMARY_RANGE: f32 = 8.0;
+
 /// Maximum portal crossings for a primary ray in physical shading mode (`GBUFFER_PHYS_MAX_RAY_STEPS`).
 pub const PHYSICAL_MAX_RAY_STEPS: u32 = 512;
 
@@ -424,8 +432,9 @@ fn fog_block(scene: &FrameScene<'_>, physical: bool, notes: &mut EnvNotes) -> ([
     ([albedo[0], albedo[1], albedo[2], density_raw.max(0.0)], [falloff, base_height, phase_g, max_opacity])
 }
 
-fn range_block(physical: bool) -> [f32; 4] {
-    [if physical { PHYSICAL_PRIMARY_RANGE } else { 60.0 }, 32.0, 96.0, 0.0]
+fn range_block(physical: bool, config: &RenderConfig) -> [f32; 4] {
+    let shading = if physical { crate::ShadingModel::Physical } else { crate::ShadingModel::Stylised };
+    [config.primary_range(shading), 32.0, 96.0, 0.0]
 }
 
 fn probe_block(physical: bool) -> ([f32; 4], [u32; 4]) {
@@ -488,7 +497,7 @@ pub fn build_env_uniforms_with(
     let (sun_dir_radius, sun_radiance) = sun_block(&scene.sky, notes);
     let sky_sh = sky_block(&scene.sky, sky_sh, notes);
     let (fog, fog_height) = fog_block(scene, physical, notes);
-    let ranges = range_block(physical);
+    let ranges = range_block(physical, config);
     let (probe, probe_grid) = probe_block(physical);
     let flags = mode_block(scene, physical, config);
     let ground = ground_block();

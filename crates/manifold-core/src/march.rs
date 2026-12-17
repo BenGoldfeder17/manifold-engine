@@ -75,7 +75,18 @@ pub fn entry_below_floor(world: &World, cell: CellId, e2: u8, gap: f32) -> (Surf
 
 /// Trace a unit-length ray `(o, d)` starting in `cell` for up to `t_max` distance and `max_steps` portals.
 pub fn march(world: &World, cell: CellId, o: [f32; 3], d: [f32; 3], t_max: f32, max_steps: u32) -> Hit {
-    march_impl(world, cell, o, d, t_max, max_steps, false)
+    march_impl(world, cell, o, d, t_max, max_steps, RunOut::Plain)
+}
+
+/// Stylised-mode primary ray tracer (the twin of the stylised G-buffer pass): identical to
+/// [`march`] except for one run-out case. A rising or level ray (`d[2] >= 0.0`) that runs out of
+/// range (`t_max`) or portal steps (`max_steps`) inside an open-sky cell ([`is_open_sky_cell`])
+/// is [`Surf::Sky`] at the current cell, the ray's position there and the distance walked, as in
+/// [`march_physical`]: the sky over a world wider than the view range is sky, not a miss painted
+/// in the fog colour. Every other run-out is exactly [`march`]'s [`Surf::Miss`]. Sight lines and
+/// ray casts keep using [`march`].
+pub fn march_primary(world: &World, cell: CellId, o: [f32; 3], d: [f32; 3], t_max: f32, max_steps: u32) -> Hit {
+    march_impl(world, cell, o, d, t_max, max_steps, RunOut::StylisedPrimary)
 }
 
 /// Physical-mode primary ray tracer: identical to [`march`] except when a ray runs out of range
@@ -84,7 +95,18 @@ pub fn march(world: &World, cell: CellId, o: [f32; 3], d: [f32; 3], t_max: f32, 
 /// and distance `t_total`; every other run-out classifies as [`Surf::Miss`] (far field) at the
 /// current cell and distance `t_max`.
 pub fn march_physical(world: &World, cell: CellId, o: [f32; 3], d: [f32; 3], t_max: f32, max_steps: u32) -> Hit {
-    march_impl(world, cell, o, d, t_max, max_steps, true)
+    march_impl(world, cell, o, d, t_max, max_steps, RunOut::Physical)
+}
+
+/// What a ray that runs out of range or portal steps becomes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunOut {
+    /// Always a miss ([`march`]).
+    Plain,
+    /// Sky when rising under open sky, else [`march`]'s miss ([`march_primary`]).
+    StylisedPrimary,
+    /// Sky when rising under open sky, else a far-field miss at `t_max` ([`march_physical`]).
+    Physical,
 }
 
 fn march_impl(
@@ -94,8 +116,9 @@ fn march_impl(
     d: [f32; 3],
     t_max: f32,
     max_steps: u32,
-    physical: bool,
+    run_out: RunOut,
 ) -> Hit {
+    let physical = run_out == RunOut::Physical;
     let (mut cell, mut o, mut d) = (cell, o, d);
     let mut t_total = 0.0f32;
     let mut mirrored = false;
@@ -193,7 +216,7 @@ fn march_impl(
 
         if let Some((surf, n, index, part)) = best {
             if t_total + best_t > t_max {
-                if physical {
+                if physical || (run_out == RunOut::StylisedPrimary && d[2] >= 0.0 && is_open_sky_cell(c)) {
                     return phys_runout(c, cell, o, d, t_total, steps, mirrored);
                 }
                 return mk_hit(Surf::Miss, cell, o, [0.0; 3], d, t_max, steps, 255, SlabPart::Whole, mirrored);
@@ -203,7 +226,7 @@ fn march_impl(
         }
 
         if !t_exit.is_finite() || t_total + t_exit > t_max || steps >= max_steps {
-            if physical {
+            if physical || (run_out == RunOut::StylisedPrimary && d[2] >= 0.0 && is_open_sky_cell(c)) {
                 return phys_runout(c, cell, o, d, t_total, steps, mirrored);
             }
             let clamped = t_max.min(t_total + if t_exit.is_finite() { t_exit } else { 0.0 });

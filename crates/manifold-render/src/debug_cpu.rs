@@ -215,7 +215,8 @@ fn trace_primary_with_mesh_layers_impl<L: AsRef<[u8]>>(
     const SURF_SKY: u32 = 12;
     let miss = |cell, t, steps| CpuPrimaryHit { surf: 0, cell, t, portal_steps: steps, mesh: None, view_model: false };
     let runout = |cell, d: [f32; 3], t_total, steps| {
-        if physical && d[2] >= 0.0 && is_open_sky_cell(world.cell(cell)) {
+        // Both shading models: a rising ray that runs out under open sky is sky.
+        if d[2] >= 0.0 && is_open_sky_cell(world.cell(cell)) {
             CpuPrimaryHit { surf: SURF_SKY, cell, t: t_total, portal_steps: steps, mesh: None, view_model: false }
         } else {
             miss(cell, t_max, steps)
