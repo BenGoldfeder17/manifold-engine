@@ -298,10 +298,20 @@ pub struct RenderConfig {
     pub quality: RayQuality,
     pub upscale_mode: UpscaleMode,
     pub quality_preset: QualityPreset,
-    /// RCAS sharpening after the upscaler, `0..=1`. Default `0.45`, the stylised default; a
-    /// physical frame reads exactly `0.45` as "not set" and uses `0.15`
-    /// ([`RenderConfig::effective_rcas_sharpness`]).
+    /// RCAS sharpening after the upscaler, `0..=1`. Default `0.45`, the stylised default. Choose
+    /// it with [`RenderConfig::set_rcas_sharpness`] / [`RenderConfig::with_rcas_sharpness`] (what
+    /// `--sharpness` does): the value is then the one every frame uses, on either shading model.
+    /// A value assigned to this field directly keeps its old meaning: used as it is, except that
+    /// a physical frame reads exactly `0.45` as "not set" and uses `0.15`
+    /// ([`RenderConfig::effective_rcas_sharpness`]). Sharpening that was never chosen follows the
+    /// shading model: `0.45` stylised, `0.15` physical.
     pub rcas_sharpness: f32,
+    /// `true` once the sharpness was chosen with [`RenderConfig::set_rcas_sharpness`] (or
+    /// `--sharpness`): `rcas_sharpness` is then used exactly, whatever its value and whichever
+    /// shading model draws, and switching models leaves it alone. `false` (the default, also for
+    /// settings saved before this field existed) leaves the sharpness to follow the shading model.
+    #[serde(default)]
+    pub rcas_sharpness_explicit: bool,
     pub output_size: (u32, u32),
     /// Largest height, in pixels, the frame is traced at (0, the default, means no cap). When
     /// the preset's internal size is taller, it is scaled down to this height keeping its aspect
@@ -366,6 +376,7 @@ impl Default for RenderConfig {
             upscale_mode: UpscaleMode::Auto,
             quality_preset: QualityPreset::Quality,
             rcas_sharpness: STYLISED_RCAS_SHARPNESS,
+            rcas_sharpness_explicit: false,
             output_size: (1280, 720),
             max_render_height: 0,
             debug_view: DebugView::None,
@@ -396,11 +407,29 @@ impl RenderConfig {
         }
     }
 
-    /// Switch to `shading` (what `--shading` does): sets the model and, when `rcas_sharpness` is
-    /// still at the default of either model, writes the new model's default, so the field says
-    /// what the frame uses. A sharpness that was set by hand is kept.
+    /// Choose the sharpening (what `--sharpness` does): `sharpness` is used as it is on every
+    /// frame, on either shading model, whatever its value, and switching models leaves it alone.
+    pub fn set_rcas_sharpness(&mut self, sharpness: f32) {
+        self.rcas_sharpness = sharpness;
+        self.rcas_sharpness_explicit = true;
+    }
+
+    /// [`RenderConfig::set_rcas_sharpness`] on a copy.
+    #[must_use]
+    pub fn with_rcas_sharpness(mut self, sharpness: f32) -> Self {
+        self.set_rcas_sharpness(sharpness);
+        self
+    }
+
+    /// Switch to `shading` (what `--shading` does): sets the model and, when the sharpness was
+    /// not chosen ([`RenderConfig::set_rcas_sharpness`]) and `rcas_sharpness` is still at the
+    /// default of either model, writes the new model's default, so the field says what the frame
+    /// uses. A sharpness that was chosen, or set by hand to another value, is kept.
     pub fn set_shading(&mut self, shading: ShadingModel) {
         self.shading = shading;
+        if self.rcas_sharpness_explicit {
+            return;
+        }
         let unset = [ShadingModel::Stylised, ShadingModel::Physical]
             .iter()
             .any(|&m| (self.rcas_sharpness - Self::default_rcas_sharpness(m)).abs() < 1.0e-6);
@@ -421,15 +450,18 @@ impl RenderConfig {
         }
     }
 
-    /// RCAS sharpening strength handed to the upscaler for `shading`: physical mode uses
+    /// RCAS sharpening strength handed to the upscaler for `shading`. A sharpness chosen with
+    /// [`RenderConfig::set_rcas_sharpness`] is returned as it is, for either model. Otherwise
+    /// (the default, and a value assigned to the field directly) physical mode uses
     /// [`PHYSICAL_RCAS_SHARPNESS`] (`0.15`) when `rcas_sharpness` is still at the stylised
-    /// default ([`STYLISED_RCAS_SHARPNESS`], `0.45`), while preserving explicit overrides.
-    /// So `0.45` cannot be asked for in physical mode: it reads as "not set". Write the value
-    /// you mean with [`RenderConfig::for_shading`] or [`RenderConfig::default_rcas_sharpness`]
-    /// (the app and CLI do when `--shading` is parsed), and use e.g. `0.449` for the stylised
-    /// strength on a physical frame.
+    /// default ([`STYLISED_RCAS_SHARPNESS`], `0.45`) and every other value as it is. So with the
+    /// field assigned directly `0.45` cannot be asked for in physical mode (it reads as "not
+    /// set"): use [`RenderConfig::set_rcas_sharpness`].
     pub fn effective_rcas_sharpness(&self, shading: ShadingModel) -> f32 {
-        if shading == ShadingModel::Physical && (self.rcas_sharpness - STYLISED_RCAS_SHARPNESS).abs() < 1.0e-6 {
+        if !self.rcas_sharpness_explicit
+            && shading == ShadingModel::Physical
+            && (self.rcas_sharpness - STYLISED_RCAS_SHARPNESS).abs() < 1.0e-6
+        {
             PHYSICAL_RCAS_SHARPNESS
         } else {
             self.rcas_sharpness

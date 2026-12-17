@@ -764,7 +764,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
         ..RenderConfig::default()
     };
     if let Some(s) = sharpness {
-        cfg.rcas_sharpness = s;
+        cfg.set_rcas_sharpness(s);
     }
     let mut renderer = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     if shading == ShadingModel::Physical {

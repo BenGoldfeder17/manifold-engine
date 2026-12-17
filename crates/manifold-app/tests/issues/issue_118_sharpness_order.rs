@@ -1,6 +1,7 @@
-//! Issue 118 follow-up: a `--sharpness` the user gave is kept whichever side of `--shading` it
-//! is on. It used to be overwritten when it happened to equal the other model's default
-//! (`--sharpness 0.15 --shading stylised` became 0.45).
+//! Issue 118 follow-up: a `--sharpness` the user gave is the sharpness the frame uses, whichever
+//! side of `--shading` it is on and whether or not it equals a shading model's default. It used
+//! to be replaced when it happened to equal a default (`--sharpness 0.15 --shading stylised`
+//! became 0.45, `--sharpness 0.45 --shading physical` became 0.15 on the frame).
 
 use manifold_app::AppOptions;
 use manifold_render::{PHYSICAL_RCAS_SHARPNESS, STYLISED_RCAS_SHARPNESS, ShadingModel};
@@ -10,40 +11,43 @@ fn parse(list: &[&str]) -> AppOptions {
     AppOptions::from_args(&args)
 }
 
+/// The sharpening the frame is given for the options' own shading model.
+fn used(o: &AppOptions) -> f32 {
+    o.render_config.effective_rcas_sharpness(o.render_config.shading)
+}
+
 #[test]
-fn an_explicit_sharpness_survives_shading_in_either_order() {
-    for (a, b) in [
-        (["--sharpness", "0.15"], ["--shading", "stylised"]),
-        (["--shading", "stylised"], ["--sharpness", "0.15"]),
-    ] {
-        let o = parse(&[a[0], a[1], b[0], b[1]]);
-        assert_eq!(o.render_config.shading, ShadingModel::Stylised);
-        assert_eq!(o.render_config.rcas_sharpness, 0.15, "{a:?} {b:?}");
-        assert_eq!(o.render_config.effective_rcas_sharpness(ShadingModel::Stylised), 0.15);
-    }
-    // The other model's default value, given by hand for the model it belongs to, is kept too.
-    let o = parse(&["--sharpness", "0.15", "--shading", "physical"]);
-    assert_eq!(o.render_config.rcas_sharpness, PHYSICAL_RCAS_SHARPNESS);
-    // Any other value is kept on both models.
+fn an_explicit_sharpness_is_the_one_used_in_either_order_and_for_every_value() {
+    // Every explicit value, the two defaults included, on both models, `--sharpness` first and last.
     for shading in ["stylised", "physical"] {
-        let before = parse(&["--sharpness", "0.3", "--shading", shading]);
-        let after = parse(&["--shading", shading, "--sharpness", "0.3"]);
-        assert_eq!(before.render_config.rcas_sharpness, 0.3, "{shading}");
-        assert_eq!(after.render_config.rcas_sharpness, 0.3, "{shading}");
+        for value in ["0.0", "0.15", "0.3", "0.45", "1.0"] {
+            let want: f32 = value.parse().unwrap();
+            for order in [
+                ["--sharpness", value, "--shading", shading],
+                ["--shading", shading, "--sharpness", value],
+            ] {
+                let o = parse(&order);
+                assert_eq!(o.render_config.shading, ShadingModel::from_name(shading).unwrap());
+                assert_eq!(o.render_config.rcas_sharpness, want, "{order:?}");
+                assert_eq!(used(&o), want, "{order:?} is replaced on the frame");
+            }
+        }
+    }
+    // Without `--shading` too.
+    for value in ["0.15", "0.45"] {
+        assert_eq!(used(&parse(&["--sharpness", value])), value.parse::<f32>().unwrap());
     }
 }
 
 #[test]
-fn an_unset_sharpness_still_follows_the_shading_model() {
-    assert_eq!(parse(&[]).render_config.rcas_sharpness, STYLISED_RCAS_SHARPNESS);
-    assert_eq!(parse(&["--shading", "physical"]).render_config.rcas_sharpness, PHYSICAL_RCAS_SHARPNESS);
-    assert_eq!(
-        parse(&["--shading", "physical", "--shading", "stylised"]).render_config.rcas_sharpness,
-        STYLISED_RCAS_SHARPNESS
-    );
+fn an_unset_sharpness_follows_the_shading_model() {
+    assert_eq!(used(&parse(&[])), STYLISED_RCAS_SHARPNESS);
+    assert_eq!(used(&parse(&["--shading", "stylised"])), STYLISED_RCAS_SHARPNESS);
+    assert_eq!(used(&parse(&["--shading", "physical"])), PHYSICAL_RCAS_SHARPNESS);
+    assert_eq!(used(&parse(&["--shading", "physical", "--shading", "stylised"])), STYLISED_RCAS_SHARPNESS);
+    assert_eq!(used(&parse(&["--shading", "stylised", "--shading", "physical"])), PHYSICAL_RCAS_SHARPNESS);
     // A rejected value is not an explicit one.
-    assert_eq!(
-        parse(&["--sharpness", "7", "--shading", "physical"]).render_config.rcas_sharpness,
-        PHYSICAL_RCAS_SHARPNESS
-    );
+    let o = parse(&["--sharpness", "7", "--shading", "physical"]);
+    assert!(!o.render_config.rcas_sharpness_explicit);
+    assert_eq!(used(&o), PHYSICAL_RCAS_SHARPNESS);
 }

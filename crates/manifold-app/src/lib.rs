@@ -425,8 +425,8 @@ impl AppOptions {
     /// `--assets <dir>` (repeatable: an ordered search path), `--players N`, `--split horizontal|vertical`,
     /// `--third-person` / `--first-person` ([`AppOptions::start_view`]; the last one given wins)
     /// and `--fullscreen` / `--windowed` (the last one given wins), and, listed in
-    /// [`APP_FLAGS`] with the rest, `--upscale`, `--sharpness` (kept as given whichever side of
-    /// `--shading` it is on), `--shot-frames`, `--shot-supersample`, `--simulate <secs>`,
+    /// [`APP_FLAGS`] with the rest, `--upscale`, `--sharpness` (the value is used as given on
+    /// either shading model, whichever side of `--shading` it is on: [`RenderConfig::set_rcas_sharpness`]), `--shot-frames`, `--shot-supersample`, `--simulate <secs>`,
     /// `--export-audio <dir>` and `--headless-timing fixed|measured|<ms>`, from
     /// `std::env::args()`. Values that cannot be parsed are reported on stderr and the default
     /// is kept. Any other `--` flag is reported on stderr (with the nearest known flag when it
@@ -453,9 +453,6 @@ impl AppOptions {
     /// Same as [`AppOptions::from_env_args_with`] for an explicit argument list.
     pub fn from_args_with(args: &[String], game_flags: &[&str]) -> Self {
         let mut opts = Self::default();
-        // `--sharpness` is applied after the loop so it wins over `--shading`, which rewrites a
-        // sharpness that equals either model's default, wherever the two flags stand.
-        let mut sharpness: Option<f32> = None;
         let mut i = 0;
         while i < args.len() {
             let value = args.get(i + 1);
@@ -563,7 +560,7 @@ impl AppOptions {
                 }
                 ("--sharpness", Some(v)) => {
                     match v.parse::<f32>() {
-                        Ok(s) if s.is_finite() && (0.0..=1.0).contains(&s) => sharpness = Some(s),
+                        Ok(s) if s.is_finite() && (0.0..=1.0).contains(&s) => opts.render_config.set_rcas_sharpness(s),
                         _ => eprintln!("manifold-app: ignoring --sharpness '{v}' (expected a number from 0 to 1)"),
                     }
                     i += 1;
@@ -632,9 +629,6 @@ impl AppOptions {
                 _ => {}
             }
             i += 1;
-        }
-        if let Some(s) = sharpness {
-            opts.render_config.rcas_sharpness = s;
         }
         opts
     }

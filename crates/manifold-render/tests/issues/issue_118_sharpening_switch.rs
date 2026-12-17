@@ -60,3 +60,54 @@ fn a_sharpness_the_code_chose_is_kept() {
     same.follow_shading_change(&before);
     assert_eq!(same, before);
 }
+
+// An explicit sharpness is carried as state (`rcas_sharpness_explicit`), not as a value that
+// happens to differ from the defaults: `0.45` and `0.15` can be asked for on either model.
+#[test]
+fn an_explicit_sharpness_is_kept_at_every_value_and_through_a_switch() {
+    for value in [0.0, 0.15, 0.3, 0.45, 1.0] {
+        let mut cfg = RenderConfig::default().with_rcas_sharpness(value);
+        assert!(cfg.rcas_sharpness_explicit);
+        for shading in [ShadingModel::Physical, ShadingModel::Stylised, ShadingModel::Physical] {
+            cfg.set_shading(shading);
+            assert_eq!(cfg.rcas_sharpness, value, "{value} {shading:?}");
+            assert_eq!(cfg.effective_rcas_sharpness(shading), value, "{value} {shading:?}");
+        }
+        // Also when a game switches the model by assigning it.
+        let before = cfg;
+        let mut after = cfg;
+        after.shading = ShadingModel::Stylised;
+        after.follow_shading_change(&before);
+        assert_eq!(after.effective_rcas_sharpness(after.shading), value);
+    }
+    let mut set = RenderConfig::default();
+    set.set_rcas_sharpness(0.45);
+    set.set_shading(ShadingModel::Physical);
+    assert_eq!(set.effective_rcas_sharpness(ShadingModel::Physical), 0.45);
+}
+
+#[test]
+fn an_unset_sharpness_follows_the_model_at_run_time_and_old_configs_are_unchanged() {
+    let mut cfg = RenderConfig::default();
+    assert!(!cfg.rcas_sharpness_explicit);
+    assert_eq!(cfg.effective_rcas_sharpness(ShadingModel::Stylised), 0.45);
+    assert_eq!(cfg.effective_rcas_sharpness(ShadingModel::Physical), 0.15);
+    for (shading, want) in [
+        (ShadingModel::Physical, PHYSICAL_RCAS_SHARPNESS),
+        (ShadingModel::Stylised, STYLISED_RCAS_SHARPNESS),
+        (ShadingModel::Physical, PHYSICAL_RCAS_SHARPNESS),
+    ] {
+        cfg.set_shading(shading);
+        assert_eq!(cfg.effective_rcas_sharpness(shading), want, "{shading:?}");
+        assert!(!cfg.rcas_sharpness_explicit, "switching the model is not a choice of sharpness");
+    }
+    // A game that assigns the field directly gets what it got before this field existed: any
+    // value is used, except exactly 0.45 on a physical frame, which reads as unset (use the setter).
+    for value in [0.0, 0.15, 0.3, 0.449, 1.0] {
+        let cfg = RenderConfig { rcas_sharpness: value, ..RenderConfig::default() };
+        assert_eq!(cfg.effective_rcas_sharpness(ShadingModel::Stylised), value);
+        assert_eq!(cfg.effective_rcas_sharpness(ShadingModel::Physical), value);
+    }
+    let direct = RenderConfig { rcas_sharpness: 0.45, ..RenderConfig::default() };
+    assert_eq!(direct.effective_rcas_sharpness(ShadingModel::Physical), PHYSICAL_RCAS_SHARPNESS);
+}
