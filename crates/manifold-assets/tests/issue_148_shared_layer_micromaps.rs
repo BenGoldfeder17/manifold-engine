@@ -179,18 +179,28 @@ fn shared_layers_that_are_not_colour_get_no_words() {
 
 #[test]
 fn many_meshes_on_one_shared_atlas_register_quickly() {
-    // 60 meshes on one 1024 atlas: the atlas's alpha pyramids are built once, not per mesh.
+    // 60 meshes on one 1024 atlas, with a mesh owning a cut-out atlas of its own between each two:
+    // the shared atlas's alpha pyramids are built once and stay cached while the own atlases pass
+    // through. The cache holds the pixels it was built from, so the atlas's `Arc` has two owners
+    // (the registry and the cache) exactly while its pyramids are kept.
     let mut reg = AssetRegistry::empty();
     let layer = reg.add_large_texture_layer(half_atlas(LARGE_MESH_TEX_SIZE, false)).unwrap();
+    assert_eq!(layer, MeshTexClass::Large.word(0));
+    let cached = |reg: &AssetRegistry| Arc::strong_count(&reg.large_mesh_textures[0]) == 2;
+    assert!(!cached(&reg), "nothing was classified yet");
     let t0 = std::time::Instant::now();
     reg.add_mesh(card("m0", shared_layer(layer), None, vec![], vec![]), false).unwrap();
     let first = t0.elapsed();
+    assert!(cached(&reg));
     let t1 = std::time::Instant::now();
     for i in 1..60 {
+        let own = half_atlas(MESH_TEX_SIZE, i % 2 == 0);
+        reg.add_mesh(card(&format!("own{i}"), 0, None, vec![own], vec![]), false).unwrap();
+        assert!(cached(&reg), "the shared atlas was dropped for an own atlas after {i} meshes");
         reg.add_mesh(card(&format!("m{i}"), shared_layer(layer), None, vec![], vec![]), false).unwrap();
+        assert!(cached(&reg));
     }
-    let rest = t1.elapsed() / 59;
-    println!("issue 148: first mesh {first:.2?}, each later mesh {rest:.2?}");
+    // Wall-clock time is printed only: it is not reliable on a loaded machine.
+    println!("issue 148: first mesh {first:.2?}, each later pair {:.2?}", t1.elapsed() / 59);
     assert_eq!(words(&reg, "m59"), words(&reg, "m0"));
-    assert!(rest < first, "later meshes ({rest:?}) must reuse the first mesh's pyramids ({first:?})");
 }

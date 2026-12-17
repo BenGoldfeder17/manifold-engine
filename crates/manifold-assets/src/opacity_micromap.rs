@@ -134,10 +134,12 @@ type CachedLayer = (u32, Arc<[u8]>, Arc<Vec<MinMaxPyramid>>);
 
 /// Alpha min/max pyramids of the registry layers that were classified last, so that many meshes
 /// sharing one atlas build them once. An entry is valid only for the very `Arc` it was built
-/// from, which it keeps alive (so the address cannot be reused by other pixels).
+/// from, which it keeps alive (so the address cannot be reused by other pixels). When full, the
+/// layer used least recently goes, so an atlas that meshes keep coming back to stays while
+/// meshes with layers of their own pass through.
 #[derive(Clone, Default)]
 pub(crate) struct PyramidCache {
-    /// Oldest first.
+    /// Least recently used first.
     entries: Vec<CachedLayer>,
 }
 
@@ -151,10 +153,12 @@ impl PyramidCache {
     fn get(&mut self, word: u32, src: &LayerSource<'_>) -> Option<Arc<Vec<MinMaxPyramid>>> {
         let (arc, bytes) = src.resolve(word)?;
         if let Some(pos) = self.entries.iter().position(|(w, _, _)| *w == word) {
-            if Arc::ptr_eq(&self.entries[pos].1, arc) {
-                return Some(self.entries[pos].2.clone());
+            let entry = self.entries.remove(pos);
+            if Arc::ptr_eq(&entry.1, arc) {
+                let pyramids = entry.2.clone();
+                self.entries.push(entry);
+                return Some(pyramids);
             }
-            self.entries.remove(pos);
         }
         let pyramids = Arc::new(build_layer_pyramids(bytes, OMM_MAX_LEVEL));
         if self.entries.len() >= PYRAMID_CACHE_LAYERS {
