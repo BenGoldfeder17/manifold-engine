@@ -590,8 +590,9 @@ impl EnvState {
         if notes.fixed_in_physical && !self.warned_fixed_physical {
             self.warned_fixed_physical = true;
             eprintln!(
-                "manifold-render: physical shading with ExposureMode::Fixed exposes at EV100 9 \
-                 (set PostEffectsState::exposure_mode to Manual {{ ev100 }}) (warned once)"
+                "manifold-render: physical shading with ExposureMode::Fixed exposes at EV100 9, a lit \
+                 interior (daylight is about EV100 15): pass PostEffectsState::for_physical() for \
+                 automatic exposure, or set exposure_mode to Manual {{ ev100 }} (warned once)"
             );
         }
         if notes.bad_input && !self.warned_bad_input {

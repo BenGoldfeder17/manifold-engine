@@ -404,7 +404,7 @@ impl AppOptions {
                 }
                 ("--shading", Some(v)) => {
                     match ShadingModel::from_name(v) {
-                        Some(m) => opts.render_config.shading = m,
+                        Some(m) => opts.render_config.set_shading(m),
                         None => eprintln!("manifold-app: ignoring --shading '{v}' (expected stylised or physical)"),
                     }
                     i += 1;
