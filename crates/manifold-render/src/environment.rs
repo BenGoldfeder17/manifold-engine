@@ -1421,14 +1421,16 @@ impl Renderer {
         self.env.sky.update()
     }
 
-    /// Block until the background sky build in flight (if any) is done, so the next physical
-    /// frame shows it. Returns whether there is a finished build for that frame to swap in.
+    /// Block until the background sky job in flight (a build or a backdrop composite, if any) is
+    /// done, so the next physical frame shows it. Returns whether there is a finished job for
+    /// that frame to swap in.
     #[doc(hidden)]
     pub fn wait_sky_update(&mut self) -> bool {
         self.env.sky.wait_pending()
     }
 
-    /// Whether a background sky build is running or waiting to be swapped in.
+    /// Whether a background sky job (a build or a backdrop composite) is running or waiting to
+    /// be swapped in.
     #[doc(hidden)]
     pub fn sky_update_pending(&self) -> bool {
         self.env.sky.update_pending()
