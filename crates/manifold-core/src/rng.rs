@@ -92,15 +92,17 @@ impl Rng {
 
     /// Exponential draw with rate `lambda` (mean `1 / lambda`), e.g. the wait until the next event
     /// of a process that fires `lambda` times per second. Never negative, always finite (at most
-    /// about `16.6 / lambda`), and always consumes exactly one [`Rng::next_u32`] draw. Returns
-    /// `0.0` when `lambda` is not finite and positive. Uses the host's `ln` (see [`Rng::normal`]).
+    /// about `16.6 / lambda`, capped at `f32::MAX` for a rate so small that this overflows), and
+    /// always consumes exactly one [`Rng::next_u32`] draw. Returns `0.0` when `lambda` is not
+    /// finite and positive. Uses the host's `ln` (see [`Rng::normal`]).
     pub fn exponential(&mut self, lambda: f32) -> f32 {
         let u = 1.0 - self.f32();
         if !(lambda.is_finite() && lambda > 0.0) {
             return 0.0;
         }
+        // `u` is in `(0, 1]`, so `-ln(u)` is in `[0, 16.7)`; only a tiny rate can overflow.
         let x = -u.ln() / lambda;
-        if x.is_finite() { x.max(0.0) } else { 0.0 }
+        if x > 0.0 { x.min(f32::MAX) } else { 0.0 }
     }
 }
 
