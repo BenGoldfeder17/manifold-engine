@@ -575,7 +575,8 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
   `audio_center.toml`.
 - **Inspecting registrations.** `session.sound_registrations()` lists every sound the session
   registered, one `SoundRegistration` per slug in the order of first registration: `slug`,
-  `options`, `frames`, `channels`, `sample_rate`, `duration_secs` and `queued` (true until an
+  `options`, `frames`, `channels` (as stored: 1 for a stereo clip whose two channels are
+  identical), `sample_rate`, `duration_secs` and `queued` (true until an
   audio sync, or a `LevelManager` at the end of its tick, takes it); `sound_registration(slug)`
   finds one. No `AudioCenter` is needed, so a test can check a game's sounds right after
   `on_level_loaded`. The list (no samples) survives `replace_world`, `LevelManager` level loads,
@@ -583,9 +584,14 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
   `GameSession::new` starts with an empty list while the Audio Center still holds the earlier
   sounds; their hearing range then falls back to the default rolloff until they are registered
   again.
-- **Loops must meet at their ends.** A looping clip (an emitter, an ambience bed, a music stem,
-  anything registered with `looping = true`) plays its last frame and then its first, with no
-  crossfade and no gap; the interpolator reads across that seam as if the clip were a circle. So
+- **Loops must meet at their ends.** What loops is decided by how a clip is played, not by its
+  `looping` flag: an emitter, the ambience bed and a music stem always loop, whatever the flag
+  says, and a one-shot (`play_sfx_at`, `play_sound_event*`, palette sounds, stingers) never does,
+  so a clip registered with `looping = true` and played with `play_sfx_at` plays once. (The flag
+  only decides which clips an actor's `audio_asset` turns into an emitter when the palette sets
+  `actor_emitters = true`, and is written to the catalog.) A looping play reaches the clip's last
+  frame and then its first, with no crossfade and no gap; the interpolator reads across that
+  seam as if the clip were a circle. So
   the two ends must fit: the same value and the same slope, which for a synthesized tone means a
   whole number of cycles in the clip (the 55 Hz purr above lasts 0.4 s = 22 cycles; at 0.41 s it
   would click on every pass). For a recording, make the loop with
@@ -614,6 +620,7 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
   memory, with no file and no catalog entry:
 
   ```rust
+  use manifold_audio::AudioBus;
   let growl = manifold_audio::decode_ogg(include_bytes!("../assets/growl.ogg"))?;   // or decode_wav
   game.session_mut().register_sound("growl", growl, AudioBus::Sfx, false);
   ```
