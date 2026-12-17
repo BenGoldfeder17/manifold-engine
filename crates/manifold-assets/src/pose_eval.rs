@@ -19,8 +19,9 @@ use std::cell::RefCell;
 /// Marks a vertex tangent that cannot be packed (non-finite, or parallel to the vertex normal).
 const TANGENT_INVALID: u32 = u32::MAX;
 
-/// A worker's scratch keeps at most this many posed triangles between poses (6 MiB); a larger
-/// mesh's buffer is released after use.
+/// A thread's scratch keeps at most this many posed triangles (6 MiB), and per-vertex buffers
+/// for three times as many vertices, between poses; a larger mesh's buffers are released after
+/// use.
 const SCRATCH_KEEP_TRIS: usize = 65_536;
 
 /// One joint's skinning matrices for the current pose.
@@ -124,9 +125,14 @@ impl PoseScratch {
         }
     }
 
+    /// Drop the per-vertex buffers after a mesh too large to keep them for.
     fn release_large_buffers(&mut self) {
-        if self.tris.capacity() > SCRATCH_KEEP_TRIS {
-            self.tris = Vec::new();
+        if self.pos.capacity() > 3 * SCRATCH_KEEP_TRIS {
+            self.pos = Vec::new();
+            self.nrm_enc = Vec::new();
+            self.nrm_ok = Vec::new();
+            self.tan = Vec::new();
+            self.tan_q = Vec::new();
         }
     }
 }
@@ -315,6 +321,7 @@ impl MeshAsset {
                 });
             }
         }
+        scratch.release_large_buffers();
     }
 
     /// Frame builder posing, written into `out` (whose allocations are reused): an animated mesh,
@@ -350,8 +357,9 @@ impl MeshAsset {
             *out = build_bvh(&tris);
             PoseKind::Rebuilt
         };
-        scratch.tris = tris;
-        scratch.release_large_buffers();
+        if tris.capacity() <= SCRATCH_KEEP_TRIS {
+            scratch.tris = tris;
+        }
         kind
     }
 }
