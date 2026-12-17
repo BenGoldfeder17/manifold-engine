@@ -195,3 +195,184 @@ fn issue_103_background_build_composites_the_backdrop() {
     assert_eq!(swapped.ground, want.ground);
     assert_eq!(cache.source_map().unwrap().texels(), blocking.source_map().unwrap().texels());
 }
+
+fn luminance(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+fn moonlit(sun_el: f32, moon_el: f32) -> SkySettings {
+    let mut sky = physical_sky(sun_el);
+    sky.moon.enabled = true;
+    sky.moon.dir = dir_from_el_az(moon_el, 140.0);
+    sky
+}
+
+fn sun_slot(u: &EnvUniforms) -> ([f32; 3], f32) {
+    ([u.sun_dir_radius[0], u.sun_dir_radius[1], u.sun_dir_radius[2]], u.sun_radiance[3])
+}
+
+// Issue #105: with the sun below the horizon the moon is the direct light, while the sky is
+// still the twilight of the real sun direction: the two coexist.
+#[test]
+fn issue_105_moon_takes_the_direct_light_after_sunset_and_twilight_stays() {
+    let mut cache = SkyCache::default();
+    let sky = moonlit(-8.0, 50.0);
+    let u = apply(&mut cache, &sky);
+    let (dir, lux) = sun_slot(&u);
+    let want = dir_from_el_az(50.0, 140.0);
+    for c in 0..3 {
+        assert!((dir[c] - want[c]).abs() < 1.0e-5, "the direct light points at the moon: {dir:?}");
+    }
+    assert!(lux > 0.1 && lux < 0.25, "a full moon at 50 degrees is a little under 0.25 lux: {lux}");
+    assert!((u.sun_dir_radius[3] - 0.0045).abs() < 1.0e-6, "the disc has the moon's radius");
+    // The moon's colour tints the light: the default is cooler than a white moon by 1 / 0.8.
+    let mut white = sky;
+    white.moon.color = [1.0; 3];
+    let w = apply(&mut SkyCache::default(), &white);
+    let cool = (u.sun_radiance[2] / u.sun_radiance[0]) / (w.sun_radiance[2] / w.sun_radiance[0]);
+    assert!((cool - 1.25).abs() < 1.0e-3, "blue over red, default against white moon: {cool}");
+
+    // The twilight sky of the real sun (azimuth 0) is still there: brighter towards the sun
+    // than away from it, and far brighter than the moon alone lights the sky.
+    let map = cache.source_map().unwrap();
+    let towards = luminance(map.sample_bilinear(dir_from_el_az(5.0, 0.0)));
+    let away = luminance(map.sample_bilinear(dir_from_el_az(5.0, 180.0)));
+    assert!(towards > 4.0 * away && away > 0.0, "twilight glow {towards} against {away}");
+
+    let mut moon_only = SkyCache::default();
+    let _ = apply(&mut moon_only, &moonlit(-40.0, 50.0));
+    let moon_sky = luminance(moon_only.source_map().unwrap().sample_bilinear(dir_from_el_az(5.0, 0.0)));
+    assert!(moon_sky > 0.0, "the moon lights the atmosphere");
+    assert!(towards > 20.0 * moon_sky, "twilight {towards} outshines the moonlit sky {moon_sky}");
+}
+
+// Issue #105: the sun keeps the slot while it is up, and a disabled moon changes nothing.
+#[test]
+fn issue_105_sun_keeps_the_direct_light_by_day() {
+    let mut with_moon = SkyCache::default();
+    let u = apply(&mut with_moon, &moonlit(20.0, 50.0));
+    let (dir, lux) = sun_slot(&u);
+    let sun = dir_from_el_az(20.0, 0.0);
+    for c in 0..3 {
+        assert!((dir[c] - sun[c]).abs() < 1.0e-5, "the direct light is the sun: {dir:?}");
+    }
+    assert!(lux > 10_000.0);
+
+    // A moon that is set but not enabled, or below the horizon, leaves the frame bit-identical.
+    for (sun_el, moon_el, enabled) in [(20.0, 50.0, false), (-8.0, 50.0, false)] {
+        let mut sky = moonlit(sun_el, moon_el);
+        sky.moon.enabled = enabled;
+        let mut a = SkyCache::default();
+        let mut b = SkyCache::default();
+        let plain = apply(&mut b, &physical_sky(sun_el));
+        assert_eq!(bytemuck::bytes_of(&apply(&mut a, &sky)), bytemuck::bytes_of(&plain));
+        assert_eq!(a.source_map().unwrap().texels(), b.source_map().unwrap().texels());
+    }
+    let mut down = SkyCache::default();
+    let u = apply(&mut down, &moonlit(-30.0, -5.0));
+    assert_eq!(u.sun_radiance, [0.0; 4], "neither light is up: no direct light");
+}
+
+// Issue #105: airglow is an even floor of the requested illuminance, and stars are deterministic
+// points that brighten single texels.
+#[test]
+fn issue_105_airglow_and_stars_fill_the_night() {
+    let mut black = SkyCache::default();
+    let dark = physical_sky(-40.0);
+    let _ = apply(&mut black, &dark);
+    let dark_max = black.source_map().unwrap().max_value();
+    assert!(dark_max < 1.0e-6, "the atmosphere alone is black at night: {dark_max}");
+
+    let mut glow_sky = dark;
+    glow_sky.night.airglow_lux = 0.002;
+    let mut glow = SkyCache::default();
+    let u = apply(&mut glow, &glow_sky);
+    let zenith = glow.source_map().unwrap().sample_bilinear([0.0, 0.0, 1.0]);
+    let want = 0.002 / std::f32::consts::PI;
+    assert!((zenith[1] - want).abs() < 1.0e-6, "dome radiance {} for 0.002 lux, want {want}", zenith[1]);
+    // SH band 0 of an even upper dome plus the lit ground below it.
+    assert!(u.sky_sh[0][1] > 0.0);
+    assert!(u.ground[3] > 0.0, "the map decodes to light");
+
+    let mut star_sky = dark;
+    star_sky.night.stars = 1.0;
+    star_sky.night.seed = 7;
+    let mut a = SkyCache::default();
+    let mut b = SkyCache::default();
+    let _ = apply(&mut a, &star_sky);
+    let _ = apply(&mut b, &star_sky);
+    let stars = a.source_map().unwrap();
+    assert_eq!(stars.texels(), b.source_map().unwrap().texels(), "the same seed gives the same stars");
+    let lit = stars.texels().iter().filter(|t| luminance(**t) > 1.0e-5).count();
+    assert!(lit > 2_000 && lit < 40_000, "{lit} texels hold a star");
+    assert!(stars.max_value() > 0.01, "the brightest star: {}", stars.max_value());
+    let lower = &stars.texels()[stars.texels().len() / 2..];
+    assert!(lower.iter().all(|t| luminance(*t) == 0.0), "no stars below the horizon");
+
+    star_sky.night.seed = 8;
+    let mut c = SkyCache::default();
+    let _ = apply(&mut c, &star_sky);
+    assert_ne!(stars.texels(), c.source_map().unwrap().texels(), "another seed gives other stars");
+}
+
+// Issue #105: the night layers are part of the build key (moon moves, lux with a moon).
+#[test]
+fn issue_105_night_settings_rebuild_the_sky_when_they_change() {
+    let mut cache = SkyCache::default();
+    let mut sky = moonlit(-8.0, 50.0);
+    let _ = apply(&mut cache, &sky);
+    let rev = cache.source_revision();
+    let _ = apply(&mut cache, &sky);
+    assert_eq!(cache.source_revision(), rev);
+
+    sky.moon.dir = dir_from_el_az(50.05, 140.0);
+    let _ = apply(&mut cache, &sky);
+    assert_eq!(cache.source_revision(), rev, "a moon move under 0.1 degrees keeps the sky");
+    sky.moon.dir = dir_from_el_az(51.0, 140.0);
+    let _ = apply(&mut cache, &sky);
+    assert_eq!(cache.source_revision(), rev + 1);
+    sky.moon.illuminance_lux = 0.03;
+    let _ = apply(&mut cache, &sky);
+    assert_eq!(cache.source_revision(), rev + 2);
+    // With a night layer the sky is not a multiple of the sun's: a sun lux change rebuilds.
+    sky.sun_illuminance_lux = 50_000.0;
+    let u = apply(&mut cache, &sky);
+    assert_eq!(cache.source_revision(), rev + 3);
+    let mut fresh = SkyCache::default();
+    assert_eq!(bytemuck::bytes_of(&u), bytemuck::bytes_of(&apply(&mut fresh, &sky)));
+    sky.night.stars = 2.0;
+    let _ = apply(&mut cache, &sky);
+    assert_eq!(cache.source_revision(), rev + 4);
+    // The star yaw and seed do not matter without stars.
+    sky.night.stars = 0.0;
+    let _ = apply(&mut cache, &sky);
+    let rev = cache.source_revision();
+    sky.night.star_yaw = 1.0;
+    sky.night.seed = 99;
+    let _ = apply(&mut cache, &sky);
+    assert_eq!(cache.source_revision(), rev);
+}
+
+// Issue #105: setting the environment map or backdrop that is already set is free, so an
+// application can hand the session's assets over every frame.
+#[test]
+fn issue_105_setting_the_same_sky_assets_again_is_free() {
+    let map = EnvironmentMap::new(8, 4, vec![[10.0, 20.0, 30.0]; 32]).unwrap();
+    let prepared = Arc::new(map.prepare());
+    let backdrop = Arc::new(Backdrop::new(8, 4, vec![200u8; 8 * 4 * 4], -0.05, 0.3).unwrap());
+    let mut cache = SkyCache::default();
+    let sky = SkySettings { enabled: true, model: SkyModel::Map, ..SkySettings::default() };
+    cache.set_map(Some(Arc::clone(&prepared)));
+    cache.set_backdrop(Some(Arc::clone(&backdrop)));
+    let _ = apply(&mut cache, &sky);
+    let upload = cache.frame().unwrap().upload;
+    for _ in 0..3 {
+        cache.set_map(Some(Arc::clone(&prepared)));
+        cache.set_backdrop(Some(Arc::clone(&backdrop)));
+        let _ = apply(&mut cache, &sky);
+        assert_eq!(cache.frame().unwrap().upload, upload, "nothing to upload again");
+    }
+    cache.set_backdrop(None);
+    let _ = apply(&mut cache, &sky);
+    assert_ne!(cache.frame().unwrap().upload, upload, "removing the backdrop uploads the bare map");
+}

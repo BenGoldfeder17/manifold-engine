@@ -1036,6 +1036,14 @@ fn upload_session_assets(
     renderer.upload_placed_decals(device, queue, sess.placed_decals());
 }
 
+/// Hand the session's sky assets ([`manifold_gameplay::GameSession::sky_backdrop`] and
+/// `sky_environment`) to a view's renderer. Called every frame: the renderer does nothing while
+/// they are the `Arc`s it already has.
+fn sync_sky_assets(renderer: &mut Renderer, sess: &manifold_gameplay::GameSession) {
+    renderer.set_backdrop_shared(sess.sky_backdrop.clone());
+    renderer.set_environment_map(sess.sky_environment.clone());
+}
+
 /// Re-upload the mesh texture array when the registry gained layers at runtime
 /// (`AssetRegistry::add_mesh` / `add_texture_layer`) since `*uploaded` was recorded.
 fn sync_mesh_textures(
@@ -1337,6 +1345,7 @@ where
             upload_dirty_cells(&mut renderer, &ctx.queue, sess, &out.dirty_cells);
         }
         sync_mesh_textures(&mut renderer, &ctx.device, &ctx.queue, sess, &mut mesh_tex_rev);
+        sync_sky_assets(&mut renderer, sess);
         let (meshes, sprites) = sess.build_visual_entities();
         let dyn_lights = sess.build_dynamic_lights();
         let reset_history = frame_i == 0 || level_changed;
@@ -1506,6 +1515,7 @@ where
                 upload_dirty_cells(renderer, &ctx.queue, sess, &out.dirty_cells);
             }
             sync_mesh_textures(renderer, &ctx.device, &ctx.queue, sess, mesh_tex_rev);
+            sync_sky_assets(renderer, sess);
             if i >= sess.player_count() {
                 continue;
             }
@@ -2892,8 +2902,10 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                     self.game.session(),
                     &mut self.uploaded_mesh_tex_rev,
                 );
+                sync_sky_assets(&mut gpu.renderer, self.game.session());
                 for (r, rev) in &mut gpu.guest_views {
                     sync_mesh_textures(r, &gpu.device, &gpu.queue, self.game.session(), rev);
+                    sync_sky_assets(r, self.game.session());
                 }
 
                 let frame = match gpu.surface.get_current_texture() {

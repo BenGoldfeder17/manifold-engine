@@ -651,6 +651,15 @@ pub(crate) struct SkyCache {
 
 impl SkyCache {
     pub(crate) fn set_map(&mut self, map: Option<Arc<PreparedEnvironment>>) {
+        // The map already in use (the same `Arc`, or none again) is not uploaded a second time.
+        let same = match (&self.map, &map) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if same {
+            return;
+        }
         self.map = map;
         self.map_revision = self.map_revision.wrapping_add(1);
     }
@@ -838,7 +847,13 @@ impl SkyCache {
                     base_changed = true;
                 }
 
-                let live = PhysicalKey { params, sun_dir_built: sun_dir, built_lux: PhysicalKey::build_lux(lux) };
+                let night = crate::night_sky::NightKey::from_sky(sky);
+                let live = PhysicalKey {
+                    params,
+                    sun_dir_built: sun_dir,
+                    built_lux: PhysicalKey::build_lux(lux, &night),
+                    night,
+                };
                 let cos_thresh = SUN_REBUILD_ANGLE.cos();
                 let stale = first || self.physical_key.as_ref().is_none_or(|k| k.needs_rebuild(&live, lux, cos_thresh));
                 if stale {
@@ -864,8 +879,7 @@ impl SkyCache {
                 }
                 // The sky radiance is linear in the sun's illuminance, so a change of lux rescales
                 // the built source (exactly 1 while lux is the value it was built for).
-                let built_lux = self.physical_key.as_ref().map_or(lux, |k| k.built_lux);
-                physical_intensity = if built_lux > 0.0 { lux / built_lux } else { 0.0 };
+                physical_intensity = self.physical_key.as_ref().map_or(1.0, |k| k.rescale(lux));
                 let atm = &self.atmosphere.as_ref().unwrap().1;
                 let radius = if sky.sun_angular_radius.is_finite() {
                     sky.sun_angular_radius.clamp(1.0e-4, 0.2)
@@ -873,8 +887,21 @@ impl SkyCache {
                     0.00465
                 };
                 let s = atm.sun(sun_dir, lux, radius);
-                physical_sun =
-                    Some(SunOverride::Given { dir: s.dir, radiance: s.radiance, lux: s.illuminance_lux, radius });
+                let mut direct =
+                    SunOverride::Given { dir: s.dir, radiance: s.radiance, lux: s.illuminance_lux, radius };
+                // One direct light: the moon takes the slot once the sun gives none (the shaders
+                // drop a sun lower than `z = 0.01`).
+                if (s.illuminance_lux <= 0.0 || sun_dir[2] <= 0.01)
+                    && let Some((m, moon_radius)) = crate::night_sky::moon_direct(atm, &sky.moon)
+                {
+                    direct = SunOverride::Given {
+                        dir: m.dir,
+                        radiance: m.radiance,
+                        lux: m.illuminance_lux,
+                        radius: moon_radius,
+                    };
+                }
+                physical_sun = Some(direct);
             }
             SkyModel::Map => {
                 self.cancel_background();
@@ -1179,7 +1206,7 @@ impl Environment {
 impl Renderer {
     /// Physical mode, `SkyModel::Map`: set the prepared environment map (`None` clears it so `Map`
     /// falls back to the gradient). Share one `Arc` between views; uploaded on the next physical
-    /// frame.
+    /// frame. Setting the `Arc` that is already set does nothing, so it may be called every frame.
     pub fn set_environment_map(&mut self, map: Option<Arc<PreparedEnvironment>>) {
         self.env.sky.set_map(map);
     }

@@ -3,6 +3,72 @@
 //! stylised values would be silently ignored by physical shading.
 
 use crate::world::{HeightFog, LevelMeta, SkyModel, SkySettings};
+use serde::{Deserialize, Serialize};
+
+/// A moon for `SkyModel::Physical` (physical shading only): a second light in the sky that
+/// lights the atmosphere whenever it is up and takes over as the level's direct light (shadows,
+/// disc, fog glow) when the sun has set.
+///
+/// The sun keeps its own `sun_dir` below the horizon, so twilight and moonlight coexist: do not
+/// point `sun_dir` at the moon. The renderer has one direct light: while the sun is above the
+/// horizon it is the sun, however bright the moon is.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MoonSettings {
+    /// Off by default: a level without a moon renders exactly as before.
+    pub enabled: bool,
+    /// Direction *towards* the moon in the root frame (normalised by the renderer).
+    pub dir: [f32; 3],
+    /// Illuminance at normal incidence with the moon overhead, in lux (default `0.25`, a full
+    /// moon; a half moon is about `0.03`). The atmosphere dims and reddens it near the horizon.
+    pub illuminance_lux: f32,
+    /// Linear colour of the moonlight, applied to the light and to the sky it lights (default
+    /// `[0.80, 0.86, 1.0]`, the cool cast moonlit scenes are usually given; `[1, 1, 1]` is the
+    /// sun's own white).
+    pub color: [f32; 3],
+    /// Angular radius of the disc in radians (default `0.0045`, the real moon).
+    pub angular_radius: f32,
+}
+
+impl Default for MoonSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: [-0.4472136, -0.35777086, 0.8198916],
+            illuminance_lux: SkySettings::FULL_MOON_LUX,
+            color: [0.80, 0.86, 1.0],
+            angular_radius: 0.0045,
+        }
+    }
+}
+
+/// What the `SkyModel::Physical` sky adds at night (physical shading only). Both parts are off by
+/// default; the atmosphere alone is black once the sun is about 16 degrees down.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NightSky {
+    /// Light of the night sky itself (airglow and unresolved starlight) on the ground, in lux:
+    /// an even glow over the whole dome. `0` = off (default); a real moonless night is about
+    /// `0.002`.
+    pub airglow_lux: f32,
+    /// Brightness of the stars: `0` = none (default), `1` = real stars (the brightest about
+    /// `0.05 cd/m2` in the sky map), more for a showier sky. Stars are soft dots about a third
+    /// of a degree across (the resolution of the sky map) and dim towards the horizon.
+    pub stars: f32,
+    /// Turn of the star field about `+z`, radians (a game may advance it slowly through the
+    /// night; every change rebuilds the sky).
+    pub star_yaw: f32,
+    /// Seed of the star field.
+    pub seed: u32,
+}
+
+pub(crate) fn is_default_moon(v: &MoonSettings) -> bool {
+    *v == MoonSettings::default()
+}
+
+pub(crate) fn is_default_night(v: &NightSky) -> bool {
+    *v == NightSky::default()
+}
 
 impl SkySettings {
     /// Illuminance of the default sun, a clear noon (lux).
@@ -101,6 +167,11 @@ pub fn physical_sky_notes(sky: &SkySettings, fog_color: [f32; 3], fog_density: f
             ));
         }
     }
+    if sky.model != SkyModel::Physical && (sky.moon.enabled || sky.night.airglow_lux > 0.0 || sky.night.stars > 0.0) {
+        out.push(
+            "sky.moon and sky.night are only used by SkyModel::Physical (set sky.model = \"physical\")".to_string(),
+        );
+    }
     let fog_on = fog_density.is_finite() && fog_density > 0.0;
     if fog_on && fog_color != LevelMeta::default().fog_color && sky.height_fog.albedo == HeightFog::default().albedo {
         out.push(format!(
@@ -173,6 +244,17 @@ mod tests {
         assert_eq!(a[2], 1.0, "the strongest channel of the fog hue is 1: {a:?}");
         assert!(a[0] > a[1] && a[1] > 0.0 && a[0] < 1.0, "{a:?}");
         assert!(physical_sky_notes(&sky, [0.2, 0.1, 0.4], 0.03).is_empty());
+    }
+
+    #[test]
+    fn a_moon_outside_the_physical_sky_model_is_reported() {
+        let mut sky = SkySettings { enabled: true, ..SkySettings::default() };
+        sky.moon.enabled = true;
+        let notes = physical_sky_notes(&sky, LevelMeta::default().fog_color, 0.0);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("sky.moon") && notes[0].contains("SkyModel::Physical"));
+        sky.model = SkyModel::Physical;
+        assert!(physical_sky_notes(&sky, LevelMeta::default().fog_color, 0.0).is_empty());
     }
 
     #[test]

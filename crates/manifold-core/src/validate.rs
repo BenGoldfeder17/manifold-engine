@@ -321,6 +321,25 @@ pub fn non_finite_values(world: &World) -> Vec<String> {
         s.sun_illuminance_lux,
         s.sun_angular_radius,
     ]);
+    let night = s.moon.dir.into_iter().chain(s.moon.color).chain([
+        s.moon.illuminance_lux,
+        s.moon.angular_radius,
+        s.night.airglow_lux,
+        s.night.stars,
+        s.night.star_yaw,
+    ]);
+    if !all_finite(night) {
+        push(format!(
+            "sky: a moon or night setting has a non-finite value (moon.dir={}, moon.color={}, moon.illuminance_lux={}, moon.angular_radius={}, night.airglow_lux={}, night.stars={}, night.star_yaw={})",
+            list_text(&s.moon.dir),
+            list_text(&s.moon.color),
+            s.moon.illuminance_lux,
+            s.moon.angular_radius,
+            s.night.airglow_lux,
+            s.night.stars,
+            s.night.star_yaw,
+        ));
+    }
     if !all_finite(sky) {
         push(format!(
             "sky: a setting has a non-finite value (zenith_color={}, horizon_color={}, sun_dir={}, sun_color={}, sun_intensity={}, sun_illuminance_lux={}, sun_angular_radius={})",

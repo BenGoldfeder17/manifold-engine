@@ -1453,6 +1453,16 @@ pub struct GameSession {
     /// Mesh ids of `extra_meshes` already reported as unknown.
     warned_extra_meshes: BTreeSet<String>,
     pub dynamic_lights: Vec<DynamicLightDef>,
+    /// Physical shading: a cylindrical horizon backdrop (distant hills, a skyline) composited
+    /// into the sky of every view, or `None` (default). `manifold-app` hands it to the renderers
+    /// each frame (`Renderer::set_backdrop_shared`); replacing the `Arc` re-uploads the sky, so
+    /// build it once and keep it. It is not part of the world: [`GameSession::replace_world`]
+    /// keeps it, a new session starts without one, and checkpoints do not save it.
+    pub sky_backdrop: Option<std::sync::Arc<manifold_core::world::Backdrop>>,
+    /// Physical shading, `SkyModel::Map`: the environment map of every view
+    /// (`manifold_render::load_environment_hdr(path)?.prepare()`), or `None` (default; `Map`
+    /// then falls back to the gradient sky). Handed over and kept like [`Self::sky_backdrop`].
+    pub sky_environment: Option<std::sync::Arc<manifold_render::PreparedEnvironment>>,
     transient_lights: Vec<TransientLight>,
     rules: Vec<RuleState>,
     rules_started: bool,
@@ -1641,6 +1651,8 @@ impl GameSession {
             extra_meshes: Vec::new(),
             warned_extra_meshes: BTreeSet::new(),
             dynamic_lights,
+            sky_backdrop: None,
+            sky_environment: None,
             transient_lights: Vec::new(),
             rules,
             rules_started: false,

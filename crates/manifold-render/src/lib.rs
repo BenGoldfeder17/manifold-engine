@@ -37,6 +37,7 @@ mod light_profiles;
 mod memory;
 mod mesh_materials;
 mod mesh_upload;
+pub mod night_sky;
 mod passes;
 #[doc(hidden)]
 pub mod probes;

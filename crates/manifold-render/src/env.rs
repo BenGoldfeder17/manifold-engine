@@ -516,6 +516,12 @@ fn sky_all_finite(s: &SkySettings) -> bool {
         && s.sun_intensity.is_finite()
         && s.sun_illuminance_lux.is_finite()
         && s.sun_angular_radius.is_finite()
+        && s.moon.dir.iter().chain(&s.moon.color).all(|v| v.is_finite())
+        && s.moon.illuminance_lux.is_finite()
+        && s.moon.angular_radius.is_finite()
+        && s.night.airglow_lux.is_finite()
+        && s.night.stars.is_finite()
+        && s.night.star_yaw.is_finite()
 }
 
 pub(crate) struct EnvState {

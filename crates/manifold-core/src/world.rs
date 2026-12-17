@@ -453,6 +453,8 @@ fn is_default_height_fog(v: &HeightFog) -> bool {
     *v == HeightFog::default()
 }
 
+pub use crate::sky::{MoonSettings, NightSky};
+
 /// Which sky the physical shading model uses (ignored in stylised mode).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -603,6 +605,12 @@ pub struct SkySettings {
     /// Physical mode: fog shape and colour.
     #[serde(default, skip_serializing_if = "is_default_height_fog")]
     pub height_fog: HeightFog,
+    /// Physical `Physical` model: an optional moon (off by default).
+    #[serde(default, skip_serializing_if = "crate::sky::is_default_moon")]
+    pub moon: MoonSettings,
+    /// Physical `Physical` model: airglow and stars (off by default).
+    #[serde(default, skip_serializing_if = "crate::sky::is_default_night")]
+    pub night: NightSky,
 }
 
 impl Default for SkySettings {
@@ -622,6 +630,8 @@ impl Default for SkySettings {
             turbidity: default_turbidity(),
             ground_albedo: default_ground_albedo(),
             height_fog: HeightFog::default(),
+            moon: MoonSettings::default(),
+            night: NightSky::default(),
         }
     }
 }

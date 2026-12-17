@@ -7,6 +7,7 @@
 
 use crate::atmosphere::{Atmosphere, AtmosphereParams, PHYSICAL_SOURCE_SIZE};
 use crate::env_map::{ENV_SH_HEIGHT, ENV_SH_WIDTH, EnvironmentMap};
+use crate::night_sky::{NightKey, add_night_layers};
 use manifold_core::world::Backdrop;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -35,8 +36,11 @@ const LUX_RESCALE_LIMIT: f32 = 1.0e9;
 pub(crate) struct PhysicalKey {
     pub params: AtmosphereParams,
     pub sun_dir_built: [f32; 3],
-    /// Sun illuminance (lux) the source was built for; a different live value only rescales it.
+    /// Sun illuminance (lux) the source was built for; a different live value only rescales it
+    /// (while no night layer is active: those do not scale with the sun).
     pub built_lux: f32,
+    /// Moon-lit sky, airglow and stars added to the sun's sky.
+    pub night: NightKey,
 }
 
 pub(crate) fn atmosphere_params_bits(p: AtmosphereParams) -> [u32; 4] {
@@ -53,10 +57,21 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 impl PhysicalKey {
-    /// Illuminance to build a source at for a live `lux` (never zero, so any later value can
-    /// rescale it).
-    pub(crate) fn build_lux(lux: f32) -> f32 {
-        if lux > 0.0 { lux } else { manifold_core::world::SkySettings::default().sun_illuminance_lux }
+    /// Illuminance to build a source at for a live `lux`: never zero, so any later value can
+    /// rescale it, unless a night layer is active (the source is then built for exactly `lux`).
+    pub(crate) fn build_lux(lux: f32, night: &NightKey) -> f32 {
+        if lux > 0.0 || night.active() { lux } else { manifold_core::world::SkySettings::default().sun_illuminance_lux }
+    }
+
+    /// Factor that turns the built source into the sky of a live sun illuminance `lux`.
+    pub(crate) fn rescale(&self, lux: f32) -> f32 {
+        if self.night.active() {
+            1.0
+        } else if self.built_lux > 0.0 {
+            lux / self.built_lux
+        } else {
+            0.0
+        }
     }
 
     /// Whether a source built for `self` has to be rebuilt to show `live` (`cos_thresh` is the
@@ -67,6 +82,12 @@ impl PhysicalKey {
         }
         if dot3(self.sun_dir_built, live.sun_dir_built) < cos_thresh {
             return true;
+        }
+        if self.night.needs_rebuild(&live.night, cos_thresh) {
+            return true;
+        }
+        if live.night.active() {
+            return self.built_lux.to_bits() != live.built_lux.to_bits();
         }
         if live_lux > 0.0 {
             let ratio = live_lux / self.built_lux;
@@ -116,9 +137,10 @@ pub(crate) fn run_job(job: SkyBuildJob) -> SkyBuildResult {
     let key = job.key;
     let atmosphere = job.atmosphere.unwrap_or_else(|| Arc::new(Atmosphere::new(key.params)));
     let e_toa = atmosphere.toa_illuminance(key.built_lux);
-    let source = Arc::new(
-        atmosphere.sky_view(key.sun_dir_built, e_toa).to_equirect(PHYSICAL_SOURCE_SIZE.0, PHYSICAL_SOURCE_SIZE.1),
-    );
+    let mut source =
+        atmosphere.sky_view(key.sun_dir_built, e_toa).to_equirect(PHYSICAL_SOURCE_SIZE.0, PHYSICAL_SOURCE_SIZE.1);
+    add_night_layers(&mut source, &atmosphere, &key.night);
+    let source = Arc::new(source);
     let store_scale = compute_store_scale(&source);
     let composited = job.backdrop.map(|(backdrop, backdrop_revision)| {
         let map = Arc::new(source.composite_backdrop_with_transform(&backdrop, 0.0, 1.0));

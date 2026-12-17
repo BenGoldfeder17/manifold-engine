@@ -231,6 +231,11 @@ impl EnvironmentMap {
         &self.texels
     }
 
+    /// The texels, for layers added in place by this crate (values must stay finite and `>= 0`).
+    pub(crate) fn texels_mut(&mut self) -> &mut [[f32; 3]] {
+        &mut self.texels
+    }
+
     /// Number of non-finite or negative channel values replaced by 0 in [`Self::new`].
     pub fn sanitized(&self) -> u64 {
         self.sanitized
