@@ -263,6 +263,14 @@ impl Interpolation {
     }
 }
 
+/// Keyframe values of one [`AnimChannel`]: the node's local translation, rotation or scale at each
+/// key (relative to its parent).
+///
+/// A channel **replaces** that component of the node's own transform while its clip plays; the
+/// values are not offsets added to the node's rest value. To move a node resting at `[0, 0, 1]`
+/// up by 0.25 the key is `[0, 0, 1.25]`, and to turn a node from its rest rotation the key is
+/// `quat_mul(rest, delta)` ([`crate::math::quat_mul`]). Components without a channel in the clip
+/// keep the node's own value.
 #[derive(Clone, Debug)]
 pub enum ChannelValues {
     Translation(Vec<[f32; 3]>),
@@ -283,8 +291,11 @@ impl ChannelValues {
     }
 }
 
+/// Keyframes of one component (translation, rotation or scale) of one node. The sampled value
+/// replaces the node's own, see [`ChannelValues`].
 #[derive(Clone, Debug)]
 pub struct AnimChannel {
+    /// Index into [`MeshAsset::nodes`].
     pub node_idx: usize,
     pub times: Vec<f32>,
     pub values: ChannelValues,
@@ -333,11 +344,18 @@ impl AnimationClip {
     }
 }
 
+/// One node of a mesh's hierarchy. `translation`, `rotation` and `scale` are its rest transform
+/// relative to its parent (the rest pose, [`MeshAsset::rest_triangles`]). An animation channel
+/// replaces the component it targets while its clip plays (see [`ChannelValues`]); the others
+/// keep these values.
 #[derive(Clone, Debug)]
 pub struct MeshNode {
     pub name: String,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
+    /// A local matrix given by an imported file in place of translation / rotation / scale. It is
+    /// used while no channel of the playing clip targets the node; as soon as one does, the node
+    /// is posed from `translation`, `rotation` and `scale` (with the channel's values) instead.
     pub base_matrix: Option<Mat4>,
     pub translation: [f32; 3],
     pub rotation: Quat,
@@ -384,6 +402,11 @@ pub struct StaticTri {
 
 #[derive(Clone, Debug)]
 pub struct MeshPart {
+    /// The node this part is attached to. The part's vertices are in that node's space: the
+    /// node's world transform (its own translation, rotation and scale on top of its parents')
+    /// is applied to them, so a vertex at `[0.1, 0, 0]` on a node at `[1, 0, 0]` is at
+    /// `[1.1, 0, 0]`, and the part turns about the node's origin. Skinned parts are the
+    /// exception (see [`MeshAsset::skin`]).
     pub node_idx: usize,
     pub vertices: Vec<MeshVertex>,
     pub tris: Vec<StaticTri>,
@@ -1196,7 +1219,10 @@ impl MeshAsset {
         tris
     }
 
-    /// World matrix of every node for clip `clip` at `time_secs` (`None` = rest pose).
+    /// World matrix of every node for clip `clip` at `time_secs` (`None` = rest pose). Each
+    /// channel of the clip replaces the translation, rotation or scale of its node (it is not
+    /// added to the node's own value); a node the clip has no channel for keeps its rest
+    /// transform.
     pub fn node_world_matrices(&self, clip: Option<usize>, time_secs: f32) -> Vec<Mat4> {
         let mut local_t: Vec<[f32; 3]> = self.nodes.iter().map(|n| n.translation).collect();
         let mut local_r: Vec<Quat> = self.nodes.iter().map(|n| n.rotation).collect();
