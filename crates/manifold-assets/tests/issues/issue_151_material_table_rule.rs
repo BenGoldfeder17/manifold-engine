@@ -1,6 +1,6 @@
 //! Issue #151: which materials reach the GPU material table (and so replace the per-triangle
 //! roughness, metallic and emission). The shading side of the rule is tested on the GPU in
-//! `manifold-render/tests/issue_151_material_override.rs`.
+//! `manifold-render/tests/issues_gpu/issue_151_material_override.rs`.
 
 use manifold_assets::{
     AssetRegistry, CoordSpace, MeshAsset, MeshMaterial, MeshNode, PartBuilder, TRI_MATERIAL_MASK, TRI_MATERIAL_SHIFT,

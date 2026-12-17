@@ -1,7 +1,7 @@
 //! Issue 95: node-animated (rigid) meshes are refit against a topology built from an earlier pose
 //! of their clip instead of being rebuilt with the SAH for every pose. A refit frame must look the
 //! same as a rebuilt one; `rigid_refit_traversal_cost` (ignored) times both on the GPU at the
-//! poses where the CPU walk in `manifold-assets/tests/issue_95_rigid_refit_traversal.rs` found a
+//! poses where the CPU walk in `manifold-assets/tests/issues/issue_95_rigid_refit_traversal.rs` found a
 //! refit costliest.
 
 use std::path::Path;

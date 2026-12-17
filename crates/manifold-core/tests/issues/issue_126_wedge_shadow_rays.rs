@@ -13,7 +13,7 @@ use manifold_core::world::{LevelMeta, Plane, Pose, World};
 
 const N: u32 = 16;
 
-/// The terrain of `manifold-render/tests/issue_126_twist_risers.rs`: corner heights in
+/// The terrain of `manifold-render/tests/issues_gpu/issue_126_twist_risers.rs`: corner heights in
 /// `0..0.24` cells from a hash, so every quad is twisted and no wedge passes `TWIST_RISER_MAX`.
 fn height(i: u32, j: u32) -> f32 {
     let mut h = i.wrapping_mul(0x9E37_79B1) ^ j.wrapping_mul(0x85EB_CA6B);
