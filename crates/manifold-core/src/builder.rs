@@ -406,6 +406,12 @@ impl WorldBuilder {
     /// nearest the centre is drawn, and a later call replaces an earlier call's blend. An edge cell
     /// that is already wholly `mat` is left as it is. Only the look changes: physics and
     /// footsteps use each cell's `floor_mat`.
+    ///
+    /// Over floor splats ([`crate::world::FloorSplat`], e.g. from [`Self::paint_floor_splat`]):
+    /// cells wholly inside lose their splat with their blend, and in an edge cell with a valid
+    /// splat the edge becomes the splat's line layer ([`crate::world::FloorLine`]), on top of its
+    /// corner layers, instead of a floor blend (which the splat would hide); a second corner
+    /// layer gives way (the lighter of the two is dropped).
     pub fn paint_floor_band(&mut self, patch: &Patch, line: &[[f32; 2]], half_width: f32, mat: u8) -> usize {
         type V2 = [f32; 2];
         fn closest_on_seg(p: V2, a: V2, b: V2) -> V2 {
@@ -488,11 +494,12 @@ impl WorldBuilder {
                 ks.iter().map(|&k| seg_square_dist(segs[k].0, segs[k].1, [x, y])).fold(f32::MAX, f32::min) < half_width;
             let id = patch.at(i as u32 % patch.w, i as u32 / patch.w) as usize;
             let c = &mut self.cells[id];
-            let before = (c.floor_mat, c.floor_blend);
+            let before = (c.floor_mat, c.floor_blend, c.floor_splat);
             if wholly_inside {
                 c.floor_mat = mat;
                 c.floor_blend = None;
-            } else if reached && !(c.floor_mat == mat && c.floor_blend.is_none()) {
+                c.floor_splat = None;
+            } else if reached && !(c.floor_mat == mat && c.floor_blend.is_none() && c.floor_splat.is_none()) {
                 // The band edge nearest the centre: `half_width` from the closest point `q` of the
                 // line, on the centre's side; the blend line is its tangent there.
                 let centre = [x + 0.5, y + 0.5];
@@ -511,14 +518,15 @@ impl WorldBuilder {
                     let len = (t[0] * t[0] + t[1] * t[1]).sqrt();
                     if len > 0.0 { [-t[1] / len, t[0] / len] } else { [1.0, 0.0] }
                 };
-                c.floor_blend = Some(crate::world::FloorBlend {
-                    mat,
-                    angle: (-u[1]).atan2(-u[0]),
-                    offset: r - half_width,
-                    width: 0.05,
-                });
+                let (angle, offset) = ((-u[1]).atan2(-u[0]), r - half_width);
+                if c.floor_splat.is_some_and(|s| s.check().is_ok()) {
+                    // A splat would hide a floor blend: the edge becomes its line layer, on top.
+                    crate::splat::put_line_layer(c, mat, crate::world::FloorLine::edge(angle, offset, 0.05));
+                } else {
+                    c.floor_blend = Some(crate::world::FloorBlend { mat, angle, offset, width: 0.05 });
+                }
             }
-            if (c.floor_mat, c.floor_blend) != before {
+            if (c.floor_mat, c.floor_blend, c.floor_splat) != before {
                 changed += 1;
             }
         }
@@ -533,10 +541,14 @@ impl WorldBuilder {
     /// is continuous from cell to cell because neighbours share their corner values.
     ///
     /// Per cell: all four corners 1 makes the cell wholly `mat` (`floor_mat = mat`, no splat, no
-    /// floor blend); all four 0 removes a layer of `mat` painted earlier and changes nothing else; otherwise the cell gets `mat` as a splat
-    /// layer over what it shows now (its `floor_mat` and any earlier layer) and loses its floor
-    /// blend. A cell holds two layers: a layer already holding `mat` is repainted; when both hold
-    /// other materials the one with the smaller corner weights is dropped. A cell whose
+    /// floor blend); all four 0 removes a corner layer of `mat` painted earlier and changes nothing
+    /// else; otherwise the cell gets `mat` as a splat layer over what it shows now (its
+    /// `floor_mat` and any earlier layer). A cell holds two layers: a layer already holding `mat`
+    /// is repainted; when both hold other materials the one with the smaller corner weights is
+    /// dropped. A road's edge stays on top: a valid floor blend (from
+    /// [`Self::paint_floor_band`]) becomes the splat's line layer ([`crate::world::FloorLine`])
+    /// with the same line and width, and next to a line layer (a road's edge or a strip from
+    /// [`Self::paint_floor_strip`]) `mat` takes the one corner layer, under the line. A cell whose
     /// `floor_mat` is already `mat` and that has no splat is left as it is. New splats take the
     /// default border ([`crate::world::FloorSplat::DEFAULT_SHARPNESS`], `DEFAULT_NOISE`); change
     /// it on `cell_mut(id).floor_splat`.
@@ -586,20 +598,33 @@ impl WorldBuilder {
                     c.floor_blend = None;
                     c.floor_splat = None;
                 } else if wts == [0; 4] {
-                    // No `mat` here: take back a layer of it painted earlier.
+                    // No `mat` here: take back a corner layer of it painted earlier.
                     if let Some(mut s) = c.floor_splat {
-                        if s.layer_used(1) && s.mats[1] == mat {
+                        if s.line.is_none() && s.layer_used(1) && s.mats[1] == mat {
                             s.weights[1] = [0; 4];
                         } else if s.layer_used(0) && s.mats[0] == mat {
-                            (s.mats[0], s.weights[0]) = (s.mats[1], s.weights[1]);
-                            s.weights[1] = [0; 4];
+                            if s.line.is_none() {
+                                (s.mats[0], s.weights[0]) = (s.mats[1], s.weights[1]);
+                                s.weights[1] = [0; 4];
+                            } else {
+                                s.weights[0] = [0; 4];
+                            }
                         }
                         c.floor_splat = (s.layer_used(0) || s.layer_used(1)).then_some(s);
                     }
                 } else if !(c.floor_mat == mat && c.floor_splat.is_none()) {
                     let mut s = c.floor_splat.unwrap_or_else(|| FloorSplat::new(mat, [0; 4]));
+                    // A floor blend (a road's edge) stays drawn, as the splat's line layer.
+                    if c.floor_splat.is_none()
+                        && let Some(fb) = c.floor_blend.filter(|fb| fb.check().is_ok())
+                    {
+                        s = s.with_line(fb.mat, crate::world::FloorLine::edge(fb.angle, fb.offset, fb.width));
+                    }
                     let sum = |k: usize| s.weights[k].iter().map(|&v| v as u32).sum::<u32>();
-                    if s.layer_used(1) && s.mats[1] == mat {
+                    if s.line.is_some() {
+                        // The line layer stays on top: `mat` takes the one corner layer.
+                        (s.mats[0], s.weights[0]) = (mat, wts);
+                    } else if s.layer_used(1) && s.mats[1] == mat {
                         s.weights[1] = wts;
                     } else if !s.layer_used(1) && (!s.layer_used(0) || s.mats[0] == mat) {
                         (s.mats[0], s.weights[0]) = (mat, wts);

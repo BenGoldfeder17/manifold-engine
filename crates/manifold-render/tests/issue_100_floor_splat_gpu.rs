@@ -1,8 +1,8 @@
 //! Floor splats on the GPU (issue #100): primary rays mix a cell's floor materials by the
 //! weights `World::floor_material_weights` reports (so the material query answers what is on
 //! screen), borders cross cells without following the cell grid and without a jump at shared
-//! edges, a second layer lies on top, and worlds without splats render as before. Skips without a
-//! hardware GPU.
+//! edges, a second layer lies on top, and a splat whose layers have no weight changes no pixel.
+//! Skips without a hardware GPU.
 
 use manifold_assets::AtlasImage;
 use manifold_core::builder::{Patch, WorldBuilder};
@@ -126,7 +126,7 @@ fn the_screen_shows_what_the_query_reports() {
                 if span2 < 30.0 * 30.0 {
                     continue; // the two materials look alike at this pixel
                 }
-                let lw = world.floor_material_weights(cell, p);
+                let lw = world.floor_material_weights(cell, p).unwrap();
                 assert_eq!((lw[0].0, lw[1].0), (mat::CONCRETE, mat::GRASS_TURF));
                 let want = lw[1].1;
                 let got = dot(sub(v, c), sub(g, c)) / span2;
@@ -136,7 +136,7 @@ fn the_screen_shows_what_the_query_reports() {
                 partial += (want > 0.05 && want < 0.95) as u32;
                 // The answer of `floor_material_at` is the material on screen.
                 if (want - 0.5).abs() > 0.3 {
-                    let is_grass = world.floor_material_at(cell, p) == mat::GRASS_TURF;
+                    let is_grass = world.floor_material_at(cell, p) == Some(mat::GRASS_TURF);
                     assert_eq!(is_grass, want > 0.5);
                     grass_px += (is_grass && got > 0.5) as u32;
                     conc_px += (!is_grass && got < 0.5) as u32;
@@ -217,7 +217,7 @@ fn the_border_ignores_the_cell_grid() {
 }
 
 #[test]
-fn a_second_layer_lies_on_top_and_plain_worlds_are_unchanged() {
+fn a_second_layer_lies_on_top_and_unused_splats_change_nothing() {
     let Some(ctx) = gpu_context_or_skip("a_second_layer_lies_on_top") else { return };
     let shading = ShadingModel::Stylised;
     let conc = albedo(&ctx, &room(mat::CONCRETE, |_, _| {}), shading);
@@ -237,7 +237,7 @@ fn a_second_layer_lies_on_top_and_plain_worlds_are_unchanged() {
     let (mut top, mut worst) = (0u32, 0.0f32);
     for (x, y, cell, p) in floor_pixels(&world, 0.12) {
         if cell == 1 && p[0] > 0.56 {
-            assert_eq!(world.floor_material_at(cell, p), mat::ASPHALT);
+            assert_eq!(world.floor_material_at(cell, p), Some(mat::ASPHALT));
             let d = sub(px(&img, x, y), px(&asphalt, x, y));
             worst = worst.max(dot(d, d).sqrt());
             top += 1;
@@ -246,7 +246,23 @@ fn a_second_layer_lies_on_top_and_plain_worlds_are_unchanged() {
     println!("asphalt on top: {top} pixels, largest difference from plain asphalt {worst:.1}");
     assert!(top > 3000 && worst <= 6.0, "{top} pixels, largest difference {worst}");
 
-    // A world without splats or blends is drawn exactly as a world whose cells carry an unused splat field.
-    let again = albedo(&ctx, &room(mat::CONCRETE, |_, _| {}), shading);
-    assert!(conc == again, "two renders of the plain room differ");
+    // A splat changes only its own cell, and one whose layers have no weight changes nothing:
+    // with an unused splat on the west cell and a grass splat on the east cell, the west cell's
+    // pixels are exactly the plain room's.
+    let mixed = room(mat::CONCRETE, |b, p| {
+        b.cell_mut(p.at(0, 0)).floor_splat = Some(FloorSplat::new(mat::GRASS_TURF, [0; 4]));
+        b.cell_mut(p.at(1, 0)).floor_splat = Some(FloorSplat::new(mat::GRASS_TURF, [255, 255, 0, 0]));
+    });
+    let img = albedo(&ctx, &mixed, shading);
+    let (mut west, mut east_changed) = (0u32, 0u32);
+    for (x, y, cell, p) in floor_pixels(&mixed, 0.12) {
+        // (Pixels right at the shared edge may be filtered with the east cell's.)
+        if cell == 0 && p[0] < 0.9 {
+            assert_eq!(px(&img, x, y), px(&conc, x, y), "an unused splat changed pixel ({x}, {y})");
+            west += 1;
+        } else if cell == 1 {
+            east_changed += (px(&img, x, y) != px(&conc, x, y)) as u32;
+        }
+    }
+    assert!(west > 8000 && east_changed > 3000, "{west} west pixels, {east_changed} changed east pixels");
 }

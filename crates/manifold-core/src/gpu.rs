@@ -27,10 +27,12 @@ pub struct GpuCell {
     /// reserved and written 0.
     ///
     /// A cell with a valid [`crate::world::FloorSplat`] packs that instead (`x` bit 9 set, which
-    /// no floor blend sets): `x` bits 0-7 layer 0's material, bits 8-9 set, bits 10-15 noise as
-    /// `round(noise * 63)`, bits 16-23 sharpness as `round(sharpness * 255)`, bits 24-31 layer
-    /// 1's material; `y` and `z` the four corner weights of layers 0 and 1 (corner `k` in byte
-    /// `k`). `w` is the UV origin as above.
+    /// no floor blend sets): `x` bits 0-7 layer 0's material, bit 8 set when layer 1 is corner
+    /// weights and clear when it is a line layer ([`crate::world::FloorLine`]), bits 10-15
+    /// noise as `round(noise * 63)`, bits 16-23 sharpness as `round(sharpness * 255)`, bits
+    /// 24-31 layer 1's material; `y` the four corner weights of layer 0 (corner `k` in byte
+    /// `k`); `z` those of layer 1, or its line word ([`crate::splat::unpack_line_t`]). `w` is
+    /// the UV origin as above.
     pub floor_blend: [u32; 4],
     /// The cell's [`crate::world::WaterSurface`] (all zero without one or with one that fails its
     /// check): `x`, `y`, `z` the `f32` bits of the plane's `z`, `gx`, `gy`; `w` bits 0-7 the

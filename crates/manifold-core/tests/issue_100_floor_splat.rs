@@ -102,7 +102,7 @@ fn weights_follow_the_corner_field() {
             assert_eq!(unpack_floor_mat_at(&g, p), want);
             // The cell and the world answer as the packed record does.
             assert_eq!(w.cells[0].floor_material_weights(p), lw);
-            assert_eq!(w.floor_material_at(0, p), want);
+            assert_eq!(w.floor_material_at(0, p), Some(want));
         }
     }
     // A diagonal field (only the north-east corner painted) gives a border across the cell that
@@ -160,18 +160,18 @@ fn noise_bends_the_border_but_keeps_cells_joined() {
     let mut first = None;
     for k in 0..=100 {
         let y = k as f32 / 100.0;
-        let (l, r) = (w.floor_material_weights(a, [1.0, y]), w.floor_material_weights(c, [0.0, y]));
+        let (l, r) = (w.floor_material_weights(a, [1.0, y]).unwrap(), w.floor_material_weights(c, [0.0, y]).unwrap());
         assert!((l[1].1 - r[1].1).abs() < 1e-4, "y = {y}: {l:?} against {r:?}");
         varied |= *first.get_or_insert(l[1].1) != l[1].1;
-        assert_eq!(w.floor_material_weights(a, [0.0, y])[1].1, 0.0);
-        assert_eq!(w.floor_material_weights(c, [1.0, y])[1].1, 1.0);
+        assert_eq!(w.floor_material_weights(a, [0.0, y]).unwrap()[1].1, 0.0);
+        assert_eq!(w.floor_material_weights(c, [1.0, y]).unwrap()[1].1, 1.0);
     }
     assert!(varied, "the noise does not reach the shared edge");
     // The border (the weight's half crossing along x) wanders with y, and without noise it does not.
     let crossing = |w: &World, y: f32| {
         (0..2000).map(|k| k as f32 / 1000.0).find(|&x| {
             let (cell, lx) = if x < 1.0 { (a, x) } else { (c, x - 1.0) };
-            w.floor_material_weights(cell, [lx, y])[1].1 > 0.5
+            w.floor_material_weights(cell, [lx, y]).unwrap()[1].1 > 0.5
         })
     };
     let xs: Vec<f32> = (0..40).map(|k| crossing(&w, (k as f32 + 0.5) / 40.0).unwrap()).collect();
@@ -196,17 +196,17 @@ fn floor_material_at_reads_floor_blends_too() {
     for _ in 0..1000 {
         let p = [rng.f32(), rng.f32()];
         let t = unpack_floor_blend_t(&g, p);
-        let lw = w.floor_material_weights(0, p);
+        let lw = w.floor_material_weights(0, p).unwrap();
         assert_eq!(lw, [(mat::CONCRETE, 1.0 - t), (mat::GRASS_TURF, t), (mat::CONCRETE, 0.0)]);
         let want = if t > 0.5 { mat::GRASS_TURF } else { mat::CONCRETE };
-        assert_eq!(w.floor_material_at(0, p), want);
+        assert_eq!(w.floor_material_at(0, p), Some(want));
         sides[(t > 0.5) as usize] += 1;
     }
     assert!(sides[0] > 100 && sides[1] > 100, "{sides:?}");
     // A plain cell answers its floor_mat.
     let plain = one_cell(None, None);
-    assert_eq!(plain.floor_material_weights(0, [0.3, 0.3])[0], (mat::CONCRETE, 1.0));
-    assert_eq!(plain.floor_material_at(0, [0.3, 0.3]), mat::CONCRETE);
+    assert_eq!(plain.floor_material_weights(0, [0.3, 0.3]).unwrap()[0], (mat::CONCRETE, 1.0));
+    assert_eq!(plain.floor_material_at(0, [0.3, 0.3]), Some(mat::CONCRETE));
 }
 
 fn field(w: u32, h: u32, f: impl Fn(f32, f32) -> f32) -> Vec<f32> {
@@ -215,8 +215,8 @@ fn field(w: u32, h: u32, f: impl Fn(f32, f32) -> f32) -> Vec<f32> {
 
 #[test]
 fn paint_floor_splat_paints_a_field() {
+    // (A floor blend in a painted cell becomes the splat's line layer: issue_100_floor_lines.rs.)
     let (mut b, p) = room(4, 3);
-    b.cell_mut(p.at(1, 1)).floor_blend = Some(FloorBlend { mat: mat::ASPHALT, angle: 0.0, offset: 0.0, width: 0.1 });
     // Grass east of a slanted line: weight 1 at corners with x - 0.5 y >= 2, 0 at x - 0.5 y <= 1.
     let grass = field(4, 3, |x, y| (x - 0.5 * y - 1.0).clamp(0.0, 1.0));
     let changed = b.paint_floor_splat(&p, mat::GRASS_TURF, &grass).unwrap();
@@ -239,7 +239,7 @@ fn paint_floor_splat_paints_a_field() {
                 assert_eq!(s.mats[0], mat::GRASS_TURF);
                 assert_eq!(s.weights[0], ws.map(|v| (v * 255.0).round() as u8), "cell ({x}, {y})");
                 assert!(!s.layer_used(1));
-                assert_eq!(c.floor_blend, None, "a splat cell loses its floor blend");
+                assert_eq!(c.floor_blend, None);
             }
         }
     }
@@ -254,8 +254,8 @@ fn paint_floor_splat_paints_a_field() {
             for k in 0..=20 {
                 let t = k as f32 / 20.0;
                 let (l, r) = (
-                    w.floor_material_weights(p.at(x, y), [1.0, t]),
-                    w.floor_material_weights(p.at(x + 1, y), [0.0, t]),
+                    w.floor_material_weights(p.at(x, y), [1.0, t]).unwrap(),
+                    w.floor_material_weights(p.at(x + 1, y), [0.0, t]).unwrap(),
                 );
                 let grass_of =
                     |lw: [(u8, f32); 3]| lw.iter().filter(|e| e.0 == mat::GRASS_TURF).map(|e| e.1).sum::<f32>();

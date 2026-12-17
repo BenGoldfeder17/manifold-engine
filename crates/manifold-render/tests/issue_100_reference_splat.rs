@@ -70,7 +70,7 @@ fn reference_mixes_splat_layers_by_the_query_weights() {
         (0.85, 0.9),
         (0.3, 0.9),
     ] {
-        let lw = world.floor_material_weights(centre, [x, y]);
+        let lw = world.floor_material_weights(centre, [x, y]).unwrap();
         let want: f32 = lw.iter().map(|&(m, w)| w * albedo.iter().find(|a| a.0 == m).unwrap().1).sum();
         let got = (radiance(centre, x, y) - offset) / gain;
         assert!((got - want).abs() < 0.02, "at ({x}, {y}): albedo {got}, the weights {lw:?} give {want}");

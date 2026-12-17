@@ -240,7 +240,8 @@ pub struct Cell {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor_blend: Option<FloorBlend>,
     /// Optional extra floor materials weighted at the cell's corners, with irregular borders that
-    /// do not follow the cell grid (drawn only, like `floor_blend`, which a valid splat replaces).
+    /// do not follow the cell grid, or a corner layer under a straight line layer (a road's edge,
+    /// a strip narrower than a cell); drawn only, like `floor_blend`, which a valid splat replaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor_splat: Option<FloorSplat>,
     /// Optional water surface over the cell: a plane that everything below it is seen through
@@ -297,7 +298,7 @@ impl Default for Cell {
     }
 }
 
-pub use crate::splat::FloorSplat;
+pub use crate::splat::{FloorLine, FloorSplat};
 pub use crate::water::WaterSurface;
 
 /// Second floor material of a cell on one side of a straight line (`Cell::floor_blend`).
@@ -1441,15 +1442,16 @@ impl World {
 
     /// The floor materials drawn at cell-local point `p` of `cell` with their weights
     /// ([`Cell::floor_material_weights`]): `floor_mat`, then splat layers or the blend material.
-    pub fn floor_material_weights(&self, cell: CellId, p: [f32; 2]) -> [(u8, f32); 3] {
-        self.cell(cell).floor_material_weights(p)
+    /// `None` for a cell outside the world.
+    pub fn floor_material_weights(&self, cell: CellId, p: [f32; 2]) -> Option<[(u8, f32); 3]> {
+        self.cells.get(cell as usize).map(|c| c.floor_material_weights(p))
     }
 
     /// The floor material drawn at cell-local point `p` of `cell` (the heaviest where several
     /// mix): what the player sees underfoot at `(pose.x, pose.y)`, unlike `floor_mat`, which a
-    /// floor blend or splat may cover.
-    pub fn floor_material_at(&self, cell: CellId, p: [f32; 2]) -> u8 {
-        self.cell(cell).floor_material_at(p)
+    /// floor blend or splat may cover. `None` for a cell outside the world.
+    pub fn floor_material_at(&self, cell: CellId, p: [f32; 2]) -> Option<u8> {
+        self.cells.get(cell as usize).map(|c| c.floor_material_at(p))
     }
 
     pub fn is_empty(&self) -> bool {

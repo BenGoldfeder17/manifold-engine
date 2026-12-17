@@ -221,13 +221,32 @@ fn splat_layer_t(c: Cell, word: u32, p: vec2<f32>, seed: u32) -> f32 {
   return smoothstep(0.5 - h, 0.5 + h, a2);
 }
 
+// Weight of a line layer (`FloorLine`; word: bits 0-9 angle, 10-20 offset, 21-26 half width,
+// 27-31 soft): the half-plane d > 0 (half width 0) or the strip |d| < half width, with a soft
+// band centred on each edge. CPU twin: manifold_core::splat::unpack_line_t.
+fn splat_line_t(word: u32, p: vec2<f32>) -> f32 {
+  let angle = (f32(word & 0x3FFu) - 512.0) / 512.0 * PI;
+  let offset = (f32((word >> 10u) & 0x7FFu) - 1024.0) / 512.0;
+  let hw = f32((word >> 21u) & 0x3Fu) / 63.0;
+  let soft = f32(word >> 27u) / 62.0;
+  let d = dot(p - vec2<f32>(0.5), vec2<f32>(cos(angle), sin(angle))) - offset;
+  let s = select(d, hw - abs(d), hw > 0.0);
+  return select(select(0.0, 1.0, s > 0.0), smoothstep(-0.5 * soft, 0.5 * soft, s), soft > 0.0);
+}
+
 fn cell_floor_layers(c: Cell, p: vec2<f32>) -> FloorLayers {
   var o: FloorLayers;
   o.mats = vec3<u32>(cell_floor_mat(c));
   o.w = vec3<f32>(1.0, 0.0, 0.0);
   if (cell_floor_splat_on(c)) {
     let ta = splat_layer_t(c, c.floor_blend.y, p, SPLAT_SEED_A);
-    let tb = splat_layer_t(c, c.floor_blend.z, p, SPLAT_SEED_B);
+    // Bit 8 of x: layer 1 is corner weights (set) or a line layer (clear).
+    var tb: f32;
+    if ((c.floor_blend.x & 0x100u) != 0u) {
+      tb = splat_layer_t(c, c.floor_blend.z, p, SPLAT_SEED_B);
+    } else {
+      tb = splat_line_t(c.floor_blend.z, p);
+    }
     o.mats = vec3<u32>(cell_floor_mat(c), c.floor_blend.x & 0xFFu, c.floor_blend.x >> 24u);
     o.w = vec3<f32>((1.0 - ta) * (1.0 - tb), ta * (1.0 - tb), tb);
   } else if (cell_floor_blend_on(c)) {
