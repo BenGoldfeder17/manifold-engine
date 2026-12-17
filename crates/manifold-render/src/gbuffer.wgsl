@@ -465,7 +465,8 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
     state = WALK_CELL;
   }
 
-  // Run-out rule (R50a; stylised too since #93): a rising ray that runs out of range or steps
+  // Run-out rule (R50a; stylised too since #93): a level or rising ray (d.z >= 0) that runs out of
+  // range or steps
   // inside an open-sky cell becomes SURF_SKY at the current cell and distance. Every other run-out
   // is a miss: in physical shading the far field at the current cell and t_max, in stylised
   // shading as initialised above (painted in the fog colour).

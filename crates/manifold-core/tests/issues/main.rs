@@ -6,6 +6,7 @@
 mod issue_100_floor_lines;
 mod issue_100_floor_splat;
 mod issue_100_height_blend;
+mod issue_100_slot_seam;
 mod issue_102_soft_daylight;
 mod issue_104_preset_sky_notes;
 mod issue_105_sky_night_settings;

@@ -182,7 +182,7 @@ pub fn trace_primary_with_mesh_layers<L: AsRef<[u8]>>(
 
 /// Physical-mode twin of [`trace_primary_with_mesh_layers`]: walks up to `t_max` (default
 /// [`PHYSICAL_PRIMARY_RANGE`]) and [`PHYSICAL_MAX_RAY_STEPS`] portal crossings, and classifies a
-/// rising ray (`d[2] >= 0.0`) that runs out inside an open-sky cell as `SURF_SKY` (`12`) at
+/// level or rising ray (`d[2] >= 0.0`) that runs out inside an open-sky cell as `SURF_SKY` (`12`) at
 /// `(cell, t_total)`, otherwise far-field `SURF_MISS` (`0`) at `(cell, t_max)`.
 #[allow(clippy::too_many_arguments)]
 pub fn trace_primary_with_mesh_layers_physical<L: AsRef<[u8]>>(
@@ -215,7 +215,7 @@ fn trace_primary_with_mesh_layers_impl<L: AsRef<[u8]>>(
     const SURF_SKY: u32 = 12;
     let miss = |cell, t, steps| CpuPrimaryHit { surf: 0, cell, t, portal_steps: steps, mesh: None, view_model: false };
     let runout = |cell, d: [f32; 3], t_total, steps| {
-        // Both shading models: a rising ray that runs out under open sky is sky.
+        // Both shading models: a level or rising ray that runs out under open sky is sky.
         if d[2] >= 0.0 && is_open_sky_cell(world.cell(cell)) {
             CpuPrimaryHit { surf: SURF_SKY, cell, t: t_total, portal_steps: steps, mesh: None, view_model: false }
         } else {

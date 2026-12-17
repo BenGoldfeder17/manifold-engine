@@ -106,7 +106,7 @@ pub fn march_primary(world: &World, cell: CellId, o: [f32; 3], d: [f32; 3], t_ma
 }
 
 /// Physical-mode primary ray tracer: identical to [`march`] except when a ray runs out of range
-/// (`t_max`) or portal steps (`max_steps`) before hitting geometry. A rising ray (`d[2] >= 0.0`)
+/// (`t_max`) or portal steps (`max_steps`) before hitting geometry. A level or rising ray (`d[2] >= 0.0`)
 /// inside an open-sky cell ([`is_open_sky_cell`]) classifies as [`Surf::Sky`] at the current cell
 /// and distance `t_total`; every other run-out classifies as [`Surf::Miss`] (far field) at the
 /// current cell and distance `t_max`.
@@ -119,9 +119,9 @@ pub fn march_physical(world: &World, cell: CellId, o: [f32; 3], d: [f32; 3], t_m
 enum RunOut {
     /// Always a miss ([`march`]).
     Plain,
-    /// Sky when rising under open sky, else [`march`]'s miss ([`march_primary`]).
+    /// Sky when level or rising under open sky, else [`march`]'s miss ([`march_primary`]).
     StylisedPrimary,
-    /// Sky when rising under open sky, else a far-field miss at `t_max` ([`march_physical`]).
+    /// Sky when level or rising under open sky, else a far-field miss at `t_max` ([`march_physical`]).
     Physical,
 }
 
@@ -203,8 +203,10 @@ fn march_impl(
         if c_den > 0.0 {
             // A ray at or above the ceiling plane and rising relative to it hits at t = 0: an
             // ordinary ceiling, or the sky of a sky lid (a rising ray that enters a sky-ceiling
-            // cell above its lid becomes sky right there; a level or falling one has `c_den <= 0`
-            // and is never stopped).
+            // cell above its lid becomes sky right there). `c_den > 0` means rising *relative to the
+            // plane*: under a flat lid that is every rising ray and no level or falling one, but a
+            // lid that slopes down along the ray (`c_den = d.z - gx dx - gy dy`) also stops level
+            // and falling rays, and one that slopes up can let a slightly rising ray go on.
             let t = ((c.ceil.at(o[0], o[1]) - o[2]) / c_den).max(0.0);
             if t < best_t {
                 best_t = t;
