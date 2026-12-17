@@ -3276,7 +3276,6 @@ impl Renderer {
 
         for (naga_ms, pipe_ms) in [
             self.probes.create_pipelines(device),
-            self.fog_shafts.create_pipelines(device),
             self.denoise.create_pipelines(device),
             self.environment.create_pipelines(device),
             self.exposure.create_pipelines(device),

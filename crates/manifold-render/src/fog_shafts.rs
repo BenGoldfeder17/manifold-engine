@@ -6,7 +6,12 @@
 //! sun (or moon) above the horizon, ray quality `High` or `Ultra`, and
 //! [`crate::RenderConfig::fog_shafts`]. Otherwise the resolve pass is handed a single white texel
 //! and applies fog exactly as it did before this pass existed. Its GPU time is counted in
-//! `PassId::Probe`.
+//! `PassId::Probe`. Its pipeline is compiled the first time a frame needs the pass, not when the
+//! physical pipelines are prepared, so a renderer that never shows shafts never compiles it.
+//!
+//! Besides surfaces, it traces the pixels the light pass fogs itself: far misses (out to the view
+//! range) and sky below the horizon past an open world's edge; the resolve pass then takes the
+//! shaded part of their sun glow off again.
 //!
 //! Each frame's estimate is blended with the previous frame's, reprojected with the G-buffer's
 //! motion vectors, in two targets used in turn. The history is dropped on a reset
@@ -173,7 +178,6 @@ impl FogShafts {
     fn wanted(&self, ctx: &PassCtx<'_>) -> bool {
         let fog = ctx.sky.height_fog;
         ctx.shading == ShadingModel::Physical
-            && self.pipelines.is_some()
             && ctx.config.fog_shafts
             && matches!(ctx.config.quality, RayQuality::High | RayQuality::Ultra)
             && ctx.config.debug_view == DebugView::None
@@ -190,6 +194,9 @@ impl FogShafts {
         self.ran = false;
         if !self.wanted(ctx) {
             return;
+        }
+        if self.pipelines.is_none() {
+            let _ = self.create_pipelines(ctx.device);
         }
         let size = fog_shaft_size(ctx.render_size);
         let mut history = ran_before && !ctx.reset;

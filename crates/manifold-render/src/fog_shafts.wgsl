@@ -10,18 +10,25 @@
 // `SHAFT_SAMPLES_ULTRA`; the estimate is then blended with the previous frame's, reprojected
 // with the G-buffer motion (`shaft_blend`), so the few rays settle into a smooth value.
 //
+// Pixels the light pass fogs itself are traced too, over the distance it fogs them: far misses
+// out to the view range (`fog_far_miss_t`) and sky below the horizon past an open world's edge
+// (`fog_low_sky_t`, where the fog beyond the edge is all in sun). Other sky and void pixels
+// store a distance of -1, so the resolve pass leaves them out of its upsampling.
+//
 // Built like the probe module: the shared walk and physical modules, then this file. One
 // state-machine loop serves both legs.
 
 const SHAFT_SAMPLES_HIGH: u32 = 2u;
 const SHAFT_SAMPLES_ULTRA: u32 = 4u;
 const SHAFT_BLOCK: i32 = 4;
-const SHAFT_CAP_PRIMARY: u32 = 96u;
+// Cell steps of the primary leg: enough for a ray across the whole physical view range
+// (160 cells cross at most 227 cells). Fog past the cap counts as lit.
+const SHAFT_CAP_PRIMARY: u32 = 256u;
 const SHAFT_MAX_PORTAL_STEPS: u32 = 96u;
 const SHAFT_GLASS_CROSSINGS: u32 = 8u;
 // Primary cap + per sample of `SHAFT_SAMPLES_ULTRA` (sun cap + job start), see the caps above and
 // `CAP_SUN`.
-const SHAFT_LOOP_BOUND: i32 = 1160;
+const SHAFT_LOOP_BOUND: i32 = 1320;
 const SHAFT_MODE_PRIMARY: u32 = 0u;
 const SHAFT_MODE_SUN: u32 = 1u;
 // Weight of this frame's estimate against the reprojected history.
@@ -59,6 +66,15 @@ fn shaft_density(z: f32) -> f32 {
     return density;
   }
   return density * exp(clamp(-falloff * (z - env.fog_height.y), -80.0, 40.0));
+}
+
+// Weight of a sample `t` cells along a ray from height `cam_z` with direction height `dz`, drawn
+// as if the fog were uniform at `sigma_eff`: the fog's density there over the density it was
+// drawn from.
+fn shaft_sample_weight(cam_z: f32, dz: f32, t: f32, sigma_eff: f32) -> f32 {
+  let tau_t = fog_optical_depth(cam_z, dz, t);
+  let ratio = shaft_density(cam_z + dz * t) / max(sigma_eff, 1.0e-9);
+  return clamp(ratio * exp(clamp(sigma_eff * t - tau_t, -20.0, 20.0)), 0.0, 16.0);
 }
 
 // This frame's lit fraction `v` of pixel `ip` (jittered sample `sample_px`, hit at `hit_t` along
@@ -106,17 +122,9 @@ fn fs_fog_shafts(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
   let ids = textureLoad(t_g_ids, ip, 0).xy;
   let surf = ids.y & 0xFu;
   let hit_t = pos_t.w;
-  // Sky and miss pixels get their fog in the light pass, without a sun-visibility term.
-  if (surf == 0u || surf == 1u || surf == 12u || !(hit_t > 0.05)) {
-    return vec4<f32>(1.0, -1.0, 0.0, 1.0);
-  }
-  let lit = vec4<f32>(1.0, hit_t, 0.0, 1.0);
-  if (!sun_enabled() || !(env.fog.w > 0.0) || env.fog_height.z == 0.0) {
-    return lit;
-  }
-  let s_root = sun_root();
-  if (s_root.z <= 0.01) {
-    return lit;
+  let unused = vec4<f32>(1.0, -1.0, 0.0, 1.0);
+  if (surf == SURF_VOID || !(hit_t > 0.05)) {
+    return unused;
   }
 
   // The primary ray of pixel `ip`, exactly as the G-buffer pass builds it.
@@ -132,13 +140,37 @@ fn fs_fog_shafts(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
   let start_mirrored = (u.mode_flags.w & 1u) != 0u;
   let cam_z = u.cam_pos_tan.z;
 
+  // How far the fog reaches along the ray (`fog_t`), and how far of that lies inside the world
+  // (`world_t`; past it nothing shades the fog). Surfaces: both are the hit. Far misses and sky
+  // below the horizon: what the light pass fogs (`phys_miss_pixel`, `phys_sky_pixel`).
+  var fog_t = hit_t;
+  var world_t = hit_t;
+  if (surf == SURF_MISS) {
+    fog_t = fog_far_miss_t(u.counts.x, ids.x & 0xFFFFu, hit_t);
+    world_t = fog_t;
+  } else if (surf == SURF_SKY) {
+    let dir_root = select(primary_dir, vec3<f32>(-primary_dir.x, primary_dir.yz), start_mirrored);
+    fog_t = fog_low_sky_t(dir_root);
+  }
+  if (!(fog_t > 0.05)) {
+    return unused;
+  }
+  let lit = vec4<f32>(1.0, hit_t, 0.0, 1.0);
+  if (!sun_enabled() || !(env.fog.w > 0.0) || env.fog_height.z == 0.0) {
+    return lit;
+  }
+  let s_root = sun_root();
+  if (s_root.z <= 0.01) {
+    return lit;
+  }
+
   // Sample distances follow the fog's transmittance along the ray (exact for uniform fog; the
   // weight of each sample corrects for a height profile).
-  let tau = fog_optical_depth(cam_z, primary_dir.z, hit_t);
+  let tau = fog_optical_depth(cam_z, primary_dir.z, fog_t);
   if (!(tau > 1.0e-5)) {
     return lit;
   }
-  let sigma_eff = tau / hit_t;
+  let sigma_eff = tau / fog_t;
   let absorbed = 1.0 - exp(-min(tau, 80.0));
   let strat = shaft_noise(qp, frame, 1u).x;
   let n_samples = select(SHAFT_SAMPLES_HIGH, SHAFT_SAMPLES_ULTRA, u.mode_flags.x >= 3u);
@@ -159,6 +191,8 @@ fn fs_fog_shafts(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
   var p_steps = 0u;
   var p_iters = 0u;
   var p_have = false;
+  // The walk ran out of steps: later samples count as lit.
+  var p_lost = false;
   var p_step: CellStepOut;
 
   // Sun leg (one shadow ray at a time).
@@ -191,13 +225,28 @@ fn fs_fog_shafts(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
   for (var loop_i: i32 = 0; loop_i < SHAFT_LOOP_BOUND; loop_i = loop_i + 1) {
     if (mode == SHAFT_MODE_PRIMARY) {
-      if (k >= n_samples || p_cell >= cell_count) {
+      if (k >= n_samples) {
+        break;
+      }
+      // Distance of sample `k` along the primary ray.
+      let xi = (f32(k) + strat) / f32(n_samples);
+      let t_k = clamp(-log(max(1.0 - xi * absorbed, 1.0e-6)) / sigma_eff, 0.0, max(fog_t - 0.02, 0.0));
+      if (t_k >= world_t || p_lost) {
+        // Past an open world's edge (or past the walk's reach) nothing is found to shade it.
+        let w = shaft_sample_weight(cam_z, primary_dir.z, t_k, sigma_eff);
+        vis_sum = vis_sum + w;
+        w_sum = w_sum + w;
+        k = k + 1u;
+        continue;
+      }
+      if (p_cell >= cell_count) {
         break;
       }
       if (!p_have) {
         p_iters = p_iters + 1u;
         if (p_iters > SHAFT_CAP_PRIMARY) {
-          break;
+          p_lost = true;
+          continue;
         }
         p_step = march_cell_step(
           p_cell, p_o, p_d, p_crossed, p_entry_edge, p_back_n,
@@ -205,24 +254,14 @@ fn fs_fog_shafts(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         );
         p_have = true;
       }
-      // Distance of sample `k` along the primary ray.
-      let xi = (f32(k) + strat) / f32(n_samples);
-      let t_k = clamp(-log(max(1.0 - xi * absorbed, 1.0e-6)) / sigma_eff, 0.0, max(hit_t - 0.02, 0.0));
       // How far the primary ray gets inside this cell.
       let stopped = p_step.hit_entry || (p_step.hit_inside && p_step.best_t < p_step.t_exit);
       let seg = select(p_step.t_exit, select(max(p_step.best_t, 0.0), 0.0, p_step.hit_entry), stopped);
       let pc = cells[p_cell];
-      let last_cell = stopped || pc.e_to[p_step.exit_edge] == NO_CELL || p_steps >= SHAFT_MAX_PORTAL_STEPS;
+      let last_cell = stopped || pc.e_to[p_step.exit_edge] == NO_CELL;
       if (t_k <= p_t + seg || last_cell) {
         let local = clamp(t_k - p_t, 0.0, max(seg - 0.01, 0.0));
-        let z_k = cam_z + primary_dir.z * (p_t + local);
-        let tau_k = fog_optical_depth(cam_z, primary_dir.z, p_t + local);
-        // Target density over the density the distance was drawn from.
-        k_weight = clamp(
-          (shaft_density(z_k) / max(sigma_eff, 1.0e-9)) * exp(clamp(sigma_eff * (p_t + local) - tau_k, -20.0, 20.0)),
-          0.0,
-          16.0,
-        );
+        k_weight = shaft_sample_weight(cam_z, primary_dir.z, p_t + local, sigma_eff);
         let code = chart_code(p_basis, p_mirrored, start_mirrored);
         r_cell = p_cell;
         r_o = p_o + p_d * local;
@@ -242,6 +281,10 @@ fn fs_fog_shafts(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         continue;
       }
       // Cross the portal to the next cell of the primary ray.
+      if (p_steps >= SHAFT_CAP_PRIMARY) {
+        p_lost = true;
+        continue;
+      }
       p_t = p_t + p_step.t_exit;
       p_o = p_o + p_d * p_step.t_exit;
       let pe = p_step.exit_edge;

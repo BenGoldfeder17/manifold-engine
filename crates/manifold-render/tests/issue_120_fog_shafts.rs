@@ -347,6 +347,139 @@ fn gated_off_frames_are_unchanged() {
     assert!(ran, "fog with a glow under a risen sun at High quality runs the pass");
 }
 
+/// The sun low in the north-east: a wall of unlimited height along a world's north edge shades
+/// everything a few cells south of it.
+fn north_east_sky(phase_g: f32) -> SkySettings {
+    SkySettings { sun_dir: dir_from_el_az(10.0, 50.0), ..hazy_sky(phase_g) }
+}
+
+/// A 170 x 24 open-sky valley whose floor falls half a cell per cell eastward, so rays looking
+/// down it run out of the view range (far misses) instead of meeting the ground; and a camera two
+/// and a half cells from its north wall, looking east down the valley.
+fn falling_valley() -> (manifold_core::World, Camera) {
+    let (w, h) = (170u32, 24u32);
+    let mut wb = WorldBuilder::new();
+    let patch = wb.euclidean_room(w, h, 0.0, 4.0, mat::CONCRETE, mat::PLASTER, mat::SKY, true, 0);
+    let heights: Vec<f32> = (0..=h).flat_map(|_| (0..=w).map(|i| -0.5 * i as f32)).collect();
+    wb.set_floor_heights(&patch, &heights).expect("valid heights");
+    let world = wb.finish(LevelMeta {
+        name: "issue_120_falling_valley".into(),
+        geometry_mode: GeometryMode::Euclidean,
+        ..LevelMeta::default()
+    });
+    let cam = Camera { cell: patch.at(1, 21), pos: [0.5, 0.5, -0.15], yaw: 0.0, pitch: -0.2, ..Camera::default() };
+    (world, cam)
+}
+
+/// Mean sun glow (luminance with a glow less without one) the fog adds to the pixels `pick`
+/// selects from the G-buffer, with and without shafts: `(with, without, pixels)`.
+fn far_glow(
+    ctx: &GpuContext,
+    world: &manifold_core::World,
+    cells: &[manifold_core::gpu::GpuCell],
+    cam: Camera,
+    pick: impl Fn(&manifold_render::GBufferSample) -> bool,
+) -> (f32, f32, usize) {
+    let render = |shafts: bool, phase_g: f32| -> (Vec<[f32; 4]>, Renderer) {
+        let mut r = renderer_for(ctx, config(RayQuality::High, shafts));
+        r.upload_cells(&ctx.device, &ctx.queue, cells);
+        let px = shoot(ctx, &mut r, world, cam, north_east_sky(phase_g));
+        (px, r)
+    };
+    let (on, r) = render(true, 0.7);
+    assert!(r.fog_shafts_ran());
+    let g = r.read_gbuffer(&ctx.device, &ctx.queue).expect("a frame was drawn");
+    let picked: Vec<usize> = (0..g.samples.len()).filter(|&i| pick(&g.samples[i])).collect();
+    let (off, _) = render(false, 0.7);
+    let (none, _) = render(false, 0.0);
+    let mean = |px: &[[f32; 4]]| picked.iter().map(|&i| luminance(px[i])).sum::<f32>() / (picked.len().max(1) as f32);
+    (mean(&on) - mean(&none), mean(&off) - mean(&none), picked.len())
+}
+
+// Review of #120: far misses (rays that run out of the view range, here down a long valley whose
+// floor falls away) get their fog in the light pass. In the shade of the world's north wall the
+// fog along them must lose its sun glow too, not only the fog in front of surfaces.
+#[test]
+fn far_misses_in_the_shade_lose_their_sun_glow() {
+    let Some(ctx) = physical_context_or_skip("far_misses_in_the_shade_lose_their_sun_glow") else { return };
+    let (world, cam) = falling_valley();
+    let cells = pack_cells(&world, &manifold_core::gpu::LightBake::flat(world.len(), 0.5));
+    let (glow_on, glow_off, n) = far_glow(&ctx, &world, &cells, cam, |s| s.surf == 0);
+    eprintln!("far misses: {n} pixels, sun glow without shafts {glow_off:.4}, with {glow_on:.4}");
+    assert!(n >= 200, "the view must hold far misses: {n}");
+    assert!(glow_off > 0.0, "without shafts the misses' fog glows: {glow_off}");
+    assert!(glow_on < 0.35 * glow_off, "with shafts the shaded misses keep {glow_on} of a glow of {glow_off}");
+}
+
+// Review of #120: sky below the horizon past an open world's edge is fogged out to the view range
+// in the light pass. The fog inside the world (here in the shade of the north wall) must lose its
+// sun glow, the fog past the edge keeps it.
+#[test]
+fn low_sky_past_an_open_edge_loses_the_glow_of_the_shaded_fog() {
+    use manifold_core::consts::flag;
+    let Some(ctx) = physical_context_or_skip("low_sky_past_an_open_edge_loses_the_glow_of_the_shaded_fog") else {
+        return;
+    };
+    let mut wb = WorldBuilder::new();
+    let patch = wb.euclidean_room(20, 20, 0.0, 4.0, mat::CONCRETE, mat::PLASTER, mat::SKY, true, 0);
+    // Only the east edge is the open world's edge; the others keep their walls.
+    for y in 0..20 {
+        for x in 0..20 {
+            let edge = if x == 19 { flag::OPEN_BOUNDARY_EDGE0 } else { 0 };
+            wb.cell_mut(patch.at(x, y)).flags |= flag::OPEN_BOUNDARY | edge;
+        }
+    }
+    let world = wb.finish(LevelMeta {
+        name: "issue_120_east_open_courtyard".into(),
+        geometry_mode: GeometryMode::Euclidean,
+        ..LevelMeta::default()
+    });
+    let cells = pack_cells(&world, &bake(&world, &BakeConfig::default()));
+    let cam = Camera { cell: patch.at(2, 17), pos: [0.5, 0.5, 3.0], yaw: 0.0, pitch: -0.12, ..Camera::default() };
+    let (glow_on, glow_off, n) =
+        far_glow(&ctx, &world, &cells, cam, |s| s.surf == 12 && s.pos[0] > 0.99 && s.pos[2] < 2.9);
+    eprintln!("low sky past the edge: {n} pixels, sun glow without shafts {glow_off:.4}, with {glow_on:.4}");
+    assert!(n >= 200, "the view must hold sky below the horizon past the edge: {n}");
+    assert!(glow_off > 0.0, "without shafts the low sky's fog glows: {glow_off}");
+    // About a tenth of the fog lies past the edge, in the sun.
+    assert!(glow_on < 0.45 * glow_off, "with shafts the low sky keeps {glow_on} of a glow of {glow_off}");
+    assert!(glow_on > 0.02 * glow_off, "the fog past the world's edge keeps its glow: {glow_on} of {glow_off}");
+}
+
+// Review of #120: the quarter-resolution shafts are upsampled by distance, so the top of a shaded
+// wall seen against the sky takes no lit glow from the sky texels next to it.
+#[test]
+fn shaded_silhouettes_take_no_glow_from_the_sky() {
+    let Some(ctx) = physical_context_or_skip("shaded_silhouettes_take_no_glow_from_the_sky") else { return };
+    let world = walled_courtyard();
+    // In the east wall's shade, looking up at its top against the sky.
+    let cam = Camera { pitch: 0.75, ..shaded_camera() };
+    let render = |shafts: bool, phase_g: f32| -> (Vec<[f32; 4]>, Renderer) {
+        let mut r = renderer(&ctx, &world, config(RayQuality::High, shafts));
+        let px = shoot(&ctx, &mut r, &world, cam, hazy_sky(phase_g));
+        (px, r)
+    };
+    let (on, r) = render(true, 0.7);
+    let g = r.read_gbuffer(&ctx.device, &ctx.queue).expect("a frame was drawn");
+    let (off, _) = render(false, 0.7);
+    let (none, _) = render(false, 0.0);
+    // Wall pixels with sky within 6 pixels above them.
+    let edge: Vec<usize> = (0..SIZE * SIZE)
+        .filter(|&i| {
+            let (x, y) = (i % SIZE, i / SIZE);
+            g.samples[i as usize].surf == 4 && (1..=6).any(|d| y >= d && g.at(x, y - d).surf == 12)
+        })
+        .map(|i| i as usize)
+        .collect();
+    let glow = |px: &[[f32; 4]]| edge.iter().map(|&i| luminance(px[i]) - luminance(none[i])).sum::<f32>();
+    let (glow_on, glow_off) = (glow(&on), glow(&off));
+    eprintln!("skyline: {} wall pixels, sun glow without shafts {glow_off:.4}, with {glow_on:.4}", edge.len());
+    assert!(edge.len() >= 20, "the view must hold the wall's top against the sky: {}", edge.len());
+    assert!(glow_off > 0.0);
+    // Measured 2.4 % with the distance weights, 16.7 % with a plain tent over the same texels.
+    assert!(glow_on < 0.08 * glow_off, "the shaded wall top keeps {glow_on} of a glow of {glow_off}");
+}
+
 /// Cost of the pass among 30 alpha-card trees (the forest case of the report), 1280 x 720,
 /// physical, ray quality `High` and `Ultra`, looking through the trees towards a sun 20 degrees
 /// up: median GPU time of the `probe` span (probes plus fog shafts) and of the whole traced frame,
@@ -431,5 +564,64 @@ fn fog_shafts_cost_under_trees() {
             enc.write_header().and_then(|mut wr| wr.write_image_data(&rgba)).expect("write png");
             eprintln!("wrote {}", path.display());
         }
+    }
+}
+
+/// Cost of the pass when much of the view is far misses (the falling valley at 1280 x 720, a low
+/// sun ahead and to the left): median GPU time of the `probe` span (probes plus fog shafts) and
+/// of the whole traced frame, shafts on and off. Run: `cargo test -p manifold-render --test
+/// issue_120_fog_shafts fog_shafts_cost_far_misses -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing: run by hand on a GPU"]
+fn fog_shafts_cost_far_misses() {
+    use manifold_core::gpu::LightBake;
+    use manifold_render::{MsStats, PassId};
+    let Some(ctx) = physical_context_or_skip("fog_shafts_cost_far_misses") else { return };
+    if !ctx.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        eprintln!("skipping fog_shafts_cost_far_misses: adapter lacks TIMESTAMP_QUERY");
+        return;
+    }
+    let (world, cam) = falling_valley();
+    let cells = pack_cells(&world, &LightBake::flat(world.len(), 0.5));
+    let cam = Camera { pitch: -0.1, ..cam };
+    for (quality, shafts) in [
+        (RayQuality::High, false),
+        (RayQuality::High, true),
+        (RayQuality::Ultra, false),
+        (RayQuality::Ultra, true),
+    ] {
+        let cfg = RenderConfig { output_size: (1280, 720), ..config(quality, shafts) };
+        let mut r = renderer_for(&ctx, cfg);
+        r.upload_cells(&ctx.device, &ctx.queue, &cells);
+        r.set_gpu_timing(true);
+        let (mut probe, mut traced, mut last) = (Vec::new(), Vec::new(), None);
+        for i in 0..72 {
+            let _ = render_frames(&ctx, &mut r, 1, |_| FrameScene {
+                world: Some(&world),
+                camera: cam,
+                sky: north_east_sky(0.7),
+                fog_density: 0.03,
+                post: manual_exposure(13.0),
+                reset_history: i == 0,
+                ..FrameScene::default()
+            });
+            if let Some(p) = r.gpu_pass_ms()
+                && i >= 12
+                && last != Some(p.frame)
+            {
+                last = Some(p.frame);
+                probe.extend(p.passes.iter().filter(|(id, _)| *id == PassId::Probe).map(|(_, ms)| *ms));
+                traced.push(p.traced_ms);
+            }
+        }
+        assert_eq!(r.fog_shafts_ran(), shafts);
+        let (p, t) = (MsStats::of(&probe), MsStats::of(&traced));
+        eprintln!(
+            "far misses, {quality:?} fog shafts {}: probe span median {:.3} ms, traced frame median {:.3} ms, {} frames",
+            if shafts { "on " } else { "off" },
+            p.median,
+            t.median,
+            t.count
+        );
     }
 }

@@ -176,3 +176,49 @@ fn fog_apply_vis(
   }
   return lit * (1.0 - opacity) + ins * opacity;
 }
+
+// The sun-glow part of what `fog_apply(lit, dir_root, t, cam_z, 1.0)` adds (zero without a
+// glow): the fog-shafts correction of pixels the light pass fogs itself (far misses and sky
+// below the horizon).
+fn fog_sun_glow_added(dir_root: vec3<f32>, t: f32, cam_z: f32) -> vec3<f32> {
+  let len2 = dot(dir_root, dir_root);
+  if (!(t > 0.0) || !(len2 > 1.0e-12)) {
+    return vec3<f32>(0.0);
+  }
+  let d = dir_root * inverseSqrt(len2);
+  let z0 = select(0.0, cam_z, (cam_z == cam_z));
+  let tau = fog_optical_depth(z0, d.z, t);
+  let max_op = select(1.0, clamp(env.fog_height.w, 0.0, 1.0), (env.fog_height.w > 0.0));
+  let opacity = min(1.0 - exp(-min(tau, FOG_EXP_LIMIT)), max_op);
+  if (!(opacity > 0.0)) {
+    return vec3<f32>(0.0);
+  }
+  return fog_inscatter_sun(d) * opacity;
+}
+
+// Whether the light pass fogs a far-field miss (`SURF_MISS`) of a ray from `cam_cell` that ran
+// out in `hit_cell`, and how far: the distance (`env.ranges.x`, else `hit_t`), or 0 when it is
+// not fogged. Must match `phys_miss_pixel` (sun on, and either cell under open sky or flagged
+// open boundary).
+fn fog_far_miss_t(cam_cell: u32, hit_cell: u32, hit_t: f32) -> f32 {
+  if ((env.flags.y & 4u) == 0u || !(env.fog.w > 0.0)) {
+    return 0.0;
+  }
+  var open = fog_openness(cam_cell, hit_cell) > 0.0;
+  let n = arrayLength(&cells);
+  if (cam_cell < n) {
+    open = open || (cell_flags(cells[cam_cell]) & FLAG_OPEN_BOUNDARY) != 0u;
+  }
+  if (hit_cell < n) {
+    open = open || (cell_flags(cells[hit_cell]) & FLAG_OPEN_BOUNDARY) != 0u;
+  }
+  return select(0.0, select(hit_t, env.ranges.x, env.ranges.x > 0.0), open);
+}
+
+// How far the light pass fogs sky seen below the horizon (`phys_sky_pixel`), 0 when it does not.
+fn fog_low_sky_t(dir_root: vec3<f32>) -> f32 {
+  if (!(dir_root.z < 0.0) || !(env.fog.w > 0.0)) {
+    return 0.0;
+  }
+  return select(160.0, env.ranges.x, env.ranges.x > 0.0);
+}
