@@ -107,6 +107,12 @@ pub struct MeshMaterial {
     /// Procedural micro-grain override on this material.
     pub grain: GrainMode,
     /// Thin-walled or volumetric transmission factor in `0..=1` (`KHR_materials_transmission`).
+    /// Glass is shaded in physical mode only. Its reflection follows the mirror direction with the
+    /// Fresnel weight at every roughness, and the ray through it goes straight (thin) or is
+    /// refracted once (solid): this is not a microfacet transmission lobe. Above roughness `0.06`
+    /// both fade into the blurred light the light probes hold for the same directions, fully at
+    /// roughness `0.6`, so frosted glass shows a soft, steady glow of what is behind it rather
+    /// than a blurred image.
     pub transmission: f32,
     /// Index of refraction (`KHR_materials_ior`, default `1.5`).
     pub ior: f32,

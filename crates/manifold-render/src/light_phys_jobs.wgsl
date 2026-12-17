@@ -17,7 +17,9 @@ const TP_UNPACK_SCALE: f32 = 4.0;
 //   bit     18: primary hit mirrored
 //   bits 19-28: primary material id (0..1023)
 //   bit     29: is_mirror (gloss > MIRROR_GLOSS && rough <= ROUGH_MIN)
-//   bit     30: is_smooth_glass (glass && rough <= 0.06 && valid mesh material)
+//   bit     30: glass with a valid mesh material, at any roughness (the name is historical): its
+//               reflection ray is the mirror direction weighted by Fresnel, never a random
+//               GGX sample, and sampled emitters reach it through that ray
 //   bit     31: is_view_model (PS_FLAG_VIEW_MODEL)
 const PP_META_MIRRORED: u32 = 1u << 18u;
 const PP_META_IS_MIRROR: u32 = 1u << 29u;
@@ -574,7 +576,10 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
 
   let hit_vm = (s.flags & PS_FLAG_VIEW_MODEL) != 0u;
   let is_mirror = s.gloss > MIRROR_GLOSS && s.rough <= ROUGH_MIN;
-  let is_smooth_glass = start_glass && s.rough <= 0.06 && s.material != 0u && s.material < MESH_MATERIAL_COUNT;
+  // Every glass pixel reflects deterministically. A random GGX reflection sample per frame is
+  // never averaged on glass (glass is reactive: the upscaler keeps no history for it), so rough
+  // glass used to sparkle; its roughness now blurs toward the probes in `phys_finish_pixel`.
+  let is_smooth_glass = start_glass && s.material != 0u && s.material < MESH_MATERIAL_COUNT;
   pp.hit_meta = (h.cell & 0xFFFFu)
     | ((h.rot_code & 3u) << 16u)
     | select(0u, PP_META_MIRRORED, h.mirrored)
@@ -707,7 +712,11 @@ fn end_job(pp: ptr<function, PhysPixel>, outcome: u32) {
       let d_add = w * (ndl / PI);
       (*pp).diff = (*pp).diff + scrub_nonfinite_pos(d_add);
       let rough = pp_mat_rough(pp);
-      if (!through && ((lflags & LLS_FLAG_SAMPLED_EMITTER) == 0u || rough >= EMITTER_SPEC_SPLIT)) {
+      // The highlight of a sampled emitter comes from this light sample on rough surfaces and
+      // from the reflection ray on smooth ones and on glass (whose reflection ray is the mirror
+      // direction at every roughness).
+      let emitter_by_ray = rough < EMITTER_SPEC_SPLIT || ((*pp).hit_meta & PP_META_SMOOTH_GLASS) != 0u;
+      if (!through && ((lflags & LLS_FLAG_SAMPLED_EMITTER) == 0u || !emitter_by_ray)) {
         let view_dir = decode_oct_normal(unpack2x16snorm((*pp).view_dir_oct));
         let s_add = w * brdf_spec(n, view_dir, ldir, pp_mat_f0(pp), rough);
         (*pp).spec = (*pp).spec + select(scrub_nonfinite_pos(s_add), firefly_clamp(s_add, p), stoch);
@@ -1388,6 +1397,16 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
   let h_cell = pp_cell(pp);
   let rough = pp_mat_rough(pp);
   let no_light = LocalLightSample(vec3<f32>(0.0), NO_CELL, vec3<f32>(0.0), false, 0u);
+  // How far rough glass is blurred toward the probes: none up to roughness 0.06, all at 0.6.
+  let frost = select(0.0, smoothstep(0.06, REFLECT_MAX_ROUGHNESS, rough), is_glass);
+  var frost_pos = vec3<f32>(0.0);
+  var frost_n = vec3<f32>(0.0, 0.0, 1.0);
+  var frost_view = vec3<f32>(0.0, 0.0, 1.0);
+  if (frost > 0.0) {
+    frost_pos = textureLoad(t_g_pos_t, pp_ip(pp), 0).xyz;
+    frost_n = decode_oct_normal(unpack2x16snorm((*pp).shade_n_oct));
+    frost_view = decode_oct_normal(unpack2x16snorm((*pp).view_dir_oct));
+  }
 
   let st_a = slot_state((*pp).slot_a);
   var refl_dist = select(-1.0, -2.0, st_a == SLOT_UNKNOWN);
@@ -1425,10 +1444,18 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
         }
       }
       var excl = false;
-      if (st == SLOT_HIT && select(!is_glass, rough >= EMITTER_SPEC_SPLIT, k == 0u)) {
+      let glass_mirror = ((*pp).hit_meta & PP_META_SMOOTH_GLASS) != 0u;
+      if (st == SLOT_HIT && select(!is_glass, rough >= EMITTER_SPEC_SPLIT && !glass_mirror, k == 0u)) {
         excl = emitter_sampled_here(h_cell, slot);
       }
-      let rad = shade_secondary(slot, ls, 1.0, excl);
+      var rad = shade_secondary(slot, ls, 1.0, excl);
+      if (is_glass && frost > 0.0) {
+        // Frosted glass: the sharp reflection and the sharp view through the pane fade into the
+        // blurred light the probes hold for the same direction, by the pane's roughness. This is
+        // steady from frame to frame (it is not a microfacet transmission lobe).
+        let frost_dir = select(-frost_view, reflect(-frost_view, frost_n), k == 0u);
+        rad = mix(rad, probe_radiance_dir(h_cell, frost_pos, frost_dir), frost);
+      }
       if (k == 0u || is_glass) {
         let is_delta = (k == 1u && is_glass)
           || (k == 0u && (((*pp).hit_meta & (PP_META_IS_MIRROR | PP_META_SMOOTH_GLASS)) != 0u));
