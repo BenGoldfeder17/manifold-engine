@@ -475,7 +475,8 @@ struct WaterHit {
 }
 
 // Water between a ray and its hit at pos in cell c: dir is the ray's unit direction in the hit
-// chart and t_max its length (a ray that starts under water is covered along all of it).
+// chart and t_max its length (a ray that starts under water is covered along all of it). A hit
+// above the plane gets no cover, even from a camera under water (documented limit, AGENTS.md).
 fn water_hit(c: Cell, pos: vec3<f32>, dir: vec3<f32>, t_max: f32) -> WaterHit {
   var o = WaterHit(0.0, 0.0, pos);
   if (!cell_water_on(c)) { return o; }
