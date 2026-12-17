@@ -58,6 +58,9 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod known_issues;
+pub use known_issues::{FailedPart, KNOWN_ISSUES, KNOWN_ISSUES_MEASURED_ON, KnownIn, KnownIssue, known_issue};
+
 /// Deterministic realism-kit seed used for all demo scenes.
 pub const DEMO_KIT_SEED: u64 = 1;
 
@@ -1501,7 +1504,8 @@ fn normalize3(v: [f32; 3]) -> [f32; 3] {
 }
 
 // -------------------------------------------------------------------------------------------------
-// R56b — Headless demo runner, ROADMAP §7 Checks 1–16, report generation & side-by-side PNG export
+// R56b — Headless demo runner, Checks 1–16 (docs/ARCHITECTURE.md, "Realism demo checks"), report
+// generation & side-by-side PNG export
 // -------------------------------------------------------------------------------------------------
 
 /// Configuration for running the headless realism demo (`manifold realism-demo`).
@@ -1581,7 +1585,8 @@ pub struct TimingPresetReport {
     pub gpu_passes: Vec<(String, f64, f64)>,
 }
 
-/// Complete report returned by [`run_demo_suite`] covering all 16 checks of `ROADMAP.md` §7.
+/// Complete report returned by [`run_demo_suite`] covering all 16 checks (listed in
+/// `docs/ARCHITECTURE.md`, "Realism demo checks").
 #[derive(Clone, Debug, Serialize)]
 pub struct DemoRunReport {
     pub adapter_name: String,
@@ -1600,6 +1605,9 @@ pub struct DemoRunReport {
     pub density_pool_revision_stable: bool,
     pub density_variant_count: usize,
     pub checks: Vec<CheckOutcome>,
+    /// The measurements that missed their limit, at least one per failed check, each with the
+    /// reason when the failure is a recorded one ([`KNOWN_ISSUES`]).
+    pub failed_parts: Vec<FailedPart>,
     pub written_files: Vec<String>,
 }
 
@@ -1607,6 +1615,36 @@ impl DemoRunReport {
     /// Count of checks whose status is [`CheckStatus::Fail`].
     pub fn failed_checks(&self) -> usize {
         self.checks.iter().filter(|c| c.status == CheckStatus::Fail).count()
+    }
+
+    /// Whether check `id` failed and every measurement of it that failed is a recorded known
+    /// issue ([`KNOWN_ISSUES`]).
+    pub fn is_known_failure(&self, id: u32) -> bool {
+        let failed = self.check(id).is_some_and(|c| c.status == CheckStatus::Fail);
+        let mut parts = self.failed_parts.iter().filter(|p| p.check == id).peekable();
+        failed && parts.peek().is_some() && parts.all(|p| p.known_issue.is_some())
+    }
+
+    /// Count of failed checks that are not known failures ([`Self::is_known_failure`]): a
+    /// regression, or a difference of this machine. `manifold realism-demo --strict` exits with
+    /// an error when it is above 0.
+    pub fn unexpected_failures(&self) -> usize {
+        self.checks.iter().filter(|c| c.status == CheckStatus::Fail && !self.is_known_failure(c.id)).count()
+    }
+
+    /// One line: how many of the checks failed, and how many of those are known or unexpected.
+    pub fn failure_summary(&self) -> String {
+        let failed = self.failed_checks();
+        let unexpected = self.unexpected_failures();
+        if failed == 0 {
+            format!("0 of {} checks failed", self.checks.len())
+        } else {
+            format!(
+                "{failed} of {} checks failed ({} known, {unexpected} unexpected)",
+                self.checks.len(),
+                failed - unexpected
+            )
+        }
     }
 
     /// Look up check `id` (`1..=16`).
@@ -1678,7 +1716,31 @@ impl DemoRunReport {
         let _ = writeln!(s, "| # | Check | Status | Details |");
         let _ = writeln!(s, "|---:|---|---|---|");
         for c in &self.checks {
-            let _ = writeln!(s, "| {} | {} | **{}** | {} |", c.id, c.name, c.status.tag(), c.summary);
+            let known = if self.is_known_failure(c.id) { " (known)" } else { "" };
+            let _ = writeln!(s, "| {} | {} | **{}**{known} | {} |", c.id, c.name, c.status.tag(), c.summary);
+        }
+        let _ = writeln!(s, "\n**Result**: {}.", self.failure_summary());
+
+        if !self.failed_parts.is_empty() {
+            let _ = writeln!(s, "\n## Failed measurements\n");
+            let _ = writeln!(
+                s,
+                "A known issue is a failure recorded in the engine (`realism_demo::KNOWN_ISSUES`, measured on {KNOWN_ISSUES_MEASURED_ON}; see docs/ARCHITECTURE.md, \"Realism demo checks\"). The numbers in a known issue are the recorded ones; this run's are in the table above.\n"
+            );
+            for p in &self.failed_parts {
+                match &p.known_issue {
+                    Some(reason) => {
+                        let _ = writeln!(s, "- Check {} `{}`: known issue: {reason}.", p.check, p.part);
+                    }
+                    None => {
+                        let _ = writeln!(
+                            s,
+                            "- Check {} `{}`: **unexpected**: not a recorded known issue for this profile.",
+                            p.check, p.part
+                        );
+                    }
+                }
+            }
         }
 
         if !self.written_files.is_empty() {
@@ -1864,6 +1926,8 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
     // Check 2 (NaN/Inf) + Check 5 (P1/P2 auto-exposure) + Check 6 (P1 horizon)
     // + Check 12 (Walk-cost budgets) + Pose PNG exports
     // -------------------------------------------------------------------------
+    // Measurements that missed their limit in the checks with more than one (3, 4 and 8).
+    let mut part_failures: Vec<(u32, &'static str)> = Vec::new();
     let mut total_nonfinite = 0usize;
     let mut p1_auto_y: Option<(f32, f32)> = None;
     let mut p2_auto_y: Option<(f32, f32)> = None;
@@ -2013,6 +2077,7 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
             stab_parts.push(format!("{}: med={:.2}%, p95={:.2}%", pid.name(), med * 100.0, p95 * 100.0));
             if med > 0.03 || p95 > 0.10 {
                 stab_pass = false;
+                part_failures.push((3, pid.name()));
             }
         }
     }
@@ -2022,6 +2087,7 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
         stab_parts.push(format!("p6_reproj_med={:.2}%", med_reproj * 100.0));
         if med_reproj > 0.04 {
             stab_pass = false;
+            part_failures.push((3, "p6_reproj"));
         }
     }
     checks.push(CheckOutcome {
@@ -2061,6 +2127,7 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
         ref_parts.push(format!("p2: mare={:.2}%, ssim={:.3}, win_err={:.2}%", mare * 100.0, ssim, win_err * 100.0));
         if mare > 0.10 || win_err > 0.15 {
             ref_pass = false;
+            part_failures.push((4, DemoPoseId::P2InteriorWindowPortal.name()));
         }
     }
     if has_pose(DemoPoseId::P5Canopy) {
@@ -2081,6 +2148,7 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
         ref_parts.push(format!("p5: mare={:.2}%, ssim={:.3}", mare * 100.0, ssim));
         if mare > 0.15 {
             ref_pass = false;
+            part_failures.push((4, DemoPoseId::P5Canopy.name()));
         }
     }
     if has_pose(DemoPoseId::P9ContactBox) {
@@ -2099,6 +2167,7 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
         ref_parts.push(format!("p9_contact_err={:.2}%", contact_err * 100.0));
         if contact_err > 0.15 {
             ref_pass = false;
+            part_failures.push((4, DemoPoseId::P9ContactBox.name()));
         }
     }
     checks.push(CheckOutcome {
@@ -2197,10 +2266,15 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
         c8_parts.push(format!("P3 hf_ratio={hf:.3} (limit >= 0.85)"));
         if hf < 0.85 {
             c8_pass = false;
+            part_failures.push((8, "p3_hf"));
         }
     }
     if has_pose(DemoPoseId::P1ExteriorWide) {
-        let up_sz = if cfg.reduced { (320, 180) } else { (640, 360) };
+        // Always at 640x360, and with at least 48 warm-up frames (`measure_p1_upscale_quality`):
+        // the overshoot is the worst single silhouette pixel, and at the 320x180 and 16 frames
+        // `--reduced` used to run, upscaler history that had not settled read as overshoot
+        // (reduced kit: 7.95 % at 320x180 / 16 frames, 4.78 % at 640x360 / 16, 1.69 % at 640x360 / 48).
+        let up_sz = (640, 360);
         let (ssim, overshoot) = measure_p1_upscale_quality(ctx, &suite, cfg.set, up_sz, warmup_scale);
         c8_parts.push(format!(
             "P1 perf-vs-native SSIM={ssim:.4} (>= 0.90), sky overshoot={:.2}% (<= 5%)",
@@ -2208,6 +2282,7 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
         ));
         if ssim < 0.90 || overshoot > 0.05 {
             c8_pass = false;
+            part_failures.push((8, "p1_upscale"));
         }
     }
     checks.push(CheckOutcome {
@@ -2397,6 +2472,22 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
         summary: "run `cargo test -p manifold-render --test r55a_analytic --test r55b_validation -- --test-threads=1` in the same acceptance run".into(),
     });
 
+    // Every failed check names what failed: its recorded measurements, or `all` for a check
+    // with a single one.
+    let mut failed_parts: Vec<FailedPart> = Vec::new();
+    for c in checks.iter().filter(|c| c.status == CheckStatus::Fail) {
+        let before = failed_parts.len();
+        failed_parts.extend(
+            part_failures
+                .iter()
+                .filter(|(id, _)| *id == c.id)
+                .map(|(id, part)| FailedPart::new(*id, part, cfg.reduced)),
+        );
+        if failed_parts.len() == before {
+            failed_parts.push(FailedPart::new(c.id, "all", cfg.reduced));
+        }
+    }
+
     let report = DemoRunReport {
         adapter_name: ctx.report.name.clone(),
         adapter_backend: format!("{:?}", ctx.report.backend),
@@ -2414,6 +2505,7 @@ pub fn run_demo_suite(ctx: &GpuContext, cfg: &DemoRunConfig) -> Result<DemoRunRe
         density_pool_revision_stable,
         density_variant_count,
         checks,
+        failed_parts,
         written_files,
     };
 
@@ -3176,7 +3268,7 @@ fn measure_p1_upscale_quality(
         scene.post.exposure_mode = ExposureMode::Manual { ev100: 13.5 };
         scene.post.bloom_intensity = 0.0;
         let mut rgba = Vec::new();
-        for f in 0..warmup.max(16) {
+        for f in 0..warmup.max(48) {
             scene.reset_history = f == 0;
             let (b, _, _) = r.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
             rgba = b;

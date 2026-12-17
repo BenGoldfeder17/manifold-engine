@@ -2,7 +2,7 @@
 //!
 //! Builds the budget set, density set, L2 world, leak room, and P8 world solely from
 //! `manifold_assets::realism_kit` + `WorldBuilder`, renders poses `P1`–`P9`, evaluates Checks 1–16
-//! of `ROADMAP.md` §7, and writes `report.md`, `report.json`, pose PNGs, side-by-side GPU vs CPU
+//! (`docs/ARCHITECTURE.md`, "Realism demo checks"), and writes `report.md`, `report.json`, pose PNGs, side-by-side GPU vs CPU
 //! reference comparison strips, and `sky_physical.hdr` into `--out`.
 
 use manifold_render::realism_demo::{DemoPoseId, DemoRunConfig, DemoSet, run_demo_suite};
@@ -11,11 +11,13 @@ use std::path::PathBuf;
 
 pub const USAGE: &str = "\
 manifold realism-demo [--set budget|density|all] [--reduced] [--out DIR]
-    [--reference-spp N] [--skip-bench] [--poses LIST] [--backend auto|vulkan|dx12|metal]
+    [--reference-spp N] [--skip-bench] [--poses LIST] [--backend auto|vulkan|dx12|metal] [--strict]
 
 Build the code-generated realism demo from the realism kit (zero stock content), render poses
-P1-P9 headlessly, evaluate Checks 1-16 of ROADMAP.md section 7, and write report.md, report.json,
-pose PNGs, side-by-side GPU vs CPU reference strips, and sky_physical.hdr into --out.
+P1-P9 headlessly, evaluate Checks 1-16 (docs/ARCHITECTURE.md, \"Realism demo checks\"), and write
+report.md, report.json, pose PNGs, side-by-side GPU vs CPU reference strips, and sky_physical.hdr
+into --out. Some checks are known to fail (the report marks them `FAIL (known)` and says why);
+the last line printed counts the failures that are known and the ones that are not.
 
 OPTIONS:
   --set SET             Scene set: budget (default), density, or all
@@ -24,7 +26,9 @@ OPTIONS:
   --reference-spp N     Samples per pixel for R74 CPU reference crops (default 1024 full, 64 reduced)
   --skip-bench          Skip multi-frame Check 1 pass benchmarks
   --poses LIST          Comma-separated subset of poses (p1,p2,p3,p4,p5,p6,p7,p8,p9_contact,p9_leak)
-  --backend NAME        GPU backend: auto|vulkan|dx12|metal (default auto)";
+  --backend NAME        GPU backend: auto|vulkan|dx12|metal (default auto)
+  --strict              Exit with an error when a check fails that is not a known issue
+                        (without it the exit code is 0 whatever the checks say)";
 
 #[derive(Clone, Debug, PartialEq)]
 struct ParsedArgs {
@@ -35,6 +39,7 @@ struct ParsedArgs {
     skip_bench: bool,
     poses: Vec<DemoPoseId>,
     backend: BackendPreference,
+    strict: bool,
 }
 
 fn parse_backend(v: &str) -> Result<BackendPreference, String> {
@@ -55,6 +60,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut skip_bench = false;
     let mut poses: Vec<DemoPoseId> = Vec::new();
     let mut backend = BackendPreference::Auto;
+    let mut strict = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -109,6 +115,10 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                 backend = parse_backend(v)?;
                 i += 2;
             }
+            "--strict" => {
+                strict = true;
+                i += 1;
+            }
             other => {
                 return Err(format!(
                     "unknown flag '{other}' for `manifold realism-demo`. Run `manifold realism-demo --help`."
@@ -117,7 +127,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         }
     }
 
-    Ok(ParsedArgs { set, reduced, out_dir, reference_spp, skip_bench, poses, backend })
+    Ok(ParsedArgs { set, reduced, out_dir, reference_spp, skip_bench, poses, backend, strict })
 }
 
 pub fn cmd_realism_demo(args: &[String]) -> Result<(), String> {
@@ -147,6 +157,14 @@ pub fn cmd_realism_demo(args: &[String]) -> Result<(), String> {
         report.written_files.len(),
         parsed.out_dir.display()
     );
+    println!("Realism demo: {}.", report.failure_summary());
+    let unexpected = report.unexpected_failures();
+    if parsed.strict && unexpected > 0 {
+        return Err(format!(
+            "realism-demo --strict: {unexpected} check(s) failed that are not known issues (see '{}')",
+            parsed.out_dir.join("report.md").display()
+        ));
+    }
     Ok(())
 }
 
@@ -165,6 +183,9 @@ mod tests {
         assert!(!def.reduced);
         assert!(!def.skip_bench);
         assert!(def.poses.is_empty());
+        assert!(!def.strict, "the exit code does not depend on the checks unless asked");
+        assert!(parse_args(&s(&["--reduced", "--strict"])).expect("strict").strict);
+        assert!(USAGE.contains("--strict"));
 
         let custom = parse_args(&s(&[
             "--set",

@@ -57,6 +57,12 @@ fn reduced_realism_demo_runs_checks_and_writes_artifacts() {
     let c12 = report.check(12).expect("check 12");
     assert!(matches!(c12.status, CheckStatus::Pass | CheckStatus::Fail), "Check 12 must run: {:?}", c12.status);
 
+    // Issue 124: every other failure must be one the engine records with its reason
+    // (`realism_demo::KNOWN_ISSUES`, listed in docs/ARCHITECTURE.md), never a silent one.
+    let unexpected: Vec<_> = report.failed_parts.iter().filter(|p| p.known_issue.is_none()).collect();
+    assert_eq!(report.unexpected_failures(), 0, "{}: {unexpected:?}", report.failure_summary());
+    assert!(md.contains(&format!("**Result**: {}.", report.failure_summary())));
+
     // Verify output artifacts were written cleanly.
     assert!(out_dir.join("report.md").is_file(), "report.md missing");
     assert!(out_dir.join("sky_physical.hdr").is_file(), "sky_physical.hdr missing");
