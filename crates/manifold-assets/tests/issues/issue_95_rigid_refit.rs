@@ -146,7 +146,7 @@ fn a_pose_that_outgrows_its_topology_is_rebuilt() {
     assert!((1..12).contains(&rebuilt_after_first), "{rebuilt_after_first} rebuilds");
 }
 
-/// `cargo test -p manifold-assets --release --test issue_95_rigid_refit -- --ignored --nocapture`
+/// `cargo test -p manifold-assets --release --test issues -- --ignored --nocapture issue_95_rigid_refit::`
 ///
 /// The rigid case from the issue: 16 node-animated figures of about 600 triangles, each at its
 /// own time, on one thread.

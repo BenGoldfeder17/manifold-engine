@@ -1,9 +1,7 @@
 //! Issue 99: a clip's length can be read from the registry in one call.
 
-mod meshfin_support;
-
+use crate::meshfin_support::{bone_nodes, box_part, lift_clip};
 use manifold_assets::{AssetRegistry, CoordSpace, MeshAsset};
-use meshfin_support::{bone_nodes, box_part, lift_clip};
 
 #[test]
 fn clip_duration_by_name_and_for_the_default_clip() {

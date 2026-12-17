@@ -1,11 +1,9 @@
 //! Issue 140: finishing a mesh measures its bounds from positions only, once per sample, and can
 //! be told to measure the rest pose alone. Work is counted, not timed.
 
-mod meshfin_support;
-
+use crate::meshfin_support::{bend_clip, bone_nodes, box_part, finish_fingerprint, lift_clip, strip_part, strip_skin};
 use manifold_assets::gltf_mesh::bounds_pose_evaluations;
 use manifold_assets::{CoordSpace, MeshAsset, MeshBounds, MeshImportOptions, MeshSkin, NO_MESH_TEX};
-use meshfin_support::{bend_clip, bone_nodes, box_part, finish_fingerprint, lift_clip, strip_part, strip_skin};
 
 /// Each test clip has keys at 0, half and full length, which are among its 25 uniform samples.
 const SAMPLES_PER_CLIP: u64 = 25;

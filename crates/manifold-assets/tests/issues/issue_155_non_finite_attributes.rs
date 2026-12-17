@@ -2,11 +2,9 @@
 //! tangents and per-triangle surface values, and finite values that overflow when posed; the glTF
 //! importer replaces the attributes a file can do without and says so in its report.
 
-mod meshfin_support;
-
+use crate::meshfin_support::{bone_nodes, box_part, strip_part, strip_skin};
 use manifold_assets::gltf_import::load_gltf_bytes_with_report;
 use manifold_assets::{AssetRegistry, CoordSpace, MeshAsset, MeshImportOptions, NO_MESH_TEX};
-use meshfin_support::{bone_nodes, box_part, strip_part, strip_skin};
 
 fn boxy(id: &str) -> MeshAsset {
     MeshAsset::finish_full_with_options(

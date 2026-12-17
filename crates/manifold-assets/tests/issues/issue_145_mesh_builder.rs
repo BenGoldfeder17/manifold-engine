@@ -1,13 +1,11 @@
 //! Issue 145: `MeshBuilder` takes every input of a code-built mesh, including all three texture
 //! classes, and gives the mesh the positional `finish_*` route gives.
 
-mod meshfin_support;
-
+use crate::meshfin_support::{bend_clip, bone_nodes, box_part, finish_fingerprint, lift_clip, strip_part, strip_skin};
 use manifold_assets::{
     AssetRegistry, CoordSpace, HUGE_MESH_TEX_BYTES, LARGE_MESH_TEX_BYTES, MESH_TEX_BYTES, MESH_TEX_HUGE_BITS,
     MESH_TEX_LARGE_BIT, MeshAsset, MeshBuilder, MeshImportOptions, MeshMaterial, NO_MESH_TEX, PartBuilder,
 };
-use meshfin_support::{bend_clip, bone_nodes, box_part, finish_fingerprint, lift_clip, strip_part, strip_skin};
 
 fn materials() -> Vec<MeshMaterial> {
     vec![MeshMaterial {

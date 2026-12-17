@@ -4,15 +4,13 @@
 //! leaves the registry as it was, whichever chunk fails and whether or not it shares chunk 0's
 //! layers; and a sharing chunk whose clips were pushed by hand is warned about as `add_mesh` warns.
 
-mod meshfin_support;
-
 use std::sync::Arc;
 
+use crate::meshfin_support::lift_clip;
 use manifold_assets::{
     AssetRegistry, CoordSpace, GpuMeshMaterial, MESH_TEX_BYTES, MeshAsset, MeshImportOptions, MeshMaterial, MeshNode,
     MeshTexClass, PartBuilder,
 };
-use meshfin_support::lift_clip;
 
 fn glow() -> MeshMaterial {
     MeshMaterial { name: "glow".into(), emissive: [1.0, 0.5, 0.2], ..MeshMaterial::default() }

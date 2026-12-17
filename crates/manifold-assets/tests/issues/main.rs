@@ -1,0 +1,62 @@
+//! The issue tests of `manifold-assets`, one module per issue file, in one test binary (each file
+//! used to be a test target of its own). Run one file's tests with
+//! `cargo test -p manifold-assets --test issues -- issue_140_finish_cost::`.
+
+mod meshfin_support;
+
+mod issue_101_natural_ground;
+mod issue_110_emits_light;
+mod issue_111_crossed_emissive_cards;
+mod issue_123_frame_build_timings;
+mod issue_129_triplanar_slots;
+mod issue_130_override_layout_keys;
+mod issue_132_override_conventions;
+mod issue_133_override_cache;
+mod issue_135_large_capacity;
+mod issue_136_part_rotation;
+mod issue_136_unknown_recipe_keys;
+mod issue_137_recipe_part_numbers;
+mod issue_137_recipe_triangle_counts;
+mod issue_138_node_transforms;
+mod issue_138_recipe_characters;
+mod issue_139_append_clips;
+mod issue_140_finish_cost;
+mod issue_140_import_sizes_once;
+mod issue_141_partbuilder_indexed;
+mod issue_142_channel_semantics;
+mod issue_143_quat_rest_pose;
+mod issue_143_rest_pose_bvh_micromaps;
+mod issue_144_double_sided;
+mod issue_144_subsurface;
+mod issue_145_mesh_builder;
+mod issue_146_code_built_skinned_pbr;
+mod issue_147_shared_layer_kinds;
+mod issue_148_shared_layer_micromaps;
+mod issue_149_group_add_is_atomic;
+mod issue_149_group_chunk_checks;
+mod issue_149_mixed_layers;
+mod issue_151_material_table_rule;
+mod issue_152_material_default;
+mod issue_153_material_dedup;
+mod issue_153_material_dedup_ray_flags;
+mod issue_153_replace_followups;
+mod issue_154_vertex_colour;
+mod issue_155_non_finite_attributes;
+mod issue_155_non_finite_mesh;
+mod issue_158_line;
+mod issue_158_wire;
+mod issue_159_kit_noise;
+mod issue_159_noise_edge_cases;
+mod issue_160_pbr_set;
+mod issue_160_pbr_set_reload;
+mod issue_161_clipped_bvh;
+mod issue_161_ordered_bvh;
+mod issue_162_emitter_ray_masks;
+mod issue_162_independent_ray_masks;
+mod issue_163_mesh_lods;
+mod issue_95_pose_fast_path;
+mod issue_95_rigid_refit;
+mod issue_95_rigid_refit_traversal;
+mod issue_96_pose_pool;
+mod issue_97_placement_tint;
+mod issue_99_clip_duration;

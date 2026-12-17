@@ -4,10 +4,8 @@
 //! ends on a long block followed by a short one, and when the last page has no end-of-stream
 //! flag.
 
-mod ogg_pages;
-
+use crate::ogg_pages::{build, final_granule, fixture, parse};
 use manifold_audio::{decode_ogg, decode_ogg_report};
-use ogg_pages::{build, final_granule, fixture, parse};
 
 const FIXTURES: [(&str, usize, u16, u32); 4] = [
     ("tone_mono.ogg", 22_050, 1, 22_050),

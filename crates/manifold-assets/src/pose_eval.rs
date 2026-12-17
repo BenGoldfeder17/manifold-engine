@@ -3,13 +3,14 @@
 //!
 //! Everything that depends only on a vertex (its posed position, its octahedral-encoded normal and
 //! the quantized angle of its stored tangent) is computed once per vertex; a triangle then only
-//! indexes those arrays. For the meshes `tests/issue_95_pose_fast_path.rs` builds (skinned and
-//! rigid, with and without stored tangents) the output is bit-for-bit what encoding every triangle
-//! corner on its own gives; that test holds the per-corner evaluation as its reference. The
-//! reference does not model what posing gained later: mirrored nodes (a negative determinant,
-//! `tests/issue_138_node_transforms.rs`), line radii (scaled with an animated node in
-//! `tests/merge_tri_material_bits.rs`, with the mesh in `tests/issue_158_line.rs`) and
-//! per-vertex colours (`tests/issue_154_vertex_colour.rs`) are covered by those tests instead.
+//! indexes those arrays. For the meshes `tests/issues/issue_95_pose_fast_path.rs` builds (skinned
+//! and rigid, with and without stored tangents) the output is bit-for-bit what encoding every
+//! triangle corner on its own gives; that test holds the per-corner evaluation as its reference.
+//! The reference does not model what posing gained later: mirrored nodes (a negative determinant,
+//! `tests/issues/issue_138_node_transforms.rs`), line radii (scaled with an animated node in
+//! `tests/merge_tri_material_bits.rs`, with the mesh in `tests/issues/issue_158_line.rs`) and
+//! per-vertex colours (`tests/issues/issue_154_vertex_colour.rs`) are covered by those tests
+//! instead.
 
 use crate::bvh::{BuiltBvh, GpuMeshTri, build_bvh};
 use crate::gltf_mesh::{
