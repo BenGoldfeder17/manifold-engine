@@ -16,6 +16,7 @@
 //!   20 sky presets, 10 multi-genre playable levels, and the `bake_starter_content` Starter Content
 //!   Pack generator (`starter` + `starter_ext` + `starter_mega`).
 //! - The Universal Asset Forge (`forge`) and the shared catalog readers/writers (`catalog_io`).
+//! - Public PNG / JPEG decoders and `PbrSet`, the shared albedo / normal / ORM / height set type (`pbr_set`).
 //! - The generated realism calibration kit (`realism_kit`: glTF writer, calibration meshes, reference maps, `kit.toml`).
 
 #![forbid(unsafe_code)]
@@ -37,6 +38,7 @@ pub mod mesh_catalog_mega;
 pub mod mesh_material;
 pub mod mesh_texture;
 pub mod opacity_micromap;
+pub mod pbr_set;
 pub mod realism_kit;
 pub mod starter;
 pub mod starter_ext;
@@ -119,6 +121,7 @@ pub use mesh_texture::{
     reduce_layer_of_kind,
 };
 pub use opacity_micromap::pack_opacity_micromap;
+pub use pbr_set::{HeightMap, PbrSet, decode_image_rgba8, decode_png_gray16, load_image_rgba8};
 pub use starter::LARGE_MESH_TEXTURE_LAYERS;
 pub use starter::{
     AssetManifest, AssetRegistry, BASELINE_TEXTURE_LAYERS, BakedAssetSummary, CustomSlotMeta, EnvironmentPreset,
