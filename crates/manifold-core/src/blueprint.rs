@@ -341,7 +341,8 @@ pub struct BlueprintLightDef {
     pub spot_cos: f32,
     /// `units = "stylised" | "candela" | "lumens"` (default `"stylised"`): what `intensity` and
     /// `color` mean. With `"candela"` or `"lumens"` the colour is linear RGB, and `radius = 0`
-    /// derives the reach from the intensity.
+    /// derives the reach from the intensity. A spot light in lumens is converted as the point
+    /// light it is cut from, whatever its cone (see [`LightUnits::Lumens`]).
     #[serde(default, skip_serializing_if = "is_default_units")]
     pub units: LightUnits,
     /// `shape = "point" | "sphere" | "rect" | "disc"` (default `"point"`). A sized source casts

@@ -931,6 +931,12 @@ pub enum LightUnits {
     /// Luminous intensity in candela (cd = lm/sr); `color` is linear RGB.
     Candela = 1,
     /// Total luminous flux in lumens (lm), converted to axial candela per shape; `color` is linear RGB.
+    /// A point or sphere gives `lm / 4 pi` cd, a one-sided rect or disc `lm / pi`, a two-sided one
+    /// `lm / 2 pi`. A spot light (`spot_cos > 0`) is converted as the point light it is cut from
+    /// (`lm / 4 pi` cd, whatever the cone), so narrowing the cone darkens the scene around the beam
+    /// but not the beam itself, and its beam carries only part of the stated lumens. To put a
+    /// given flux into a cone of cosine `c`, use [`LightUnits::Candela`] with about
+    /// `lm / (2 pi (1 - c))` cd.
     Lumens = 2,
 }
 
@@ -1067,7 +1073,9 @@ impl DynamicLightDef {
         self
     }
 
-    /// Make it a spot light along `dir` (in `cell`'s chart) with outer-cone cosine `cos`.
+    /// Make it a spot light along `dir` (in `cell`'s chart) with outer-cone cosine `cos`. The
+    /// intensity is unchanged: a light given in lumens keeps `lumens / 4 pi` cd along the beam (see
+    /// [`LightUnits::Lumens`]).
     pub fn with_spot(mut self, dir: [f32; 3], cos: f32) -> Self {
         self.spot_dir = dir;
         self.spot_cos = cos;
