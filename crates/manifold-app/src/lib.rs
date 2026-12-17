@@ -1061,6 +1061,8 @@ fn sync_mesh_textures(
     renderer.sync_placed_decals(device, queue, sess.decals_revision(), sess.placed_decals());
     // Material overrides set or cleared from game code: only the changed layers are written.
     renderer.sync_material_overrides(device, queue, &sess.assets);
+    // The session's horizon backdrop (physical sky): a pointer comparison unless it changed.
+    renderer.sync_backdrop(sess.backdrop());
 }
 
 fn upload_dirty_cells(

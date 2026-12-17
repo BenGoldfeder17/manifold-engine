@@ -541,6 +541,8 @@ pub(crate) struct SkyCache {
     loaded_map_revision: u64,
     backdrop: Option<Backdrop>,
     backdrop_revision: u64,
+    /// The shared backdrop last handed to `sync_backdrop` (`None`: none, or never synced).
+    synced_backdrop: Option<Arc<Backdrop>>,
     gradient_key: Option<[u32; 17]>,
     atmosphere: Option<(AtmosphereParams, Atmosphere)>,
     physical_key: Option<PhysicalKey>,
@@ -571,6 +573,20 @@ impl SkyCache {
         if self.backdrop != backdrop {
             self.backdrop = backdrop;
             self.backdrop_revision = self.backdrop_revision.wrapping_add(1);
+        }
+    }
+
+    /// `set_backdrop` when `backdrop` is not the `Arc` (or the `None`) synced last: one pointer
+    /// comparison per call, the image is cloned and compared only when it changes.
+    pub(crate) fn sync_backdrop(&mut self, backdrop: Option<&Arc<Backdrop>>) {
+        let same = match (&self.synced_backdrop, backdrop) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !same {
+            self.synced_backdrop = backdrop.cloned();
+            self.set_backdrop(backdrop.map(|b| Backdrop::clone(b)));
         }
     }
 
@@ -989,6 +1005,15 @@ impl Renderer {
     /// mode.
     pub fn set_backdrop(&mut self, backdrop: Option<Backdrop>) {
         self.env.sky.set_backdrop(backdrop);
+    }
+
+    /// [`Renderer::set_backdrop`] for a backdrop shared by several views and offered every frame
+    /// (`GameSession::backdrop()`; the app calls this for each view's renderer): nothing happens
+    /// while `backdrop` is the same `Arc` (or `None`) as at the last call, so it costs one
+    /// pointer comparison per frame. A backdrop set with [`Renderer::set_backdrop`] stays until
+    /// the synced value changes.
+    pub fn sync_backdrop(&mut self, backdrop: Option<&Arc<Backdrop>>) {
+        self.env.sky.sync_backdrop(backdrop);
     }
 
     /// Number of GPU environment-map prefilter uploads recorded since creation.

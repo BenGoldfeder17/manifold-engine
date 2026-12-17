@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod avatar;
+mod backdrop;
 pub mod level_manager;
 pub mod npc;
 mod players;
@@ -1563,6 +1564,8 @@ pub struct GameSession {
     /// load) starts without overrides. [`GameSession::replace_world`] clears them too (their
     /// cells name the old world): set them again in `on_level_loaded`.
     pub camera_overrides: Vec<Option<Camera>>,
+    /// Horizon backdrop of the physical sky (see [`GameSession::set_backdrop`]).
+    backdrop: Option<std::sync::Arc<manifold_core::world::Backdrop>>,
     /// `(view, reason)` of refused game cameras already reported in `setup_warnings`.
     warned_camera_overrides: BTreeSet<(usize, &'static str)>,
     /// `(player, setting, field)` of bad player settings (third-person rig, avatar) already
@@ -1691,6 +1694,7 @@ impl GameSession {
             dialogue_player: 0,
             guest_prompts: Vec::new(),
             camera_overrides: Vec::new(),
+            backdrop: None,
             warned_camera_overrides: BTreeSet::new(),
             warned_player_values: BTreeSet::new(),
             player_body_sprites: true,
