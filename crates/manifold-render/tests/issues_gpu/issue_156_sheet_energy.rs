@@ -38,6 +38,9 @@ const PLATE_Z: f32 = 0.5;
 const SUN_ELEVATION_DEG: f32 = 60.0;
 const SUN_LUX: f32 = 100_000.0;
 const BASE: f32 = 0.9;
+/// Largest difference allowed between the share of the light the GPU's sheet sends out and the
+/// reference's, at each translucency.
+const ENERGY_TOLERANCE: f32 = 0.01;
 
 fn dark_override() -> MaterialOverride {
     let v = (linear_to_srgb(0.01) * 255.0).round() as u8;
@@ -213,13 +216,18 @@ fn a_lit_translucent_sheet_never_sends_out_more_than_it_receives() {
         let lit = gpu_side(&ctx, t, false);
         let far = gpu_side(&ctx, t, true);
         let out = std::f32::consts::PI * (lit + far) / e;
+        // What the CPU reference integrator (which conserves energy) sends out for the same sheet.
+        let want = std::f32::consts::PI * (reference_side(t, false) + reference_side(t, true)) / e;
         println!(
-            "#156 sheet energy, translucency {t}: lit side {lit:.0} cd/m2, far side {far:.0} cd/m2, sent out {out:.3} of what it receives"
+            "#156 sheet energy, translucency {t}: lit side {lit:.0} cd/m2, far side {far:.0} cd/m2, sent out {out:.4} of what it receives (reference {want:.4})"
         );
-        // A white (0.9) sheet sends out most of the light whatever its translucency; within 3 %
-        // (noise, and the specular lobe's share toward the camera) of at most all of it.
-        assert!(out <= 1.03, "translucency {t}: the sheet sends out {out:.3} times what it receives");
-        assert!(out >= 0.75, "translucency {t}: the plate is lit and measured ({out:.3})");
+        assert!(out <= 1.0, "translucency {t}: the sheet sends out {out:.4} times what it receives");
+        // Against the expected value: the measured spread over repeated runs is far below this
+        // (see the lane report), so a gain of a few percent on any of the sun's paths fails here.
+        assert!(
+            (out - want).abs() <= ENERGY_TOLERANCE,
+            "translucency {t}: the sheet sends out {out:.4} of what it receives, the reference {want:.4}"
+        );
         // The far side passes on the share `t` of the light, tinted by the base colour.
         let far_share = std::f32::consts::PI * far / e;
         assert!(
