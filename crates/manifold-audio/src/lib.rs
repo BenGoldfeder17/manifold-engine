@@ -21,6 +21,7 @@ pub mod authoring;
 pub mod center;
 mod director;
 mod emitters;
+mod limiter;
 pub mod palette;
 pub mod score;
 pub mod tools;
@@ -34,6 +35,7 @@ pub use center::{
 };
 pub use director::{BindingCondition, BindingSignal, MAX_CURVE_POINTS, MAX_FADE_SECS, MAX_PENDING_STINGERS, MAX_STEMS};
 pub use emitters::{EmitterFrame, MAX_EMITTERS};
+pub use limiter::{LIMITER_KNEE, OutputLimiter};
 pub use palette::{ChooseMode, GAME_EVENT_SOUND_NAMES, PaletteFile, SOUND_CUE_NAMES, SoundDef};
 pub use score::{
     AutoRuleDef, BUILTIN_PARAMETERS, BindingDef, EntryPoint, LayerDef, LevelScoreDef, MixRouteDef, MixTarget, ParamDef,
@@ -334,6 +336,9 @@ pub struct AudioCenterStatus {
     /// Diegetic emitters `(id, clip, current gain)`.
     #[serde(default)]
     pub emitters: Vec<(String, String, f32)>,
+    /// Output limiter in use ([`AudioCenter::set_limiter`]).
+    #[serde(default)]
+    pub limiter: OutputLimiter,
     /// Unknown names the game asked for at run time (deduplicated).
     #[serde(default)]
     pub warnings: Vec<String>,
@@ -347,6 +352,8 @@ pub struct AudioCenter {
     /// `0.0` (off) in a new center; the window app sets it every frame from the session's
     /// `ambient_hum` switch ([`AudioEngine::set_ambient_hum`]).
     pub ambient_hum_gain: f32,
+    /// Last stage of the mix ([`AudioCenter::set_limiter`]).
+    limiter: OutputLimiter,
     bus_volumes: [f32; 5],
     bus_muted: [bool; 5],
     hum_phase: f32,
@@ -390,6 +397,7 @@ impl AudioCenter {
         let mut center = Self {
             sample_rate: sample_rate.max(8_000) as f32,
             ambient_hum_gain: 0.0,
+            limiter: OutputLimiter::default(),
             bus_volumes: [
                 catalog.master_volume,
                 catalog.music_volume,
@@ -1221,15 +1229,34 @@ impl AudioCenter {
             score_source: self.score_source().to_string(),
             palette_source: self.palette.as_ref().map(|p| p.source.clone()),
             emitters: self.emitter_status(),
+            limiter: self.limiter,
             warnings: self.warnings.clone(),
         }
     }
 
+    /// Choose the output limiter (default [`OutputLimiter::Tanh`]). It takes effect on the next
+    /// rendered frame and changes nothing else; the Audio Center outlives sessions, so a game
+    /// sets it once at start-up (`audio.with_center(|ac| ac.set_limiter(..))`).
+    pub fn set_limiter(&mut self, limiter: OutputLimiter) {
+        self.limiter = limiter;
+    }
+
+    /// The output limiter in use.
+    pub fn limiter(&self) -> OutputLimiter {
+        self.limiter
+    }
+
     /// Render interleaved stereo `f32` audio frames (`[L0, R0, L1, R1, ...]`) mixing all 5 buses.
+    ///
+    /// The buses are summed and each channel then goes through the output limiter
+    /// ([`OutputLimiter`], `tanh` by default), so every sample is inside `-1..=1` and a loud mix
+    /// is compressed rather than clipped: with the default limiter a summed level of 0.5 comes
+    /// out at 0.46 and 0.707 at 0.61.
     pub fn render_stereo(&mut self, out: &mut [f32]) {
         let dt = 1.0 / self.sample_rate;
         let dt64 = 1.0 / self.sample_rate as f64;
         let slew = dt / director::STEM_SLEW_SECS;
+        let limiter = self.limiter;
         for frame in out.as_chunks_mut::<2>().0 {
             // Score: due transitions / stingers on this exact frame, parameter smoothing, mix routes.
             self.director_tick();
@@ -1302,9 +1329,9 @@ impl AudioCenter {
                 [left, right] = self.director.master_lp.process([left, right], cut, self.sample_rate);
             }
 
-            // Soft limiter
-            frame[0] = left.tanh();
-            frame[1] = right.tanh();
+            // Output limiter (`tanh` unless the game chose another)
+            frame[0] = limiter.apply(left);
+            frame[1] = limiter.apply(right);
             self.clock += 1;
         }
     }
