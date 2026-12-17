@@ -500,9 +500,12 @@ pub(crate) enum PoseKind {
 
 /// Skinning data of a mesh ([`MeshAsset::skin`]).
 ///
-/// Invariant: `parts.len() == MeshAsset::parts.len()` and `parts[i]` corresponds to
-/// `MeshAsset::parts[i]`. Any code that adds, removes, splits, or reorders `MeshAsset::parts`
-/// must keep `MeshSkin::parts` aligned.
+/// Invariant: `parts[i]` corresponds to `MeshAsset::parts[i]`, and `with_skin` and the builder
+/// require `parts.len() == MeshAsset::parts.len()`. `AssetRegistry::add_mesh` and
+/// [`MeshAsset::validate`] also accept a shorter list, as the posing code always has: a part
+/// without an entry is posed by its node like a rigid part (for example a part added to the mesh
+/// after `with_skin`); a longer list is refused. Any code that adds, removes, splits, or reorders
+/// `MeshAsset::parts` must keep `MeshSkin::parts` aligned.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MeshSkin {
     pub skins: Vec<Skin>,
@@ -580,8 +583,9 @@ pub struct MeshAsset {
     pub import: MeshImportOptions,
     pub rest_bvh: BuiltBvh,
     /// Optional linear-blend skinning data (per-skin joints/IBMs and per-part vertex influences).
-    /// When `Some`, `skin.parts.len() == self.parts.len()` and each skinned part ignores its node's
-    /// own transform (glTF 2.0 rule).
+    /// When `Some`, `skin.parts[i]` belongs to `self.parts[i]` (`with_skin` needs one entry per
+    /// part; `add_mesh` accepts fewer, and a part without an entry is posed by its node) and each
+    /// skinned part ignores its node's own transform (glTF 2.0 rule).
     pub skin: Option<MeshSkin>,
     /// Which poses the sizing bounds are taken over ([`MeshBounds::Animation`] by default; set
     /// through [`MeshBuilder::rest_pose_bounds`], or here before [`MeshAsset::refresh`]).

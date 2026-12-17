@@ -17,8 +17,9 @@ impl MeshAsset {
     /// tangent, a triangle's `metallic` or `alpha_cutoff`, a node's translation, rotation, scale or
     /// base matrix, a clip duration, a keyframe time or value of a well-formed channel,
     /// [`MeshAsset::norm_offset`] or [`MeshAsset::norm_scale`] that is NaN or infinite, a
-    /// `norm_scale` that is not positive, for a skinned mesh everything [`MeshAsset::with_skin`]
-    /// refuses, and finite values that overflow when the rest pose is evaluated (a vertex whose
+    /// `norm_scale` that is not positive, for a skinned mesh what [`MeshAsset::with_skin`] refuses
+    /// except that `skin.parts` may have fewer entries than the mesh has parts (those parts are
+    /// posed by their node; more entries are refused), and finite values that overflow when the rest pose is evaluated (a vertex whose
     /// posed position is not finite).
     ///
     /// Not checked: normals (a normal that is NaN, zero or missing falls back to the face normal,
