@@ -332,15 +332,17 @@ fn glass_shadow_step(
   let f0 = ior_to_f0(ior);
   let inst = mesh_insts[inst_idx];
 
-  var col = unpack_rgba8_wgsl(tri.rgba).rgb * mesh_inst_tint(inst);
+  // The pane tints the light with the colour it is drawn with: per vertex where the triangle has
+  // vertex colours (`mesh_tri_color`), times the instance tint and the base texture.
+  let p_local = vec3<f32>(
+    dot(inst.c2l_row0.xyz, hit_pos) + inst.c2l_row0.w,
+    dot(inst.c2l_row1.xyz, hit_pos) + inst.c2l_row1.w,
+    dot(inst.c2l_row2.xyz, hit_pos) + inst.c2l_row2.w,
+  );
+  let bary = mesh_tri_bary(tri, p_local);
+  var col = mesh_tri_color(tri, bary.x, bary.y) * mesh_inst_tint(inst);
   let base_word = select(tri.tex_layer, m.layers.x, m.layers.x != NO_MESH_TEX);
   if (base_word != NO_MESH_TEX) {
-    let p_local = vec3<f32>(
-      dot(inst.c2l_row0.xyz, hit_pos) + inst.c2l_row0.w,
-      dot(inst.c2l_row1.xyz, hit_pos) + inst.c2l_row1.w,
-      dot(inst.c2l_row2.xyz, hit_pos) + inst.c2l_row2.w,
-    );
-    let bary = mesh_tri_bary(tri, p_local);
     let uv = mesh_tri_uv(tri, bary.x, bary.y);
     var tri_tex = tri;
     tri_tex.tex_layer = base_word;
@@ -439,7 +441,8 @@ fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exc
   }
   // Light arriving on the far side of a translucent sheet (cloth, canvas, leaves): bounce and sky
   // light from the probes there, and the sun when it is behind the sheet (`sun_vis` was then
-  // traced from the far side). It leaves this side diffusely, scaled by the sheet's factor.
+  // traced from the far side). It leaves this side diffusely, scaled by the sheet's factor, and the
+  // light on this side by `1 - factor`.
   var irr_back = vec3<f32>(0.0);
   if (surf.translucency > 0.0) {
     irr_back = secondary_probe_irradiance(hit.cell, hit.pos, -n_f);
@@ -461,7 +464,10 @@ fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exc
     }
   }
 
-  var rad = rho * (irr / PI);
+  // A translucent sheet reflects `1 - translucency` of the light on this side and passes on the
+  // share `translucency` of the light on its far side (as the CPU reference integrator), so it
+  // never sends out more than it receives.
+  var rad = rho * (irr * ((1.0 - surf.translucency) / PI));
   if (surf.translucency > 0.0) {
     rad = rad + surf.base * (irr_back * (surf.translucency / PI));
   }

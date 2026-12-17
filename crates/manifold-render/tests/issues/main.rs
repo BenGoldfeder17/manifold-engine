@@ -10,3 +10,4 @@ mod issue_124_known_failures;
 mod issue_124_no_roadmap_citations;
 mod issue_129_single_sample_projection;
 mod issue_130_slot_tiles_cpu;
+mod issue_144_subsurface_energy_limit;

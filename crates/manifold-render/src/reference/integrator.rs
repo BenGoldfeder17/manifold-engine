@@ -559,6 +559,23 @@ fn sample_mesh_layer(
     }
 }
 
+/// Linear base colour of a mesh triangle's sRGB-encoded colour `rgb` times `inst`'s tint, before
+/// the base texture and the clamp (see [`clamp_albedo`]): a tint above 1 may take it past 1 here,
+/// as in the shaders, which multiply colour, tint and texel and clamp the product to a valid albedo
+/// (`light_mesh.wgsl`, `secondary_mesh_surface`, `glass_shadow_step`).
+fn tinted_linear(inst: &GpuMeshInst, rgb: [f32; 3]) -> [f32; 3] {
+    let t = manifold_assets::inst_tint::inst_tint(inst);
+    [0, 1, 2].map(|k| {
+        let c = (rgb[k] * t[k]).max(0.0);
+        if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    })
+}
+
+/// A base colour clamped to `0..=1` after the tint and the texture were multiplied in.
+fn clamp_albedo(base: [f32; 3]) -> [f32; 3] {
+    base.map(|c| c.clamp(0.0, 1.0))
+}
+
 fn mesh_tangent_vectors(
     inst: &GpuMeshInst,
     tri: &GpuMeshTri,
@@ -701,12 +718,12 @@ pub(crate) fn build_surface_point(p: &Prepared<'_>, hit: &TraceHit, view_dir: [f
             if mat_id == 0 || mat_id >= scene.mesh_materials.len() {
                 let material_fallback = mat_id != 0;
                 // Per-vertex colour where the triangle carries it (`mesh_tri_color` in `march.wgsl`),
-                // times the instance tint.
-                let rgba = manifold_assets::inst_tint::tinted_rgb(inst, tri.color_at(bary[0], bary[1]));
-                let mut base = [srgb_to_linear(rgba[0]), srgb_to_linear(rgba[1]), srgb_to_linear(rgba[2])];
+                // times the instance tint and the base texture, clamped to a valid albedo.
+                let mut base = tinted_linear(inst, tri.color_at(bary[0], bary[1]));
                 if let Some(tex) = sample_mesh_layer(scene, tri.tex_layer, uv, Encoding::Srgb, &mut missing_layers) {
                     base = [base[0] * tex[0], base[1] * tex[1], base[2] * tex[2]];
                 }
+                let base = clamp_albedo(base);
                 let (roughness, emit_factor) = unpack_rough_emit(tri.rough_emit);
                 let (metallic, _) = unpack_tri_material(tri.material);
                 let emit_scale = emit_factor * scene.legacy_mesh_emission_nits;
@@ -727,12 +744,12 @@ pub(crate) fn build_surface_point(p: &Prepared<'_>, hit: &TraceHit, view_dir: [f
                 }
             } else {
                 let m = &scene.mesh_materials[mat_id];
-                let rgba = manifold_assets::inst_tint::tinted_rgb(inst, tri.color_at(bary[0], bary[1]));
-                let mut base = [srgb_to_linear(rgba[0]), srgb_to_linear(rgba[1]), srgb_to_linear(rgba[2])];
+                let mut base = tinted_linear(inst, tri.color_at(bary[0], bary[1]));
                 let base_word = if m.layers[0] != NO_MESH_TEX { m.layers[0] } else { tri.tex_layer };
                 if let Some(tex) = sample_mesh_layer(scene, base_word, uv, Encoding::Srgb, &mut missing_layers) {
                     base = [base[0] * tex[0], base[1] * tex[1], base[2] * tex[2]];
                 }
+                let base = clamp_albedo(base);
 
                 let orm = sample_mesh_layer(scene, m.layers[2], uv, Encoding::Linear, &mut missing_layers)
                     .unwrap_or([1.0, 1.0, 1.0, 1.0]);
@@ -936,13 +953,9 @@ fn trace_shadow_transmittance(
                     return None;
                 }
 
-                // Evaluate base colour (factor x optional base texture) at the hit UV.
-                let rgba = unpack_rgba8(tri.rgba);
-                let rgba = manifold_assets::inst_tint::tinted_rgb(
-                    &meshes.instances[inst_idx as usize],
-                    [rgba[0], rgba[1], rgba[2]],
-                );
-                let mut base = [srgb_to_linear(rgba[0]), srgb_to_linear(rgba[1]), srgb_to_linear(rgba[2])];
+                // Evaluate base colour (the colour the pane is drawn with, per vertex where the
+                // triangle has it, x tint x optional base texture) at the hit UV.
+                let mut base = tinted_linear(&meshes.instances[inst_idx as usize], tri.color_at(bary[0], bary[1]));
                 let base_word = if m.layers[0] != NO_MESH_TEX { m.layers[0] } else { tri.tex_layer };
                 if base_word != NO_MESH_TEX
                     && let Some((bytes, side)) = textures::layer(&scene.textures, base_word)
@@ -950,6 +963,7 @@ fn trace_shadow_transmittance(
                     let tex = sample_bilinear(bytes, side, tri.uv_at(bary[0], bary[1]), Encoding::Srgb);
                     base = [base[0] * tex[0], base[1] * tex[1], base[2] * tex[2]];
                 }
+                let base = clamp_albedo(base);
 
                 let f0 = ior_to_f0(g.ior);
                 let cos_i = dot3([-sh.dir[0], -sh.dir[1], -sh.dir[2]], sh.ng).clamp(0.0, 1.0);
