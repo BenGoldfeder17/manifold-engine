@@ -155,24 +155,79 @@ fn inward_facing_shell_is_still_left_unextracted_and_outward_box_is_a_sphere() {
     assert_eq!(outward.emissive_lights[0].shape, EmissiveLightShape::Sphere);
 }
 
-/// A closed double-sided lining (a furnace or glowing room around the receivers, as in the R30b
-/// closed-furnace test) glows into the cavity it encloses: a sphere light at its centre would
-/// light that cavity a second time, so it stays unextracted. Winding does not show on a
-/// double-sided material, so the result is the same authored inward, outward or mixed.
+/// On a closed shell the winding carries the author's intent even when the material is
+/// double-sided (glTF exporters mark most materials double-sided). Wound outward it is an object
+/// seen from outside, a bulb or orb, and fits one sphere light, as before #111. Wound inward it is
+/// a lining seen from inside (a furnace, as in the R30b closed-furnace test), whose cavity a
+/// sphere light at its centre would light a second time: no light.
 #[test]
-fn closed_double_sided_lining_is_left_unextracted_whatever_its_winding() {
+fn closed_double_sided_shell_follows_its_winding() {
     let world = test_world();
     for (name, faces) in [
-        ("inward", box_faces(0.15, [-1.0; 6], true, true)),
-        ("outward", box_faces(0.15, [1.0; 6], true, true)),
-        ("mixed", box_faces(0.15, [1.0, -1.0, -1.0, 1.0, 1.0, -1.0], true, true)),
+        ("box", box_faces(0.15, [1.0; 6], true, true)),
+        ("sphere", uv_sphere_faces(0.15, |_, _| 1.0)),
+    ] {
+        let frame = frame_for(glow_mesh(&format!("bulb_{name}"), &faces), &world);
+        assert_eq!(frame.emissive_lights.len(), 1, "a closed double-sided {name} wound outward is a bulb");
+        assert_eq!(frame.emissive_lights[0].shape, EmissiveLightShape::Sphere);
+    }
+    for (name, faces) in [
+        ("box", box_faces(0.15, [-1.0; 6], true, true)),
+        ("sphere", uv_sphere_faces(0.15, |_, _| -1.0)),
     ] {
         let frame = frame_for(glow_mesh(&format!("lining_{name}"), &faces), &world);
-        assert!(
-            frame.emissive_lights.is_empty(),
-            "a closed double-sided lining ({name}) must not become a sphere light"
-        );
+        assert!(frame.emissive_lights.is_empty(), "a closed double-sided {name} wound inward is a lining");
     }
+}
+
+/// A closed double-sided shell with half its faces flipped has no winding to go by: it is left
+/// unlit rather than fitted with a sphere light that would light its cavity twice.
+#[test]
+fn closed_double_sided_shell_of_mixed_winding_gets_no_light() {
+    let world = test_world();
+    for (name, faces) in [
+        ("box", box_faces(0.15, [1.0, -1.0, -1.0, 1.0, 1.0, -1.0], true, true)),
+        ("sphere", uv_sphere_faces(0.15, |i, j| if (i + j) % 2 == 0 { 1.0 } else { -1.0 })),
+    ] {
+        let frame = frame_for(glow_mesh(&format!("mixed_{name}"), &faces), &world);
+        assert!(frame.emissive_lights.is_empty(), "a closed double-sided {name} of mixed winding");
+    }
+}
+
+/// A double-sided UV sphere of radius `r` centred at `(0, 0, r)`, 16 segments by 8 rings;
+/// `sign(segment, ring)` is +1 for a quad wound outward, -1 for one wound inward.
+fn uv_sphere_faces(r: f32, sign: impl Fn(usize, usize) -> f32) -> Vec<Face> {
+    let (segs, rings) = (16usize, 8usize);
+    let at = |i: usize, j: usize| {
+        let phi = std::f32::consts::TAU * i as f32 / segs as f32;
+        let theta = std::f32::consts::PI * j as f32 / rings as f32;
+        [r * theta.sin() * phi.cos(), r * theta.sin() * phi.sin(), r + r * theta.cos()]
+    };
+    let mut out = Vec::new();
+    for j in 0..rings {
+        for i in 0..segs {
+            // Corners wound so the quad's normal points out of the sphere (`face` checks the
+            // winding from the first three corners, so the poles start on a non-degenerate edge).
+            let q = [at(i, j), at(i, j + 1), at(i + 1, j + 1), at(i + 1, j)];
+            let q = if j == 0 {
+                [q[1], q[2], q[3], q[0]]
+            } else if j == rings - 1 {
+                [q[3], q[0], q[1], q[2]]
+            } else {
+                q
+            };
+            let mut f = face(q, 1.0, true);
+            let mid = [0, 1, 2].map(|k| (q[0][k] + q[1][k] + q[2][k] + q[3][k]) / 4.0 - if k == 2 { r } else { 0.0 });
+            if f.normal[0] * mid[0] + f.normal[1] * mid[1] + f.normal[2] * mid[2] < 0.0 {
+                f = face(q, -1.0, true);
+            }
+            if sign(i, j) < 0.0 {
+                f = face(f.quad, -1.0, true);
+            }
+            out.push(f);
+        }
+    }
+    out
 }
 
 /// One glowing face of a test mesh: a quad, the side its normal points to, and its sidedness.

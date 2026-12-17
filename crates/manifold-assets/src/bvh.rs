@@ -2295,6 +2295,11 @@ const EMISSIVE_CAVITY_COVERAGE: f32 = 0.6;
 /// circumscribing radius, below which the triangle counts as passing through the centroid (a
 /// crossed card) and takes no part in the hollow-enclosure test.
 const EMISSIVE_CARD_PLANE_SHARE: f32 = 0.1;
+/// Flux-weighted mean cosine between a closed emissive shell's authored normals and their offsets
+/// from its centroid at or above which the shell counts as wound outward (an object seen from
+/// outside, fitted with a sphere light). It mirrors the -0.25 of the hollow vote that came
+/// before: a consistently wound shell scores near +-0.9, mixed winding near 0.
+const EMISSIVE_OUTWARD_MEAN_COS: f64 = 0.25;
 
 /// `count` directions spread evenly over the unit sphere (a Fibonacci lattice), ordered by
 /// falling `z`: direction `i` has `z = 1 - (2 i + 1) / count`.
@@ -2800,11 +2805,18 @@ fn fit_emissive_mesh_tris(
     // card through the fire's middle, which seen from just beside it would fill half the sphere)
     // counts neither way. The emitter is hollow, and gets no light, when
     // - the inward-looking faces block at least `EMISSIVE_CLOSED_COVERAGE` of the directions (a
-    //   closed shell: a furnace lining of either winding, single- or double-sided), or
+    //   closed shell) and its faces are not wound outward: the flux-weighted mean cosine between
+    //   the counted faces' authored normals and their offsets from the centroid is below
+    //   `EMISSIVE_OUTWARD_MEAN_COS`. On a closed surface the winding is the author's intent even
+    //   for a double-sided material (glTF exporters mark most materials double-sided): outward is
+    //   an object seen from outside (a bulb, an orb: sphere light), inward a lining seen from
+    //   inside (a furnace: no light), and mixed winding with no clear majority is a broken model,
+    //   left unlit rather than lighting its cavity twice (its glow still reaches the scene through
+    //   bounce and probe hits); or
     // - the single-sided inward-looking faces alone block at least `EMISSIVE_CAVITY_COVERAGE` of
-    //   them (a glowing cavity such as an open box, whose light leaves only by its opening),
-    // and in either case the single-sided faces looking away from the centroid carry less flux
-    // than the faces counted (so a shade glowing on both of its single-sided layers still lights).
+    //   them (a glowing cavity such as an open box, whose light leaves only by its opening), and
+    //   the single-sided faces looking away from the centroid carry less flux than they do (so a
+    //   shade glowing on both of its single-sided layers still lights).
     // Rings and A-frames of double-sided cards, and an ember quad under crossed flame cards, block
     // only part of the sphere, so they keep their sphere light whatever their winding.
     let mut r_sphere = 0.0f32;
@@ -2817,7 +2829,8 @@ fn fit_emissive_mesh_tris(
     let dirs = sphere_lattice_dirs(EMISSIVE_COVERAGE_DIRS);
     let mut covered_all = vec![false; dirs.len()];
     let mut covered_single = vec![false; dirs.len()];
-    let (mut flux_in_single, mut flux_in_double, mut flux_out) = (0.0f64, 0.0f64, 0.0f64);
+    let (mut flux_in_single, mut flux_out) = (0.0f64, 0.0f64);
+    let (mut cos_sum, mut cos_weight) = (0.0f64, 0.0f64);
     for t in &tris_em {
         let d = sub3(t.c, centroid);
         let p = [sub3(t.v[0], centroid), sub3(t.v[1], centroid), sub3(t.v[2], centroid)];
@@ -2826,8 +2839,12 @@ fn fit_emissive_mesh_tris(
         if plane_n_len <= 1.0e-12 || dot3(plane_n, p[0]).abs() < EMISSIVE_CARD_PLANE_SHARE * r * plane_n_len {
             continue;
         }
+        let d_len = vec3_len(d);
+        if d_len > 1.0e-5 {
+            cos_sum += t.w * f64::from(dot3(t.n, d) / d_len);
+            cos_weight += t.w;
+        }
         if t.double_sided {
-            flux_in_double += t.w;
             mark_dirs_through_tri(&dirs, p, &mut covered_all, None);
         } else if dot3(t.n, d) < 0.0 {
             flux_in_single += t.w;
@@ -2837,7 +2854,8 @@ fn fit_emissive_mesh_tris(
         }
     }
     let share = |c: &[bool]| c.iter().filter(|&&b| b).count() as f32 / c.len() as f32;
-    let closed = share(&covered_all) >= EMISSIVE_CLOSED_COVERAGE && flux_out < flux_in_single + flux_in_double;
+    let outward_wound = cos_weight > 0.0 && cos_sum >= EMISSIVE_OUTWARD_MEAN_COS * cos_weight;
+    let closed = share(&covered_all) >= EMISSIVE_CLOSED_COVERAGE && !outward_wound;
     let cavity = share(&covered_single) >= EMISSIVE_CAVITY_COVERAGE && flux_out < flux_in_single;
     if closed || cavity {
         return Vec::new();
