@@ -31,7 +31,8 @@ fn secondary_radiance_styl(
     let mc = srgb_to_lin(unpack_rgba8_wgsl(tri.rgba).rgb);
     let me = (f32((tri.rough_emit >> 16u) & 0xFFFFu) / 65535.0) * 4.0;
     let amb2 = eval_corner_ambient(sec_c, pos.xy) * 1.1;
-    sec_rad = mc * (amb2 + me * 1.35);
+    // A submerged mesh is seen through the water straight above it, as cell surfaces are.
+    sec_rad = water_secondary(sec_c, pos, vec4<f32>(mc, 1.0)).rgb * amb2 + mc * (me * 1.35);
   } else {
     let uvm2 = surface_uv_and_mat(sec_c, step.surf, pos, step.n, step.index);
     let mat2 = u32(uvm2.z);
