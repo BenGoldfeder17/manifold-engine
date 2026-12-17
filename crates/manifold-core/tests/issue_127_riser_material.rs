@@ -38,7 +38,7 @@ fn match_wall_mats_to_floor_copies_floor_materials() {
     b.cell_mut(p.at(1, 0)).floor_mat = mat::ASPHALT;
     b.cell_mut(p.at(2, 0)).floor_mat = mat::SKY;
     b.cell_mut(p.at(0, 1)).wall_mat = mat::GRASS_TURF;
-    // Five cells change: one already matches, one has a sky floor.
+    // Four of the six cells change: one already matches, one has a sky floor.
     assert_eq!(b.match_wall_mats_to_floor(&p), 4);
     for y in 0..2 {
         for x in 0..3 {
