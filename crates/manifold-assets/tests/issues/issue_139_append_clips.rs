@@ -233,13 +233,51 @@ fn a_rigid_part_added_to_a_skinned_mesh_after_with_skin_still_registers_and_pose
     mesh.parts.push(weapon);
     assert!(mesh.validate().is_ok(), "{:?}", mesh.validate());
     mesh.refresh().unwrap();
-    // The weapon follows the upper bone, and the strip is still skinned.
-    let rest = mesh.posed_triangles(0, 0.0);
-    let bent = mesh.posed_triangles(0, 0.5);
-    assert_eq!(rest.len(), bent.len());
+    // The weapon (the last 12 triangles) is posed rigidly by its node (the upper bone): its
+    // corners are the node's world matrix applied to its rest vertices, then normalised.
+    let (rest, bent) = (mesh.posed_triangles(0, 0.0), mesh.posed_triangles(0, 0.5));
+    let weapon_part = mesh.parts.len() - 1;
+    let weapon_tris = mesh.parts[weapon_part].tris.len();
+    let expected = |time: f32| -> Vec<[f32; 3]> {
+        let world = mesh.node_world_matrices(Some(0), time)[2];
+        mesh.parts[weapon_part]
+            .tris
+            .iter()
+            .flat_map(|t| t.indices)
+            .map(|i| {
+                let p = manifold_assets::math::mat4_transform_point(
+                    &world,
+                    mesh.parts[weapon_part].vertices[i as usize].pos,
+                );
+                [0, 1, 2].map(|k| (p[k] + mesh.norm_offset[k]) * mesh.norm_scale)
+            })
+            .collect()
+    };
+    let weapon_corners = |tris: &[manifold_assets::GpuMeshTri]| -> Vec<[f32; 3]> {
+        tris[tris.len() - weapon_tris..]
+            .iter()
+            .flat_map(|t| {
+                let add = |a: [f32; 3], b: [f32; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+                [t.v0, add(t.v0, t.e1), add(t.v0, t.e2)]
+            })
+            .collect()
+    };
+    for (tris, time) in [(&rest, 0.0), (&bent, 0.5)] {
+        let (got, want) = (weapon_corners(tris), expected(time));
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(&want) {
+            assert!((0..3).all(|k| (g[k] - w[k]).abs() < 1.0e-4), "t={time}: posed {g:?}, node transform gives {w:?}");
+        }
+    }
     assert_ne!(
-        bytemuck::cast_slice::<_, u8>(&rest),
-        bytemuck::cast_slice::<_, u8>(&bent),
+        weapon_corners(&rest).iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        weapon_corners(&bent).iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "the weapon moves with the upper bone"
+    );
+    // The skinned strip moves too.
+    assert_ne!(
+        bytemuck::cast_slice::<_, u8>(&rest[..4]),
+        bytemuck::cast_slice::<_, u8>(&bent[..4]),
         "the skinned strip moves with its clip"
     );
     let mut reg = AssetRegistry::empty();
