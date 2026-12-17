@@ -6,3 +6,4 @@
 mod issue_117_dynamic_resolution;
 mod issue_117_dynres_heights;
 mod issue_169_export_game_audio;
+mod issue_118_sharpness_order;

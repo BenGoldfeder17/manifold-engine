@@ -450,6 +450,9 @@ impl AppOptions {
     /// Same as [`AppOptions::from_env_args_with`] for an explicit argument list.
     pub fn from_args_with(args: &[String], game_flags: &[&str]) -> Self {
         let mut opts = Self::default();
+        // `--sharpness` is applied after the loop so it wins over `--shading`, which rewrites a
+        // sharpness that equals either model's default, wherever the two flags stand.
+        let mut sharpness: Option<f32> = None;
         let mut i = 0;
         while i < args.len() {
             let value = args.get(i + 1);
@@ -557,7 +560,7 @@ impl AppOptions {
                 }
                 ("--sharpness", Some(v)) => {
                     match v.parse::<f32>() {
-                        Ok(s) if s.is_finite() && (0.0..=1.0).contains(&s) => opts.render_config.rcas_sharpness = s,
+                        Ok(s) if s.is_finite() && (0.0..=1.0).contains(&s) => sharpness = Some(s),
                         _ => eprintln!("manifold-app: ignoring --sharpness '{v}' (expected a number from 0 to 1)"),
                     }
                     i += 1;
@@ -626,6 +629,9 @@ impl AppOptions {
                 _ => {}
             }
             i += 1;
+        }
+        if let Some(s) = sharpness {
+            opts.render_config.rcas_sharpness = s;
         }
         opts
     }
