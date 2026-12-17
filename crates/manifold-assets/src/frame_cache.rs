@@ -65,6 +65,31 @@ pub struct FrameBuildStats {
     pub pose_threads: usize,
 }
 
+/// Wall time of the last [`crate::AssetRegistry::build_gpu_frame_with_clips`] call, in
+/// nanoseconds, measured on the calling thread. The three phases add up to at most `total_ns`
+/// (the rest is expanding mesh groups and shadow proxies, and waiting for the frame lock). Read
+/// it with [`crate::AssetRegistry::frame_build_timings`]; the counts are in [`FrameBuildStats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FrameBuildTimings {
+    /// The whole call.
+    pub total_ns: u64,
+    /// Static-mesh pool pass: appends, compactions and budget evictions.
+    pub pool_ns: u64,
+    /// Posing animated and skinned meshes (worker threads included, as wall time) and appending
+    /// their BVHs to the frame's tail.
+    pub pose_ns: u64,
+    /// Placement pass: unfolding instances or reusing them from the cache, and emissive lights.
+    pub instances_ns: u64,
+}
+
+impl FrameBuildTimings {
+    /// `total_ns` in milliseconds.
+    pub fn total_ms(&self) -> f64 {
+        self.total_ns as f64 / 1.0e6
+    }
+}
+
 /// Every input of one `place_bvh_instance_in_world_tilted` call, stored as exact bit patterns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PlacementKey {
@@ -210,6 +235,7 @@ pub(crate) struct FrameState {
     /// Build number in which each pool entry (by registry mesh index) was last used.
     pub(crate) pool_last_used: Vec<u64>,
     pub(crate) stats: FrameBuildStats,
+    pub(crate) timings: FrameBuildTimings,
     pub(crate) instance_cache: InstanceCache,
     pub(crate) pool_budget_tris: usize,
     pub(crate) warned_pool_budget: bool,
@@ -234,6 +260,7 @@ impl Default for FrameState {
             builds: 0,
             pool_last_used: Vec::new(),
             stats: FrameBuildStats::default(),
+            timings: FrameBuildTimings::default(),
             instance_cache: InstanceCache::default(),
             pool_budget_tris: DEFAULT_MESH_POOL_BUDGET_TRIS,
             warned_pool_budget: false,

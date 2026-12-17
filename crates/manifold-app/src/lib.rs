@@ -16,6 +16,9 @@
 
 #![forbid(unsafe_code)]
 
+mod shot_timing;
+pub use shot_timing::{HeadlessFrameTiming, ShotFrameTimings};
+
 use manifold_assets::AtlasImage;
 use manifold_audio::{AudioBus, AudioEngine};
 use manifold_core::view::{GameStatus, MAX_PLAYERS, PostProfile};
@@ -96,13 +99,21 @@ pub struct AppOptions {
     /// monitor's refresh rate is lowered to that rate (`--target-fps 144` on a 60 Hz display aims
     /// at 60); where the platform does not report the rate, the target is used as given. Each
     /// step resizes the render targets and restarts the temporal history. Headless shots ignore
-    /// it, so they stay deterministic.
+    /// it, so they stay deterministic, unless [`AppOptions::headless_frame_timing`] says what
+    /// frame time they should report.
     pub target_fps: Option<f32>,
     /// Headless zero-GPU simulation (`--simulate <secs>`, secs > 0; default `None`): run the
     /// game loop and `build_visual_entities` for `<secs>` of simulated game time without opening
     /// a window or touching a GPU, print median/p90 tick & visual-build timings plus player state,
     /// and exit cleanly.
     pub simulate_secs: Option<f32>,
+    /// The frame time a headless shot reports to the game (`--headless-timing
+    /// fixed|measured|<ms>`; default [`HeadlessFrameTiming::Fixed`]: 60 fps on every frame and
+    /// `target_fps` unused, so shots are deterministic). With `Measured` or `Simulated`,
+    /// `FrameStats` carries that frame time and `target_fps` steps the traced height as in a
+    /// window, every 0.5 s of simulated time. The simulation itself always steps at
+    /// [`HEADLESS_DT`].
+    pub headless_frame_timing: HeadlessFrameTiming,
 }
 
 impl Default for AppOptions {
@@ -121,6 +132,7 @@ impl Default for AppOptions {
             start_view: None,
             target_fps: None,
             simulate_secs: None,
+            headless_frame_timing: HeadlessFrameTiming::Fixed,
         }
     }
 }
@@ -290,6 +302,7 @@ pub const APP_FLAGS: &[&str] = &[
     "--third-person",
     "--first-person",
     "--simulate",
+    "--headless-timing",
 ];
 
 /// Whether `flag` is one of [`APP_FLAGS`] (exactly; `--size=800x600` is not).
@@ -480,6 +493,15 @@ impl AppOptions {
                     match v.parse::<f32>() {
                         Ok(secs) if secs.is_finite() && secs > 0.0 => opts.simulate_secs = Some(secs),
                         _ => eprintln!("manifold-app: ignoring --simulate '{v}' (expected seconds above 0)"),
+                    }
+                    i += 1;
+                }
+                ("--headless-timing", Some(v)) => {
+                    match HeadlessFrameTiming::from_name(v) {
+                        Some(mode) => opts.headless_frame_timing = mode,
+                        None => eprintln!(
+                            "manifold-app: ignoring --headless-timing '{v}' (expected fixed, measured, or a frame time in milliseconds above 0)"
+                        ),
                     }
                     i += 1;
                 }
@@ -1120,9 +1142,18 @@ pub struct ScriptedShotStats {
     pub readbacks: u32,
     /// Wall time of each frame in seconds: the script, the tick, the uploads, the render and
     /// the wait for the GPU; the last frame also includes the HUD draw and the read-back.
+    /// [`ScriptedShotStats::frame_timings`] splits it.
     pub frame_secs: Vec<f32>,
     /// Size the last frame was traced at (player 0's view), before upscaling.
     pub last_render_size: (u32, u32),
+    /// Where each frame's time went, one entry per frame: the CPU parts of `frame_secs`, the
+    /// mesh-frame build, and the GPU time of every render pass
+    /// ([`ScriptedShotStats::gpu_pass_summary`] and [`ScriptedShotStats::timing_report`]
+    /// summarise them).
+    pub frame_timings: Vec<ShotFrameTimings>,
+    /// Whether the device can time render passes (`TIMESTAMP_QUERY`; `MANIFOLD_GPU_TIMESTAMPS=off`
+    /// turns it off). When false, every [`ShotFrameTimings::gpu_passes`] is empty.
+    pub gpu_timing_supported: bool,
 }
 
 impl ScriptedShotStats {
@@ -1244,7 +1275,8 @@ where
 /// cells). The game is advanced with [`tick_game`] at [`HEADLESS_DT`], queued audio is drained
 /// into a silent [`AudioEngine`], `ManifoldGame::adjust_render_config` adjusts the renderer
 /// (with [`FrameStats`] of the shot's size and the fixed step; [`AppOptions::target_fps`] is
-/// not used, so shots stay deterministic), changed cells are re-uploaded, a level switch
+/// not used, so shots stay deterministic, unless [`AppOptions::headless_frame_timing`] asks for
+/// a measured or simulated frame time), changed cells are re-uploaded, a level switch
 /// re-uploads the whole session, and every frame is rendered (so temporal effects settle). Only the last
 /// frame, the one saved, gets the HUD overlay (drawn on the CPU) and is read back from the
 /// GPU; the earlier ones are rendered without a HUD into an offscreen target, and each frame
@@ -1267,7 +1299,8 @@ where
 }
 
 /// [`run_scripted_shot`], returning what it did ([`ScriptedShotStats`]: frames, HUD draws,
-/// read-backs and per-frame wall times).
+/// read-backs, per-frame wall times and, per frame, the CPU parts and the GPU time of every
+/// render pass). Per-pass GPU timing is on for the whole shot; it changes no pixel.
 pub fn run_scripted_shot_with_stats<G, S>(
     game: &mut G,
     opts: &AppOptions,
@@ -1286,15 +1319,17 @@ where
 
     let downlevel = ctx.adapter.get_downlevel_capabilities().flags;
     let mut renderer = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
+    renderer.set_gpu_timing(true);
+    stats.gpu_timing_supported = renderer.gpu_timing_supported();
     ensure_shading_ready(&mut renderer, &ctx.device, downlevel);
     upload_session_assets(&mut renderer, &ctx.device, &ctx.queue, game.session());
     let mut mesh_tex_rev = game.session().assets.mesh_textures_revision();
     let audio = AudioEngine::silent();
 
-    // Frames before the last are rendered (temporal effects need them) into this target and
-    // never read back.
-    let early_target = ctx.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("manifold-scripted-shot-early-frames"),
+    // Every frame is rendered into this target (temporal effects need the early ones); only the
+    // last is read back.
+    let shot_target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("manifold-scripted-shot-frames"),
         size: wgpu::Extent3d {
             width: cfg.output_size.0.max(1),
             height: cfg.output_size.1.max(1),
@@ -1307,27 +1342,27 @@ where
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    let early_view = early_target.create_view(&wgpu::TextureViewDescriptor::default());
+    let shot_view = shot_target.create_view(&wgpu::TextureViewDescriptor::default());
+    let (out_w, out_h) = (cfg.output_size.0.max(1), cfg.output_size.1.max(1));
 
     let ui = UiController::new();
     let mut rgba = Vec::new();
-    let mut out_w = 0;
-    let mut out_h = 0;
     let mut render_error: Option<String> = None;
     let frames = frames.max(1);
     if let Some(mode) = opts.start_view {
         apply_start_view(game, mode);
     }
+    let mut clock = shot_timing::HeadlessClock::new(opts);
     let mut frame_start = Instant::now();
     drive_scripted_frames(game, frames, script, |game, frame_i, out, level_changed| {
         game.sync_audio(&audio);
-        // The game's render settings for this frame (`--target-fps` is not used headless).
-        let frame_stats = FrameStats {
-            output_size: opts.initial_size,
-            render_size: renderer.render_size(),
-            frame_secs: HEADLESS_DT,
-            fps: 1.0 / HEADLESS_DT,
-        };
+        // The script and the tick ran before this callback.
+        let mut lap = shot_timing::Lap::start_at(frame_start);
+        let mut timing = ShotFrameTimings { script_tick_secs: lap.lap(), ..ShotFrameTimings::default() };
+        // The game's render settings for this frame (`--target-fps` acts only with
+        // `AppOptions::headless_frame_timing`).
+        let status = game.session().status;
+        let frame_stats = clock.begin_frame(opts.initial_size, &mut renderer, status);
         renderer.config = game_render_config(game, renderer.config, &frame_stats);
         ensure_shading_ready(&mut renderer, &ctx.device, downlevel);
         let sess = game.session();
@@ -1337,44 +1372,61 @@ where
             upload_dirty_cells(&mut renderer, &ctx.queue, sess, &out.dirty_cells);
         }
         sync_mesh_textures(&mut renderer, &ctx.device, &ctx.queue, sess, &mut mesh_tex_rev);
+        timing.upload_secs = lap.lap();
         let (meshes, sprites) = sess.build_visual_entities();
         let dyn_lights = sess.build_dynamic_lights();
+        timing.visual_build_secs = lap.lap();
+        timing.frame_build = sess.assets.frame_build_stats();
+        timing.add_frame_build(sess.assets.frame_build_timings());
         let reset_history = frame_i == 0 || level_changed;
-        if frame_i + 1 < frames {
-            // Not kept: no HUD (`hud: None` also stops the renderer drawing the built-in HUD
-            // on the CPU) and no read-back.
-            let mut scene = frame_scene(sess, &meshes, &sprites, &dyn_lights, None, reset_history, 0);
-            scene.hud = None;
-            let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("manifold-scripted-shot-early-frame"),
-            });
-            renderer.render_frame(&ctx.device, &ctx.queue, &mut enc, &early_view, &scene);
-            ctx.queue.submit([enc.finish()]);
-            // Wait as the read-back did: same pacing, nothing piles up over long shots, and
-            // the frame time includes the GPU's work.
-            if let Err(e) = ctx.device.poll(wgpu::PollType::wait_indefinitely())
-                && render_error.is_none()
-            {
-                render_error = Some(format!("waiting for the GPU failed: {e}"));
-            }
-        } else {
+        let last = frame_i + 1 == frames;
+        // Only the last frame is kept: earlier ones draw no HUD (`hud: None` also stops the
+        // renderer drawing the built-in HUD on the CPU) and are not read back.
+        let ui_rgba = last.then(|| {
             let ui_ctx = sess.build_ui_context(Vec::new(), UiSettingsSnapshot::default(), None);
-            let ui_rgba = ui.render_rgba(&ui_ctx, cfg.output_size.0, cfg.output_size.1);
+            ui.render_rgba(&ui_ctx, cfg.output_size.0, cfg.output_size.1)
+        });
+        if last {
             stats.hud_draws += 1;
-            let overlay = (renderer.config.debug_view == DebugView::None).then_some(ui_rgba.as_slice());
-            let scene = frame_scene(sess, &meshes, &sprites, &dyn_lights, overlay, reset_history, 0);
-            let res = renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
-            stats.readbacks += 1;
-            if res.0.is_empty() && render_error.is_none() {
-                render_error = Some("renderer returned an empty frame".into());
-            }
-            rgba = res.0;
-            out_w = res.1;
-            out_h = res.2;
+            timing.hud_secs = lap.lap();
         }
-        stats.last_render_size = renderer.render_size();
+        let overlay = ui_rgba.as_deref().filter(|_| renderer.config.debug_view == DebugView::None);
+        let mut scene = frame_scene(sess, &meshes, &sprites, &dyn_lights, overlay, reset_history, 0);
+        if !last {
+            scene.hud = None;
+        }
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-scripted-shot-frame") });
+        renderer.render_frame(&ctx.device, &ctx.queue, &mut enc, &shot_view, &scene);
+        timing.encode_secs = lap.lap();
+        ctx.queue.submit([enc.finish()]);
+        // Wait for the GPU on every frame: nothing piles up over long shots, and the frame time
+        // includes the GPU's work.
+        if let Err(e) = ctx.device.poll(wgpu::PollType::wait_indefinitely())
+            && render_error.is_none()
+        {
+            render_error = Some(format!("waiting for the GPU failed: {e}"));
+        }
+        timing.gpu_wait_secs = lap.lap();
+        if last {
+            match read_back_rgba8(&ctx.device, &ctx.queue, &shot_target, out_w, out_h) {
+                Ok(pixels) => rgba = pixels,
+                Err(e) => {
+                    render_error.get_or_insert(e);
+                }
+            }
+            stats.readbacks += 1;
+            timing.readback_secs = lap.lap();
+        }
+        timing.gpu_passes.extend(renderer.wait_gpu_pass_ms(&ctx.device));
+        timing.render_size = renderer.render_size();
+        stats.last_render_size = timing.render_size;
         stats.frames += 1;
-        stats.frame_secs.push(frame_start.elapsed().as_secs_f32());
+        let wall_secs = frame_start.elapsed().as_secs_f32();
+        stats.frame_secs.push(wall_secs);
+        stats.frame_timings.push(timing);
+        clock.end_frame(wall_secs);
         frame_start = Instant::now();
     });
     if let Some(e) = render_error {
@@ -1400,6 +1452,7 @@ where
         renderer.active_upscaler().as_str(),
         path.display()
     );
+    println!("{}", stats.timing_report());
     Ok(stats)
 }
 
@@ -1454,11 +1507,13 @@ where
             let mut cfg = opts.render_config;
             cfg.output_size = (rect.w, rect.h);
             let mut r = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, format, cfg);
+            r.set_gpu_timing(true);
             ensure_shading_ready(&mut r, &ctx.device, downlevel);
             upload_session_assets(&mut r, &ctx.device, &ctx.queue, game.session());
             (r, game.session().assets.mesh_textures_revision())
         })
         .collect();
+    stats.gpu_timing_supported = views[0].0.gpu_timing_supported();
     let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("manifold-split-screen-shot"),
         size: wgpu::Extent3d { width: out_w, height: out_h, depth_or_array_layers: 1 },
@@ -1473,22 +1528,23 @@ where
     let audio = AudioEngine::silent();
     let ui = UiController::new();
     let frames = frames.max(1);
+    let mut clock = shot_timing::HeadlessClock::new(opts);
     let mut frame_start = Instant::now();
     let mut wait_error: Option<String> = None;
     drive_scripted_frames_players(game, frames, script, |game, frame_i, out, level_changed| {
         let last = frame_i + 1 == frames;
         game.sync_audio(&audio);
+        // The script and the tick ran before this callback.
+        let mut lap = shot_timing::Lap::start_at(frame_start);
+        let mut timing = ShotFrameTimings { script_tick_secs: lap.lap(), ..ShotFrameTimings::default() };
         if level_changed {
             ensure_local_players(game, players);
         }
         // The game's render settings for this frame, from player 0's view and applied to every
-        // view, each keeping its own output size (`--target-fps` is not used headless).
-        let frame_stats = FrameStats {
-            output_size: opts.initial_size,
-            render_size: views[0].0.render_size(),
-            frame_secs: HEADLESS_DT,
-            fps: 1.0 / HEADLESS_DT,
-        };
+        // view, each keeping its own output size (`--target-fps` acts only with
+        // `AppOptions::headless_frame_timing`).
+        let status = game.session().status;
+        let frame_stats = clock.begin_frame(opts.initial_size, &mut views[0].0, status);
         let adjusted = game_render_config(game, views[0].0.config, &frame_stats);
         for (renderer, _) in &mut views {
             renderer.config = RenderConfig { output_size: renderer.config.output_size, ..adjusted };
@@ -1506,18 +1562,27 @@ where
                 upload_dirty_cells(renderer, &ctx.queue, sess, &out.dirty_cells);
             }
             sync_mesh_textures(renderer, &ctx.device, &ctx.queue, sess, mesh_tex_rev);
+            timing.upload_secs += lap.lap();
             if i >= sess.player_count() {
                 continue;
             }
             let (meshes, sprites) = sess.build_visual_entities_for_view(i);
             let dyn_lights = sess.build_dynamic_lights();
+            timing.visual_build_secs += lap.lap();
+            if i == 0 {
+                timing.frame_build = sess.assets.frame_build_stats();
+            }
+            timing.add_frame_build(sess.assets.frame_build_timings());
             // Only the last frame is kept: earlier ones draw no HUD (`hud: None` also stops the
             // renderer drawing the built-in HUD on the CPU).
             let ui_rgba = last.then(|| {
                 let ui_ctx = sess.build_ui_context_for_player(i, Vec::new(), UiSettingsSnapshot::default(), None);
                 ui.render_rgba(&ui_ctx, rect.w, rect.h)
             });
-            stats.hud_draws += u32::from(ui_rgba.is_some());
+            if ui_rgba.is_some() {
+                stats.hud_draws += 1;
+                timing.hud_secs += lap.lap();
+            }
             let overlay = ui_rgba.as_deref().filter(|_| renderer.config.debug_view == DebugView::None);
             let mut scene =
                 frame_scene(sess, &meshes, &sprites, &dyn_lights, overlay, frame_i == 0 || level_changed, i);
@@ -1525,18 +1590,27 @@ where
                 scene.hud = None;
             }
             renderer.render_frame_in_rect(&ctx.device, &ctx.queue, &mut enc, &target_view, rect.as_array(), &scene);
+            timing.encode_secs += lap.lap();
         }
         ctx.queue.submit([enc.finish()]);
         stats.frames += 1;
+        // Wait for the GPU so the frame time includes its work.
+        if let Err(e) = ctx.device.poll(wgpu::PollType::wait_indefinitely())
+            && wait_error.is_none()
+        {
+            wait_error = Some(format!("waiting for the GPU failed: {e}"));
+        }
+        timing.gpu_wait_secs = lap.lap();
+        for (renderer, _) in &mut views {
+            timing.gpu_passes.extend(renderer.wait_gpu_pass_ms(&ctx.device));
+        }
+        timing.render_size = views[0].0.render_size();
+        stats.frame_timings.push(timing);
         if !last {
-            // Wait for the GPU so the frame time includes its work (the last frame waits in
-            // the read-back below).
-            if let Err(e) = ctx.device.poll(wgpu::PollType::wait_indefinitely())
-                && wait_error.is_none()
-            {
-                wait_error = Some(format!("waiting for the GPU failed: {e}"));
-            }
-            stats.frame_secs.push(frame_start.elapsed().as_secs_f32());
+            // The last frame's time is taken after the read-back below.
+            let wall_secs = frame_start.elapsed().as_secs_f32();
+            stats.frame_secs.push(wall_secs);
+            clock.end_frame(wall_secs);
             frame_start = Instant::now();
         }
     });
@@ -1544,8 +1618,12 @@ where
         return Err(e);
     }
     stats.last_render_size = views[0].0.render_size();
+    let readback_start = Instant::now();
     let rgba = read_back_rgba8(&ctx.device, &ctx.queue, &target, out_w, out_h)?;
     stats.readbacks += 1;
+    if let Some(timing) = stats.frame_timings.last_mut() {
+        timing.readback_secs = readback_start.elapsed().as_secs_f32();
+    }
     stats.frame_secs.push(frame_start.elapsed().as_secs_f32());
 
     if let Some(parent) = path.parent()
@@ -1568,6 +1646,7 @@ where
         views[0].0.active_upscaler().as_str(),
         path.display()
     );
+    println!("{}", stats.timing_report());
     Ok(stats)
 }
 
