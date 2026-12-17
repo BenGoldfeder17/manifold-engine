@@ -98,6 +98,7 @@ pub use gltf_mesh::{
     load_gltf_path_with_report, split_mesh_asset,
 };
 pub use gltf_mesh::{MAX_SKIN_INFLUENCES, MeshSkin, PartSkin, PartSurface, Skin};
+pub use gltf_mesh::{MeshBounds, MeshBuilder};
 pub use materials::{
     MaterialAssetDef, PbrTextureMaps, bake_material_swatch_rgba, bake_pbr_texture_maps, builtin_material_defs,
     cell_proc_metallic_wgsl, materials_wgsl,

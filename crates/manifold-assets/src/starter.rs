@@ -1250,6 +1250,11 @@ impl AssetRegistry {
             let idx = self.add_mesh(chunks.into_iter().next().unwrap(), replace)?;
             return Ok(vec![idx]);
         }
+        // Every chunk is checked before the first one is added (chunks that share chunk 0's
+        // layers do not go through `add_mesh`).
+        for c in &chunks {
+            c.validate()?;
+        }
 
         if !replace {
             if self.mesh_groups.contains_key(&group_id) || self.mesh_lookup.contains_key(&group_id) {
@@ -1447,13 +1452,21 @@ impl AssetRegistry {
     ///
     /// Errors: the id exists and `replace` is false; the texture layers would exceed
     /// [`MAX_MESH_TEXTURE_LAYERS`]; a layer has the wrong size; a triangle names a layer that
-    /// does not exist; more than 65 535 meshes. Layers of a replaced mesh stay in the arrays
-    /// (unused).
+    /// does not exist; more than 65 535 meshes; a non-finite vertex position, node transform,
+    /// clip key, skin value or normalisation ([`MeshAsset::validate`]; the error names the mesh
+    /// and the part and vertex, node or clip). An error leaves the registry as it was. Layers of
+    /// a replaced mesh stay in the arrays (unused).
+    ///
+    /// A mesh whose clips were changed by hand after it was finished
+    /// ([`MeshAsset::needs_refresh`]) is added with its rest BVH rebuilt for its current clips and
+    /// a warning in [`AssetRegistry::warnings`]; its size and grounding stay as they were (call
+    /// [`MeshAsset::refresh`], or add clips with [`MeshAsset::add_animation`], to measure again).
     pub fn add_mesh(&mut self, mut mesh: MeshAsset, replace: bool) -> Result<u16, String> {
         let existing = self.mesh_lookup.get(&mesh.id).copied();
         if existing.is_some() && !replace {
             return Err(format!("a mesh called '{}' already exists", mesh.id));
         }
+        mesh.validate()?;
         if existing.is_none() && self.meshes.len() >= u16::MAX as usize {
             return Err("the registry holds the maximum of 65535 meshes".into());
         }
@@ -1681,8 +1694,16 @@ impl AssetRegistry {
         if pushed_materials {
             self.mesh_materials_revision += 1;
         }
-        if has_own_layers || assigned_ids {
-            // The cached rest pose holds absolute layers and material ids: rebuild it.
+        let stale_clips = mesh.needs_refresh();
+        if stale_clips {
+            self.warn(format!(
+                "mesh '{}': its animation clips or skin changed after it was finished; the rest BVH was rebuilt for them, but the size and grounding still come from the old ones (use MeshAsset::add_animation, or call MeshAsset::refresh() after editing)",
+                mesh.id
+            ));
+        }
+        if has_own_layers || assigned_ids || stale_clips {
+            // The cached rest pose holds absolute layers and material ids (and the pose of the
+            // clips the mesh was finished with): rebuild it.
             mesh.rest_bvh = mesh.compute_rest_bvh();
         }
         if replace {

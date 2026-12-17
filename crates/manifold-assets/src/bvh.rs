@@ -180,7 +180,7 @@ pub const MAX_MESH_TRIS: usize = 1 << 19;
 /// Most triangles one frame can hold: BVH leaves address triangles with 24 bits.
 pub const MAX_FRAME_TRIS: usize = 1 << 24;
 
-const AABB_PAD: f32 = 1.0e-5;
+pub(crate) const AABB_PAD: f32 = 1.0e-5;
 const RAY_T_MIN: f32 = 1.0e-5;
 
 /// 32-byte stackless pre-order BVH node (`miss_skip` rope eliminates GPU thread-local traversal stacks).

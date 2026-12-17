@@ -2569,7 +2569,13 @@ fn split_mesh_with_bounds(
             import: chunk_import,
             rest_bvh: BuiltBvh::empty(),
             skin,
+            sizing_bounds: asset.sizing_bounds,
+            sized_stamp: asset.sized_stamp,
         };
+        if !asset.needs_refresh() {
+            // A chunk may hold only rigid parts of a skinned mesh: it is sized like its source.
+            chunk.sized_stamp = chunk.sizing_stamp();
+        }
         chunk.rest_bvh = chunk.compute_rest_bvh();
         out.push(chunk);
     }
