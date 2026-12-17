@@ -19,6 +19,10 @@
 //!   the kit's reference decoder.
 //! - **Colour & ORM**: base-colour and emissive images are sRGB; normal, ORM, and height images are
 //!   linear. Material factors are linear. ORM packs R = occlusion, G = roughness, B = metallic.
+//!   Occlusion lives in ORM only and is never multiplied into the base colour: the renderer
+//!   applies ORM.r, so a baker that also darkened the albedo would count every crevice twice.
+//! - **Loading**: [`crate::PbrSet::load_dir`] / [`crate::PbrSet::load_kit_surface`] read a surface set
+//!   back, and [`crate::decode_image_rgba8`] / [`crate::decode_png_gray16`] decode single maps.
 //! - **Determinism**: identical options on the same machine produce byte-identical files using
 //!   [`group_rng`] (`manifold_core::Rng`) and deterministic iteration (`BTreeMap`/`BTreeSet`).
 //!   Cross-OS byte identity is not promised because `f32` transcendental functions use host `libm`.

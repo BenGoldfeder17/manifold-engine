@@ -1,4 +1,23 @@
-//! Deterministic seeded value noise, fBm (3-D and periodic 2-D), and orthonormal tangent bases.
+//! Deterministic seeded noise and filters for procedural maps, plus orthonormal tangent bases.
+//!
+//! - Value noise: [`value_noise3`], [`value_noise2_periodic`], [`value_noise2_periodic_xy`].
+//! - Gradient (Perlin) noise: [`gradient_noise3`], [`gradient_noise2_periodic_xy`].
+//! - Cellular (Worley) noise: [`worley3`], [`worley2_periodic`] (nearest and second-nearest
+//!   distance and a per-cell id, see [`Worley`]).
+//! - fBm: [`fbm3`], [`fbm2_periodic`] (one period, lacunarity 2), [`fbm2_periodic_xy`] and
+//!   [`fbm2_gradient_periodic_xy`] (a period per axis, any whole lacunarity).
+//! - Blur: [`box_blur_wrap`] (square, wrapping), [`box_blur`] (rectangular, [`BlurEdge`]).
+//!
+//! Every `*_periodic*` function tiles over `u, v in [0, 1)`. The functions use only `+`, `*`,
+//! `floor`, `sqrt` and integer hashes, so equal inputs give equal outputs on one machine.
+
+mod blur;
+mod cellular;
+mod gradient;
+
+pub use blur::{BlurEdge, box_blur};
+pub use cellular::{Worley, worley2_periodic, worley3};
+pub use gradient::{fbm2_gradient_periodic_xy, fbm2_periodic_xy, gradient_noise2_periodic_xy, gradient_noise3};
 
 use crate::math::{cross3, normalize3};
 use manifold_core::rng::{hash2, hash3};

@@ -16,6 +16,7 @@
 //!   20 sky presets, 10 multi-genre playable levels, and the `bake_starter_content` Starter Content
 //!   Pack generator (`starter` + `starter_ext` + `starter_mega`).
 //! - The Universal Asset Forge (`forge`) and the shared catalog readers/writers (`catalog_io`).
+//! - Public PNG / JPEG decoders and `PbrSet`, the shared albedo / normal / ORM / height set type (`pbr_set`).
 //! - The generated realism calibration kit (`realism_kit`: glTF writer, calibration meshes, reference maps, `kit.toml`).
 
 #![forbid(unsafe_code)]
@@ -35,9 +36,13 @@ pub mod mesh_catalog;
 pub mod mesh_catalog_ext;
 pub mod mesh_catalog_mega;
 pub mod mesh_material;
+mod mesh_material_slots;
 pub mod mesh_texture;
 pub mod opacity_micromap;
+pub mod pbr_set;
 pub mod realism_kit;
+mod recipe_anim;
+mod recipe_check;
 pub mod starter;
 pub mod starter_ext;
 pub mod starter_mega;
@@ -79,6 +84,7 @@ pub use forge::{
     mesh_recipe_from_template, music_recipe_from_mood, parse_color, resolve_override_slot, sanitize_slug,
     sfx_recipe_from_preset, sobel_normal_from_heights, studio_preview_blueprint,
 };
+pub use forge::{MESH_INTERPOLATIONS, MeshClipRecipe, MeshTrackRecipe};
 pub use forge::{MeshImportResult, import_mesh_file_with_options, import_mesh_file_with_report};
 pub use frame_cache::{
     CACHE_KEEP_BUILDS, DEFAULT_MESH_POOL_BUDGET_TRIS, FrameBuildStats, MAX_POSE_THREADS, POSE_PARALLEL_MIN_TRIS,
@@ -98,6 +104,7 @@ pub use gltf_mesh::{
     load_gltf_path_with_report, split_mesh_asset,
 };
 pub use gltf_mesh::{MAX_SKIN_INFLUENCES, MeshSkin, PartSkin, PartSurface, Skin};
+pub use gltf_mesh::{MeshBounds, MeshBuilder};
 pub use materials::{
     MaterialAssetDef, PbrTextureMaps, bake_material_swatch_rgba, bake_pbr_texture_maps, builtin_material_defs,
     cell_proc_metallic_wgsl, materials_wgsl,
@@ -118,7 +125,9 @@ pub use mesh_texture::{
     HUGE_MESH_TEX_BYTES, HUGE_MESH_TEX_SIZE, MeshTexClass, is_huge_layer, mesh_tex_class, mesh_tex_index,
     reduce_layer_of_kind,
 };
+pub use mesh_texture::{MESH_TEX_SHARED_BIT, is_shared_layer, shared_layer, shared_layer_index};
 pub use opacity_micromap::pack_opacity_micromap;
+pub use pbr_set::{HeightMap, PbrSet, decode_image_rgba8, decode_png_gray16, load_image_rgba8};
 pub use starter::LARGE_MESH_TEXTURE_LAYERS;
 pub use starter::{
     AssetManifest, AssetRegistry, BASELINE_TEXTURE_LAYERS, BakedAssetSummary, CustomSlotMeta, EnvironmentPreset,

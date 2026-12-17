@@ -111,6 +111,34 @@ pub const fn is_huge_layer(word: u32) -> bool {
     matches!(mesh_tex_class(word), Some(MeshTexClass::Huge))
 }
 
+/// Flag in a mesh-local layer word ([`crate::gltf_mesh::StaticTri::tex_layer`], the layer fields of
+/// [`crate::MeshMaterial`]): the word names a layer of the registry's array as it is (a shared
+/// layer), not a layer of the mesh's own list, so `AssetRegistry::add_mesh` adds no base to it.
+/// CPU only: [`crate::MeshAsset::absolute_layer`] removes it, and no word that reaches the GPU
+/// (`GpuMeshTri::tex_layer`, `GpuMeshMaterial::layers`) carries it. Set it with [`shared_layer`].
+pub const MESH_TEX_SHARED_BIT: u32 = 0x2000_0000;
+
+/// Mark a registry layer word (as `AssetRegistry::add_texture_layer_of_kind`,
+/// `add_large_texture_layer_of_kind` and `add_huge_texture_layer_of_kind` return it) as shared, so
+/// a mesh can name it next to layers of its own. [`crate::bvh::NO_MESH_TEX`] and reserved words
+/// are returned unchanged.
+pub const fn shared_layer(word: u32) -> u32 {
+    match mesh_tex_class(word) {
+        Some(_) => word | MESH_TEX_SHARED_BIT,
+        None => word,
+    }
+}
+
+/// `true` when `word` is a mesh-local layer word marked with [`shared_layer`].
+pub const fn is_shared_layer(word: u32) -> bool {
+    mesh_tex_class(word).is_some() && word & MESH_TEX_SHARED_BIT != 0
+}
+
+/// Registry layer index of a word marked with [`shared_layer`] (its index without the flag).
+pub const fn shared_layer_index(word: u32) -> u32 {
+    word & MESH_TEX_INDEX_MASK & !MESH_TEX_SHARED_BIT
+}
+
 /// What a mesh texture layer holds, which decides how it is filtered into mips and reduced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MeshLayerKind {
@@ -121,6 +149,15 @@ pub enum MeshLayerKind {
     Normal,
     /// Linear data averaged as stored (ORM: r occlusion, g roughness, b metallic).
     Data,
+}
+
+impl MeshLayerKind {
+    /// Base-colour maps are [`MeshLayerKind::Colour`] layers.
+    pub const BASE_COLOUR: Self = Self::Colour;
+    /// Emissive maps are sRGB colour, so they are [`MeshLayerKind::Colour`] layers too.
+    pub const EMISSIVE: Self = Self::Colour;
+    /// Occlusion / roughness / metallic maps are [`MeshLayerKind::Data`] layers.
+    pub const ORM: Self = Self::Data;
 }
 
 /// Number of mip levels of a square layer of side `size` (down to 1x1).

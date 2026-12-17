@@ -44,12 +44,28 @@ pub fn encode_png_gray16(width: u32, height: u32, values: &[u16]) -> Result<Vec<
 
 /// Tangent-space normal map (RGBA8, `a = 255`, OpenGL "green up") of a height field in metres on a
 /// `width x height` grid of `texel_m`-metre texels using central differences (`wrap = true` wraps
-/// borders for seamless tiling; `wrap = false` clamps borders).
+/// borders for seamless tiling; `wrap = false` clamps borders). Texels are square; see
+/// [`height_to_normal_map_xy`] for a map that covers a non-square area.
 pub fn height_to_normal_map(h: &[f32], width: u32, height: u32, texel_m: f32, wrap: bool) -> Vec<u8> {
+    height_to_normal_map_xy(h, width, height, texel_m, texel_m, wrap)
+}
+
+/// [`height_to_normal_map`] for texels that are `texel_u_m` metres wide and `texel_v_m` metres
+/// tall, e.g. a `1024 x 1024` map laid over a `2 m x 0.5 m` plank (`texel_u_m = 2.0 / 1024.0`,
+/// `texel_v_m = 0.5 / 1024.0`). Equal sizes give the same bytes as `height_to_normal_map`.
+pub fn height_to_normal_map_xy(
+    h: &[f32],
+    width: u32,
+    height: u32,
+    texel_u_m: f32,
+    texel_v_m: f32,
+    wrap: bool,
+) -> Vec<u8> {
     let w = width as usize;
     let ht = height as usize;
     assert_eq!(h.len(), w * ht, "height field length mismatch");
-    let inv_2dx = 1.0 / (2.0 * texel_m.max(1.0e-9));
+    let inv_2du = 1.0 / (2.0 * texel_u_m.max(1.0e-9));
+    let inv_2dv = 1.0 / (2.0 * texel_v_m.max(1.0e-9));
     let sample = |r: isize, c: isize| -> f32 {
         let rr = if wrap { r.rem_euclid(ht as isize) as usize } else { r.clamp(0, ht as isize - 1) as usize };
         let cc = if wrap { c.rem_euclid(w as isize) as usize } else { c.clamp(0, w as isize - 1) as usize };
@@ -60,8 +76,8 @@ pub fn height_to_normal_map(h: &[f32], width: u32, height: u32, texel_m: f32, wr
         let ri = r as isize;
         for c in 0..w {
             let ci = c as isize;
-            let dh_dright = (sample(ri, ci + 1) - sample(ri, ci - 1)) * inv_2dx;
-            let dh_dup = (sample(ri - 1, ci) - sample(ri + 1, ci)) * inv_2dx;
+            let dh_dright = (sample(ri, ci + 1) - sample(ri, ci - 1)) * inv_2du;
+            let dh_dup = (sample(ri - 1, ci) - sample(ri + 1, ci)) * inv_2dv;
             let n = normalize3([-dh_dright, -dh_dup, 1.0]);
             let o = (r * w + c) * 4;
             out[o] = ((n[0] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;

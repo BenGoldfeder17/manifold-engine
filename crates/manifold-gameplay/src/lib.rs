@@ -776,7 +776,9 @@ pub struct ExtraMesh {
     /// through it (foliage cards, small clutter); camera, reflection and GI rays still see it.
     pub casts_shadow: bool,
     /// Which rays see this mesh (default [`manifold_assets::bvh::RayMask::ALL`]). `casts_shadow:
-    /// false` and `ray_mask.shadow: false` both disable shadows.
+    /// false` and `ray_mask.shadow: false` both disable shadows. `secondary: false`
+    /// (`RayMask::NO_SECONDARY`) hides it from reflection, GI and probe rays; `primary: false`
+    /// leaves a shadow-only proxy; a mask with every ray off draws nothing.
     pub ray_mask: manifold_assets::bvh::RayMask,
     /// Uniform scale (default 1.0).
     pub scale: f32,
@@ -791,6 +793,14 @@ pub struct ExtraMesh {
     /// Split-screen views that draw it (default every view).
     pub view_visibility: ViewVisibility,
     /// Persistent entity key for per-object motion vectors (`0` = untracked/static, default).
+    ///
+    /// Give each moving entry its own non-zero key, the same every frame and unique among the
+    /// frame's entries. The engine assigns no keys itself (actors, NPCs and avatars are untracked),
+    /// so only a game's own keys can clash. Two
+    /// entries with one key are told apart only by mesh and, for the same mesh in one cell, by the
+    /// nearest previous position, and animated copies of one mesh under one key share one previous
+    /// shape: a clash gives wrong motion vectors (smearing), never a crash. A keyed animated entry
+    /// gets a posed copy of its own instead of sharing one with entries at the same clip and time.
     pub motion_key: u64,
 }
 
