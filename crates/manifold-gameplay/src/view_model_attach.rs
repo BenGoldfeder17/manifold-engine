@@ -94,7 +94,10 @@ impl GameSession {
             if !a.alive || a.view_model.is_some() || self.warned_view_model_parents.contains(&a.id) {
                 continue;
             }
-            let why = match self.actors.iter().find(|p| p.id == at.parent) {
+            // The parent `view_model_mount` draws with: a live actor with that id first (a dead
+            // one may share it, e.g. a tool respawned under its old id), else any.
+            let live = self.actors.iter().find(|p| p.id == at.parent && p.alive);
+            let why = match live.or_else(|| self.actors.iter().find(|p| p.id == at.parent)) {
                 None => "is not in the session",
                 Some(p) if !p.alive => "is not alive",
                 Some(p) if p.view_model.is_none() && p.view_model_parent.is_some() => {

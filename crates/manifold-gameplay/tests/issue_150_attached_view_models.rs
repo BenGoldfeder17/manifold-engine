@@ -223,3 +223,23 @@ fn an_arm_without_a_usable_parent_is_not_drawn_and_is_reported_once() {
     // None of them ever shows up as world geometry either.
     assert!(s.build_visual_entities().0.instances.is_empty());
 }
+
+#[test]
+fn a_live_parent_wins_over_a_dead_one_with_the_same_id() {
+    // A tool that broke and was respawned under its old id: the dead copy stays in the list
+    // ahead of the live one. The arm follows the live tool and nothing is reported.
+    let mut s = session();
+    let mount = ViewModelMount { yaw: 0.3, ..ViewModelMount::default() };
+    s.spawn_actor(Actor { view_model: Some(mount), alive: false, ..actor("axe", "test_tool") });
+    let live = ViewModelMount { pitch: -0.4, ..mount };
+    s.spawn_actor(Actor { view_model: Some(live), ..actor("axe", "test_tool") });
+    let attach = ViewModelAttach::new("axe", [0.1, 0.0, -0.02]);
+    s.spawn_actor(Actor { view_model_parent: Some(attach.clone()), ..actor("arm", "test_arm") });
+    for _ in 0..2 {
+        s.step(&PlayerInput::default(), DT);
+    }
+    let arm = s.actors.iter().find(|a| a.id == "arm").expect("the arm");
+    assert_eq!(s.view_model_mount(arm), Some(live.attached(attach.offset, 0.0, 0.0, 0.0)));
+    assert_eq!(view_model_count(&s.build_visual_entities().0), 2, "the live tool and its arm");
+    assert!(s.setup_warnings.iter().all(|w| !w.contains("view-model parent")), "{:?}", s.setup_warnings);
+}
