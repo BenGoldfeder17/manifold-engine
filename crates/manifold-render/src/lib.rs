@@ -167,6 +167,28 @@ pub fn cap_render_size(size: (u32, u32), max_height: u32) -> (u32, u32) {
     ((scaled as u32).clamp(1, w), max_height)
 }
 
+/// Width (in cells) of what one traced pixel covers at `distance` cells along the view axis, for a
+/// camera with vertical field of view `fov_y` (radians) traced at `render_height` pixels (the
+/// traced height, before upscaling: `Renderer::render_size().1`). It is the expression the shaders
+/// use for texture and grain footprints: `distance * 2 * tan(fov_y / 2) / render_height`. Returns
+/// 0 for a non-finite or negative distance, a field of view outside `0..PI` or a zero height.
+///
+/// Use it to keep thin geometry visible: a part narrower than about one footprint (a wire of
+/// radius below half of it) is hit by some pixels' rays and missed by others and breaks into dots,
+/// so clamp `PartBuilder::add_wire`'s radius to `0.5 * pixel_footprint(..)` at the farthest
+/// distance the wire should read as a line. At the default `Quality` preset in a 1920x1080 window
+/// (720 traced rows) with a 60-degree view, a pixel is 0.0016 cells (3.2 mm) wide per cell (2 m)
+/// of distance: about 8 mm at 5 m, so a 4 mm wire is thinner than a pixel beyond about 2.5 m.
+pub fn pixel_footprint(distance: f32, fov_y: f32, render_height: u32) -> f32 {
+    if !(distance.is_finite() && distance >= 0.0)
+        || !(fov_y.is_finite() && fov_y > 0.0 && fov_y < std::f32::consts::PI)
+        || render_height == 0
+    {
+        return 0.0;
+    }
+    distance * 2.0 * (fov_y * 0.5).tan() / render_height as f32
+}
+
 /// Total G-buffer MRT bytes/sample (`Rgba32Float` 16B + `Rg32Uint` 8B + `Rgba16Float` 8B = 32B).
 pub const GBUFFER_BYTES_PER_SAMPLE: u32 = 32;
 
