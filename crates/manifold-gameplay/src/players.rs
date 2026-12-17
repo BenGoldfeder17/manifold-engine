@@ -36,10 +36,16 @@ pub(crate) fn slot<'a>(
 /// (nothing else changes, the health is left as it is). With guests: the player goes down
 /// (health 0, [`GameEvent::PlayerDown`]); when nobody is left standing the game is over and
 /// [`GameEvent::PlayerCaught`] names `by`. Does nothing unless the game is `Playing`.
+///
+/// With `death_ends_game` off ([`GameSession::death_ends_game`]) the status is never changed
+/// and every session, single player included, takes the second path: the player goes down
+/// ([`GameEvent::PlayerDown`]), and [`GameEvent::PlayerCaught`] follows when nobody is left
+/// standing. A player that is already down is left alone, so each death is reported once.
 pub(crate) fn knock_down(
     player: &mut CharacterController,
     guests: &mut [CharacterController],
     status: &mut GameStatus,
+    death_ends_game: bool,
     i: usize,
     by: String,
     events: &mut Vec<GameEvent>,
@@ -47,7 +53,7 @@ pub(crate) fn knock_down(
     if *status != GameStatus::Playing {
         return;
     }
-    if guests.is_empty() {
+    if guests.is_empty() && death_ends_game {
         *status = GameStatus::GameOver;
         events.push(GameEvent::PlayerCaught { by_actor_id: by });
         return;
@@ -63,7 +69,9 @@ pub(crate) fn knock_down(
     p.health = 0.0;
     events.push(GameEvent::PlayerDown { player: i });
     if player.down && guests.iter().all(|g| g.down) {
-        *status = GameStatus::GameOver;
+        if death_ends_game {
+            *status = GameStatus::GameOver;
+        }
         events.push(GameEvent::PlayerCaught { by_actor_id: by });
     }
 }
@@ -115,7 +123,10 @@ pub(crate) struct ThreatTarget<'a> {
 pub(crate) type GuestMaps = Vec<Option<(Vec<u32>, Vec<Unfolded>)>>;
 
 /// Every standing player as a [`ThreatTarget`], in player order. Player 0 uses `maps0` (the
-/// maps the step computes anyway). When nobody is standing, player 0 is the only target.
+/// maps the step computes anyway). When nobody is standing, player 0 is the only target; if it is
+/// down (possible only while the session keeps `Playing` after the last death,
+/// [`GameSession::death_ends_game`] off), it comes without maps and without noise, so nothing
+/// sees, hears, hunts or shoots at it.
 pub(crate) fn threat_targets<'a>(
     player: &CharacterController,
     guests: &[CharacterController],
@@ -124,8 +135,11 @@ pub(crate) fn threat_targets<'a>(
     guest_maps: &'a GuestMaps,
 ) -> Vec<ThreatTarget<'a>> {
     let noise = |i: usize| noises.get(i).copied().unwrap_or(0.0);
-    let first =
-        ThreatTarget { player: 0, pose: player.pose, z: player.phys.z, noise: noise(0), dist: maps0.0, sight: maps0.1 };
+    let first = if player.down {
+        ThreatTarget { player: 0, pose: player.pose, z: player.phys.z, noise: 0.0, dist: &[], sight: &[] }
+    } else {
+        ThreatTarget { player: 0, pose: player.pose, z: player.phys.z, noise: noise(0), dist: maps0.0, sight: maps0.1 }
+    };
     let mut out = Vec::with_capacity(1 + guests.len());
     let player0_standing = !player.down;
     for (gi, g) in guests.iter().enumerate() {
@@ -333,9 +347,11 @@ impl GameSession {
     /// actors and extra meshes shown only in or hidden only from its view become visible in every
     /// view ([`ViewVisibility::All`]), NPCs that followed it follow player 0, its game camera
     /// ([`GameSession::set_camera_override`]) is dropped, and its
-    /// [`hud_custom_per_player`](GameSession::hud_custom_per_player) entry is removed (later
-    /// entries move down). If every remaining player is down while `Playing`, the session
-    /// transitions to [`GameStatus::GameOver`].
+    /// [`hud_custom_per_player`](GameSession::hud_custom_per_player) entry and its game prompt
+    /// ([`GameSession::set_interact_prompt`]) are removed (later entries move down). If every
+    /// remaining player is down while `Playing`, the session transitions to
+    /// [`GameStatus::GameOver`] (unless [`GameSession::death_ends_game`] is off: then the status
+    /// stays `Playing`).
     pub fn remove_guest(&mut self, i: usize) -> Option<CharacterController> {
         if i == 0 || i > self.guests.len() {
             return None;
@@ -346,6 +362,9 @@ impl GameSession {
         }
         if i < self.hud_custom_per_player.len() {
             self.hud_custom_per_player.remove(i);
+        }
+        if i < self.interact_prompt_overrides.len() {
+            self.interact_prompt_overrides.remove(i);
         }
         if self.dialogue_player == i {
             self.dismiss_dialogue();
@@ -407,9 +426,11 @@ impl GameSession {
         self.warned_player_values =
             self.warned_player_values.iter().filter_map(|&(p, s, f)| shift_idx(p).map(|p| (p, s, f))).collect();
         if self.status == GameStatus::Playing && self.player.down && self.guests.iter().all(|g| g.down) {
-            self.status = GameStatus::GameOver;
-            self.hud.status = GameStatus::GameOver;
-            self.post.snow = 0.85;
+            if self.death_ends_game {
+                self.status = GameStatus::GameOver;
+                self.hud.status = GameStatus::GameOver;
+                self.post.snow = 0.85;
+            }
             self.close_dialogue_of_down_owner();
             self.note_audio_events(&[GameEvent::PlayerCaught { by_actor_id: "environment".into() }]);
         }
@@ -591,7 +612,9 @@ impl GameSession {
     }
 
     /// Stand a downed player up again with `health` (at least 1, at most its maximum).
-    /// Returns `false` when the player is not down or does not exist.
+    /// Returns `false` when the player is not down or does not exist. With
+    /// [`GameSession::death_ends_game`] off this is the game's respawn call (move the player
+    /// first by writing its `pose` and `phys.z`).
     pub fn revive_player(&mut self, i: usize, health: f32) -> bool {
         if !self.is_player_down(i) {
             return false;
@@ -744,15 +767,61 @@ impl GameSession {
                     key_hint: "E".into(),
                     label,
                     subtitle: actor.tag.clone().unwrap_or_default().to_ascii_uppercase(),
-                    accent: [252, 212, 92],
+                    accent: UiInteractPrompt::DEFAULT_ACCENT,
                 })
             }
         }
     }
 
+    /// Show the game's own interaction prompt in player `player`'s HUD (`Some`), or go back to
+    /// the engine's prompt (`None`). For things the engine does not know as interactable actors
+    /// or NPCs (resources drawn with `extra_meshes`, a game's own doors): the game runs its own
+    /// reach or gaze test, sets the prompt while a target is in reach and clears it when none is.
+    /// While set it replaces the engine's prompt for that player and it stays until cleared (the
+    /// step does not touch it); `nearby_prompt` / `guest_prompts` still hold the engine's own
+    /// result. Setting the same prompt every frame costs nothing extra; the HUD redraws only when
+    /// the prompt changes. The HUD switch `hud.panels.interact_prompt` hides it like the engine's.
+    /// The interact key is not routed: read `PlayerInput::interact` / `interact_held` in
+    /// `before_step`. Returns `false` (and changes nothing) for a player that does not exist.
+    pub fn set_interact_prompt(&mut self, player: usize, prompt: Option<UiInteractPrompt>) -> bool {
+        if player >= self.player_count() {
+            return false;
+        }
+        if self.interact_prompt_overrides.len() <= player {
+            if prompt.is_none() {
+                return true;
+            }
+            self.interact_prompt_overrides.resize(player + 1, None);
+        }
+        self.interact_prompt_overrides[player] = prompt;
+        true
+    }
+
+    /// The interaction prompt player `player`'s HUD shows: the game's
+    /// ([`GameSession::set_interact_prompt`]) when set, else the engine's (`nearby_prompt` for
+    /// player 0, `guest_prompts[player - 1]` for a guest). `None` when there is neither, or no
+    /// such player.
+    pub fn interact_prompt(&self, player: usize) -> Option<&UiInteractPrompt> {
+        if player >= self.player_count() {
+            return None;
+        }
+        if let Some(Some(own)) = self.interact_prompt_overrides.get(player) {
+            return Some(own);
+        }
+        if player == 0 { self.nearby_prompt.as_ref() } else { self.guest_prompts.get(player - 1)?.as_ref() }
+    }
+
     /// The guests' share of an explosion (player 0's is in `trigger_explosion_owned`): the same
     /// impulse and `player_damage * falloff` for every standing guest in range.
-    pub(crate) fn blast_guests(&mut self, cell: CellId, pos: [f32; 3], radius: f32, force: f32, player_damage: f32) {
+    pub(crate) fn blast_guests(
+        &mut self,
+        cell: CellId,
+        pos: [f32; 3],
+        radius: f32,
+        force: f32,
+        player_damage: f32,
+        events: &mut Vec<GameEvent>,
+    ) {
         for gi in 0..self.guests.len() {
             let g = &self.guests[gi];
             if g.down {
@@ -770,7 +839,9 @@ impl GameSession {
                 g.phys.grounded = false;
             }
             let dmg = player_damage.max(0.0) * h.falloff;
-            g.health = (g.health - dmg).max(0.0);
+            // During a guest's own turn its slot holds player 0 (the guest is in `player`).
+            let who = if gi + 1 == self.acting_player { 0 } else { gi + 1 };
+            self.hurt_player(who, dmg, "explosion", Some((cell, [pos[0], pos[1]])), events);
         }
     }
 
@@ -812,6 +883,8 @@ impl GameSession {
         g.comfort_bob_scale = p0.comfort_bob_scale;
         g.max_health = p0.max_health;
         g.health = p0.max_health;
+        g.battery_drain = p0.battery_drain;
+        g.battery_drains = p0.battery_drains;
         g.phys.gravity = p0.phys.gravity;
         g.phys.jump_speed = p0.phys.jump_speed;
         g.phys.air_control = p0.phys.air_control;

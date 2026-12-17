@@ -25,6 +25,7 @@ pub mod character;
 pub mod constraints;
 pub mod fields;
 pub mod materials;
+pub mod npc_bodies;
 pub mod query;
 pub mod rigid;
 
@@ -35,6 +36,7 @@ pub use character::{
 pub use constraints::{ConstraintId, PhysicsConstraint, solve_constraints};
 pub use fields::{FieldSample, ForceField, sample_fields_at};
 pub use materials::{PhysicsMaterial, surface_physics};
+pub use npc_bodies::{NpcBlockers, NpcSeparation};
 pub use query::{BodyIndex, BodyOverlap, OverlapQuery, box_box_contact_xy};
 pub use rigid::DEFAULT_SPLASH_DAMAGE;
 pub use rigid::{

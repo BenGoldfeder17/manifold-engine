@@ -121,8 +121,10 @@ assets/audio/ambience/hvac_loop.wav
   portals) or a game `event` (with an optional `id`), and set a `state` (with `priority`), fire a
   `stinger` / `exit_stinger`, set a parameter (`set_param`, `value`) or drive one by closeness
   (`proximity_param`: 1 at the target, 0 at the radius). Event names are the snake_case game
-  events (`manifold_audio::GAME_EVENT_SOUND_NAMES`, e.g. `player_caught`, `npc_defeated`, and
-  `player_down` with `id` = the local player's index). An empty target or `id` is an error, and
+  events (`manifold_audio::GAME_EVENT_SOUND_NAMES`, e.g. `player_caught`, `npc_defeated`,
+  `player_down` with `id` = the local player's index, and `player_damaged` with `id` = the
+  damage's source: `npc:<id>`, a turret's id, `explosion`, `fall`, `rule` or the text a game
+  passed to `damage_player`). An empty target or `id` is an error, and
   `near_npc_role` must be an NPC role name (`villager`, `quest_giver`, `merchant`, `guard`,
   `companion`, `scholar`, `hostile`, `patrol`); `manifold audio validate` warns about a binding
   whose NPC id, role, faction, actor id or tag no level contains (the game may spawn one at run
@@ -234,7 +236,7 @@ transitions `* -> chase` (immediate, 0.75 s) and `chase -> *` (immediate, 1.40 s
 
 `[events.<engine sound>]` re-skins a sound the engine plays: a hard-coded engine slug, any catalog
 clip slug, a sound-cue name, `footstep` / `footstep.<material>`, or a game event by its snake_case
-name (`npc_defeated`, `weapon_fired`, `explosion`, `player_down`, ...;
+name (`npc_defeated`, `weapon_fired`, `explosion`, `player_down`, `player_damaged`, ...;
 `manifold_audio::GAME_EVENT_SOUND_NAMES` lists them). `[sounds.<any name>]` defines sounds of your
 own. An entry has `clips` (one or more), `choose` (`random`, `round_robin`, `shuffle` = random
 without immediate repeats), gain and pitch with variance, `min_gap` (seconds between retriggers,

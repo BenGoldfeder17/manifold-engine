@@ -228,6 +228,11 @@ pub struct RigidBody {
     /// (see [`PhysicsWorld::separate_player_from_bodies`]). Pickups clear it.
     #[serde(default = "default_true")]
     pub blocks_player: bool,
+    /// When `true`, NPCs cannot walk through this body
+    /// (see [`PhysicsWorld::separate_npc_from_bodies`]). Default `false`: NPCs move against cell
+    /// geometry only, as they always did. Set it on walls and barricades NPCs must stop at.
+    #[serde(default)]
+    pub blocks_npcs: bool,
 }
 
 fn default_true() -> bool {
@@ -285,6 +290,7 @@ impl RigidBody {
             lifetime: None,
             in_water: false,
             blocks_player: true,
+            blocks_npcs: false,
         }
     }
 
@@ -314,6 +320,7 @@ impl RigidBody {
             lifetime: None,
             in_water: false,
             blocks_player: true,
+            blocks_npcs: false,
         }
     }
 
@@ -344,6 +351,7 @@ impl RigidBody {
             lifetime: Some(lifetime.max(0.5)),
             in_water: false,
             blocks_player: true,
+            blocks_npcs: false,
         }
     }
 
