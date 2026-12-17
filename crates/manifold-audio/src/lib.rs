@@ -1721,10 +1721,21 @@ impl AudioEngine {
         });
     }
 
+    /// Set the gain of the synthesized luminaire hum (60 / 120 / 240 Hz on the ambience bus):
+    /// `0.0` is off, and a value that is not finite counts as off; the gain is limited to
+    /// `0..=0.2`. The window app calls this every frame with the session's
+    /// `GameSession::ambient_hum_gain`, so a game picks the hum with `session.audio.ambient_hum`.
+    pub fn set_ambient_hum(&self, gain: f32) {
+        let gain = if gain.is_finite() { gain.clamp(0.0, 0.2) } else { 0.0 };
+        self.with_center(|ac| ac.ambient_hum_gain = gain);
+    }
+
     pub fn submit_cues(&self, cues: &[SoundCue], ambient_hum: f32) {
         self.submit_frame(cues, ambient_hum, 0.0);
     }
 
+    /// Trigger the frame's `cues`, feed the `threat` parameter, and set the luminaire hum gain to
+    /// `ambient_hum` as given (`0.0` for none).
     pub fn submit_frame(&self, cues: &[SoundCue], ambient_hum: f32, threat_level: f32) {
         if let Ok(mut ac) = self.center.lock() {
             ac.ambient_hum_gain = ambient_hum;
