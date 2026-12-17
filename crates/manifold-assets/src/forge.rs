@@ -504,6 +504,7 @@ pub const MESH_SHAPES: &[&str] = &[
 /// they move, turn and scale with it and with its parents. Build one in code with
 /// `MeshNodeRecipe { name: "arm".into(), ..Default::default() }`, so later fields keep it compiling.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MeshNodeRecipe {
     pub name: String,
     /// Parent node name (`"root"` when omitted). It must be `root` or a node declared earlier.
@@ -594,6 +595,7 @@ fn default_custom_cat() -> String {
 /// cone and pyramid `n` plus `n - 2` for the base; sphere `2n * (rings - 1)`; crystal `2n`;
 /// capsule `2n + 2n * (2 * rings - 1)`; torus `2n * minor_sides`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MeshPartRecipe {
     /// Primitive shape: `"box"`, `"cylinder"`, `"cone"`, `"frustum"`, `"sphere"`, `"torus"`, `"crystal"`, `"pyramid"`, `"capsule"`.
     #[serde(default = "default_shape_box")]
@@ -721,7 +723,10 @@ impl Default for MeshPartRecipe {
 /// `keep_origin` the authored origin stays the pivot instead of the model being grounded and
 /// centred (for parts that rotate about a joint: wheels, limbs). Code that builds a recipe
 /// should start from [`MeshRecipe::default`] and update fields, so later fields keep it compiling.
+/// A key that the recipe, a node, a part, a clip or a track does not have is a parse error that
+/// lists the valid keys.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MeshRecipe {
     pub id: String,
     #[serde(default = "default_custom_cat")]

@@ -21,6 +21,7 @@ fn default_interpolation() -> String {
 /// One named animation clip of a [`crate::MeshRecipe`] (`[[clips]]`). Actors, NPCs, extra meshes
 /// and player avatars pick a clip by this name (`anim_clip`, `AvatarClips`); every clip loops.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MeshClipRecipe {
     /// Clip name, unique in the recipe and not empty. `"default"` is taken when any node of the
     /// recipe uses a preset `anim` (the presets form the clip of that name, clip 0).
@@ -50,6 +51,7 @@ impl Default for MeshClipRecipe {
 /// the rest position, rotations are applied in the node's rest frame (`rest * key`) and scales
 /// multiply the rest scale. A property without values keeps the node's rest value.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MeshTrackRecipe {
     /// The node the track moves (`"root"` or a `[[nodes]]` name).
     #[serde(default = "default_root_node")]
