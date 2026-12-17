@@ -332,9 +332,14 @@ fn gated_off_frames_are_unchanged() {
     // picture is the same whether `fog_shafts` is on or off.
     let mut night = hazy_sky(0.7);
     night.sun_dir = dir_from_el_az(-20.0, 0.0);
+    // Physical fog with a density of its own (`height_fog.density`): the pass follows it, not
+    // the stylised `fog_density`.
+    let mut own_off = hazy_sky(0.7);
+    own_off.height_fog.density = Some(0.0);
     for (name, quality, sky, density) in [
         ("no glow", RayQuality::High, hazy_sky(0.0), FOG_DENSITY),
         ("no fog", RayQuality::High, hazy_sky(0.7), 0.0),
+        ("no physical fog", RayQuality::High, own_off, FOG_DENSITY),
         ("low quality", RayQuality::Low, hazy_sky(0.7), FOG_DENSITY),
         ("sun down", RayQuality::High, night, FOG_DENSITY),
     ] {
@@ -345,6 +350,10 @@ fn gated_off_frames_are_unchanged() {
     }
     let (_, ran) = bytes(config(RayQuality::High, true), hazy_sky(0.7), FOG_DENSITY);
     assert!(ran, "fog with a glow under a risen sun at High quality runs the pass");
+    let mut own_on = hazy_sky(0.7);
+    own_on.height_fog.density = Some(FOG_DENSITY);
+    let (_, ran) = bytes(config(RayQuality::High, true), own_on, 0.0);
+    assert!(ran, "physical fog of its own density runs the pass without a stylised fog_density");
 }
 
 /// The sun low in the north-east: a wall of unlimited height along a world's north edge shades

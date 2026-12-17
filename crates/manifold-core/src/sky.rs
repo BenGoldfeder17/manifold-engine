@@ -122,13 +122,18 @@ impl SkySettings {
     pub const CIVIL_TWILIGHT_LUX: f32 = 3.4;
     /// Illuminance of a full moon high in a clear sky (lux).
     pub const FULL_MOON_LUX: f32 = 0.25;
+    /// The stylised `sun_intensity` of a clear noon, which [`Self::lux_from_stylised`] maps onto
+    /// [`Self::SUN_NOON_LUX`]: the default before it was softened to 2.0, and the value many
+    /// shipped levels use.
+    pub const NOON_SUN_INTENSITY: f32 = 2.6;
 
-    /// The `sun_illuminance_lux` that matches a stylised `sun_intensity`: the default intensity
-    /// (`2.6`) is the default sun ([`Self::SUN_NOON_LUX`]) and the two scale together, so a dim
-    /// stylised light of `0.02` is about 770 lux. Negative and non-finite intensities give `0`.
+    /// The `sun_illuminance_lux` that matches a stylised `sun_intensity`: a clear-noon intensity
+    /// ([`Self::NOON_SUN_INTENSITY`], `2.6`) is the default sun ([`Self::SUN_NOON_LUX`]) and the
+    /// two scale together, so the softer default intensity `2.0` is about 77,000 lux and a dim
+    /// stylised light of `0.02` about 770 lux. Negative and non-finite intensities give `0`.
     pub fn lux_from_stylised(sun_intensity: f32) -> f32 {
         if sun_intensity.is_finite() && sun_intensity > 0.0 {
-            sun_intensity / Self::default().sun_intensity * Self::SUN_NOON_LUX
+            sun_intensity / Self::NOON_SUN_INTENSITY * Self::SUN_NOON_LUX
         } else {
             0.0
         }
@@ -170,7 +175,10 @@ pub fn physical_sky_notes(sky: &SkySettings, fog_color: [f32; 3], fog_density: f
     let def = SkySettings::default();
     let lux_is_default = sky.sun_illuminance_lux == def.sun_illuminance_lux;
     // `Map` takes its sun from the map file, so the lux setting is not what lights the scene.
-    if sky.sun_intensity != def.sun_intensity && lux_is_default && sky.model != SkyModel::Map {
+    // A clear-noon sun (`NOON_SUN_INTENSITY`, the default before #102 and the value many shipped
+    // levels set) already matches the default lux, so it is not reported either.
+    let noon = sky.sun_intensity == SkySettings::NOON_SUN_INTENSITY;
+    if sky.sun_intensity != def.sun_intensity && !noon && lux_is_default && sky.model != SkyModel::Map {
         let lux = SkySettings::lux_from_stylised(sky.sun_intensity);
         let moon = if sky.sun_intensity.is_finite() && sky.sun_intensity < 0.5 {
             format!(
@@ -257,6 +265,9 @@ mod tests {
         let on = SkySettings { enabled: true, ..SkySettings::default() };
         assert!(physical_sky_notes(&on, def.fog_color, def.fog_density).is_empty());
         assert!(physical_sky_notes(&stylised_night_disabled(), [0.5, 0.2, 0.1], 0.1).is_empty());
+        // The old default sun (a clear noon, as the starter levels set it) matches the default lux.
+        let noon = SkySettings { sun_intensity: SkySettings::NOON_SUN_INTENSITY, ..on };
+        assert!(physical_sky_notes(&noon, def.fog_color, def.fog_density).is_empty());
     }
 
     fn stylised_night_disabled() -> SkySettings {
@@ -320,9 +331,12 @@ mod tests {
     }
 
     #[test]
-    fn lux_from_stylised_maps_the_defaults_onto_each_other() {
-        assert_eq!(SkySettings::lux_from_stylised(SkySettings::default().sun_intensity), SkySettings::SUN_NOON_LUX);
+    fn lux_from_stylised_maps_the_noon_sun_onto_the_default_lux() {
+        assert_eq!(SkySettings::lux_from_stylised(SkySettings::NOON_SUN_INTENSITY), SkySettings::SUN_NOON_LUX);
         assert_eq!(SkySettings::default().sun_illuminance_lux, SkySettings::SUN_NOON_LUX);
+        // The softer default stylised sun (2.0, #102) is a little under a clear noon.
+        let def = SkySettings::lux_from_stylised(SkySettings::default().sun_intensity);
+        assert!((def - 76_923.08).abs() < 0.1, "{def}");
         assert_eq!(SkySettings::lux_from_stylised(1.3), 50_000.0);
         assert_eq!(SkySettings::lux_from_stylised(0.0), 0.0);
         assert_eq!(SkySettings::lux_from_stylised(-1.0), 0.0);

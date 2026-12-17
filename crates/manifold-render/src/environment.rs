@@ -688,7 +688,6 @@ pub(crate) struct SkyCache {
     store_scale: f32,
     sh_source: [[f32; 3]; 9],
     sh_key: (u64, u32),
-    warned_stylised: bool,
     warned_no_map: bool,
     warned_intensity: bool,
     warned_bad_sun_dir: bool,
@@ -875,14 +874,11 @@ impl SkyCache {
     }
 
     /// Update sky, sun, ground, and model-flag fields in `u` for one frame before uploading
-    /// `EnvUniforms`. In stylised mode only emits a one-time warning if physical sky settings or a
-    /// map are active, leaving `u` untouched.
+    /// `EnvUniforms`. Stylised mode leaves `u` untouched and says nothing: the sky model and the
+    /// environment map are physical-only settings, and a game that supports both shading models
+    /// keeps them set.
     pub(crate) fn apply(&mut self, u: &mut EnvUniforms, sky: &SkySettings, physical: bool) {
         if !physical {
-            if (sky.model != SkyModel::Gradient || self.map.is_some()) && !self.warned_stylised {
-                self.warned_stylised = true;
-                eprintln!("manifold-render: SkyModel and environment maps are ignored in stylised mode (warned once)");
-            }
             return;
         }
 

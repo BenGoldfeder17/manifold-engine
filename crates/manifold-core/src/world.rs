@@ -469,9 +469,9 @@ pub enum SkyModel {
     Map,
 }
 
-/// Physical-mode fog shape and colour (stylised mode ignores it). Density is
-/// `FrameScene::fog_density` (per cell) at `base_height`; it falls by a factor `e` every
-/// `1 / falloff` cells above it.
+/// Physical-mode fog shape and colour (stylised mode ignores it). Density is `density`, or
+/// `FrameScene::fog_density` when that is `None`, per cell at `base_height`; it falls by a factor
+/// `e` every `1 / falloff` cells above it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HeightFog {
@@ -488,11 +488,17 @@ pub struct HeightFog {
     pub max_opacity: f32,
     /// Linear in-scatter albedo; tints the sky light the fog scatters (default `[1, 1, 1]`).
     pub albedo: [f32; 3],
+    /// Physical-mode fog density per cell at `base_height`. `None` (default) uses the level's
+    /// `fog_density`, which stylised shading also uses, with another meaning (there it fades to
+    /// `fog_color` over distance); set this in a game that supports both models so each has its
+    /// own value. Negative counts as 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub density: Option<f32>,
 }
 
 impl Default for HeightFog {
     fn default() -> Self {
-        Self { falloff: 0.0, base_height: 0.0, phase_g: 0.0, max_opacity: 1.0, albedo: [1.0, 1.0, 1.0] }
+        Self { falloff: 0.0, base_height: 0.0, phase_g: 0.0, max_opacity: 1.0, albedo: [1.0, 1.0, 1.0], density: None }
     }
 }
 
@@ -579,8 +585,14 @@ pub struct SkySettings {
     /// Normalized direction *towards* the sun in root frame.
     pub sun_dir: [f32; 3],
     pub sun_color: [f32; 3],
-    /// Stylised multiplier; physical shading ignores it and uses `sun_illuminance_lux`
-    /// ([`SkySettings::lux_from_stylised`] maps one onto the other).
+    /// Stylised multiplier; physical shading uses `sun_illuminance_lux` (this value only scales
+    /// the glow around the sun in the physical `Gradient` sky; [`SkySettings::lux_from_stylised`]
+    /// maps one onto the other, with 2.6 as a clear noon). The default is 2.0; before it
+    /// was 2.6, a hard midday sun under which pale surfaces facing the sun came close to white
+    /// and dark ones in shade close to black (the shipped levels set their own value, many of
+    /// them 2.6). Sunlit ground is still many times brighter than ground in shade: lower it
+    /// further (and brighten `zenith_color` / `horizon_color`, which light the shade) for less
+    /// contrast; [`SkySettings::soft_daylight`] is such a setting.
     pub sun_intensity: f32,
     /// Sun illuminance at normal incidence in lux (physical shading only; default 100,000, a
     /// clear noon, whatever `sun_intensity` says: set it for dusk, an overcast day or a moon,
@@ -627,7 +639,7 @@ impl Default for SkySettings {
             horizon_color: [0.55, 0.70, 0.88],
             sun_dir: [0.4472136, 0.35777086, 0.8198916],
             sun_color: [1.0, 0.96, 0.88],
-            sun_intensity: 2.6,
+            sun_intensity: 2.0,
             sun_illuminance_lux: default_sun_illuminance_lux(),
             sun_angular_radius: default_sun_angular_radius(),
             model: SkyModel::Gradient,
@@ -639,6 +651,24 @@ impl Default for SkySettings {
             moon: MoonSettings::default(),
             night: NightSky::default(),
             clouds: CloudLayer::default(),
+        }
+    }
+}
+
+impl SkySettings {
+    /// An enabled sky with softer daylight than [`SkySettings::default`] for stylised shading: a
+    /// weaker sun (`sun_intensity` 1.8 instead of 2.0) under a brighter sky, so sunlit surfaces
+    /// keep their colour and shaded ones stay readable (about two thirds of the default's
+    /// contrast between sun and shade, half of the old 2.6 default's). Physical shading takes its
+    /// sun from `sun_illuminance_lux` and is changed only through the sky colours (and sun glow)
+    /// of the `Gradient` model.
+    pub fn soft_daylight() -> Self {
+        Self {
+            enabled: true,
+            zenith_color: [0.20, 0.36, 0.66],
+            horizon_color: [0.66, 0.78, 0.92],
+            sun_intensity: 1.8,
+            ..Self::default()
         }
     }
 }

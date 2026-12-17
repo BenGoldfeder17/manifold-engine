@@ -253,7 +253,8 @@ pub struct EnvUniforms {
     /// `x` = atlas width in cells; `y` = cells with probes; `z` = first slice cell; `w` = bit 0 folded.
     pub probe_grid: [u32; 4],
     /// `x` = sky model (0 gradient, 1 physical, 2 map); `y` = bit 0 physical, bit 1 raw, bit 2 sky on;
-    /// `z` = bit 0 physical far-field active; `w` reserved.
+    /// `z` = bit 0 physical far-field active; `w` = physical ray features: bit 0 reflection rays,
+    /// bit 1 near-field GI rays, bit 2 sky reflection without a ray (`RenderConfig::physical`).
     pub flags: [u32; 4],
     /// `rgb` = ground albedo below the horizon; `w` = env map decode factor (cd/m2 per stored texel unit).
     pub ground: [f32; 4],
@@ -388,6 +389,15 @@ fn fog_block(scene: &FrameScene<'_>, physical: bool, notes: &mut EnvNotes) -> ([
     }
     let hf = scene.sky.height_fog;
     let hf_def = HeightFog::default();
+    // Physical mode's own density, when the game set one (stylised keeps `fog_density` above).
+    let density_raw = match hf.density {
+        Some(d) if d.is_finite() => d,
+        Some(_) => {
+            notes.bad_input = true;
+            density_raw
+        }
+        None => density_raw,
+    };
     let mut albedo = [0.0f32; 3];
     for ch in 0..3 {
         if hf.albedo[ch].is_finite() {
@@ -455,7 +465,7 @@ fn mode_block(scene: &FrameScene<'_>, physical: bool, config: &RenderConfig) -> 
     if scene.sky.enabled {
         y |= 4;
     }
-    [0, y, 1, 0]
+    [0, y, 1, config.physical_feature_bits()]
 }
 
 fn ground_block() -> [f32; 4] {
@@ -664,8 +674,9 @@ impl EnvState {
         if notes.fixed_in_physical && !self.warned_fixed_physical {
             self.warned_fixed_physical = true;
             eprintln!(
-                "manifold-render: physical shading with ExposureMode::Fixed exposes at EV100 9 \
-                 (set PostEffectsState::exposure_mode to Manual {{ ev100 }}) (warned once)"
+                "manifold-render: physical shading with ExposureMode::Fixed exposes at EV100 9, a lit \
+                 interior (daylight is about EV100 15): pass PostEffectsState::for_physical() for \
+                 automatic exposure, or set exposure_mode to Manual {{ ev100 }} (warned once)"
             );
         }
         if notes.bad_input && !self.warned_bad_input {

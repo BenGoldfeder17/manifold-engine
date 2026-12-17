@@ -41,6 +41,8 @@ mod mesh_materials;
 mod mesh_upload;
 pub mod night_sky;
 mod passes;
+mod physical_options;
+pub use physical_options::PhysicalOptions;
 #[doc(hidden)]
 pub mod probes;
 mod readback;
@@ -176,6 +178,11 @@ pub fn cap_render_size(size: (u32, u32), max_height: u32) -> (u32, u32) {
 pub const GBUFFER_BYTES_PER_SAMPLE: u32 = 32;
 
 /// Ray-tracing secondary-ray budget tier.
+///
+/// In physical shading `High` is `Low` plus two ray features, traced reflections and near-field
+/// GI; [`PhysicalOptions::reflections`] and [`PhysicalOptions::near_field_gi`] switch them one by
+/// one (for example `High` with `near_field_gi: Some(false)` is a middle tier with reflections
+/// only). At `Low` glossy surfaces reflect the light probes and, under open sky, the sky map.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RayQuality {
@@ -267,6 +274,9 @@ pub struct RenderConfig {
     pub quality: RayQuality,
     pub upscale_mode: UpscaleMode,
     pub quality_preset: QualityPreset,
+    /// RCAS sharpening after the upscaler, `0..=1`. Default `0.45`, the stylised default; a
+    /// physical frame reads exactly `0.45` as "not set" and uses `0.15`
+    /// ([`RenderConfig::effective_rcas_sharpness`]).
     pub rcas_sharpness: f32,
     pub output_size: (u32, u32),
     /// Largest height, in pixels, the frame is traced at (0, the default, means no cap). When
@@ -289,9 +299,14 @@ pub struct RenderConfig {
     /// Physical mode only: whether lighting is denoised (default) or shown raw.
     #[serde(default)]
     pub denoise: Denoise,
+    /// Physical mode only: per-feature switches (reflections, near-field GI, sky reflection) and
+    /// budgets (probe updates, denoiser passes). The default follows `quality` and changes nothing.
+    #[serde(default)]
+    pub physical: PhysicalOptions,
     /// Physical mode only: shadow the fog's sun glow (`HeightFog::phase_g`) so haze in the shade
     /// does not glow and light shafts appear (default `true`). It adds a quarter-resolution pass
-    /// that runs only with fog, a sun glow, the sun or moon up and ray quality `High` or `Ultra`.
+    /// that runs only with fog, a sun glow, the sun or moon up and ray quality `High` or `Ultra`
+    /// (`--quality medium` is `High`, so it runs there too).
     #[serde(default = "default_fog_shafts")]
     pub fog_shafts: bool,
 }
@@ -312,15 +327,61 @@ impl Default for RenderConfig {
             debug_view: DebugView::None,
             shading: ShadingModel::Stylised,
             denoise: Denoise::Filtered,
+            physical: PhysicalOptions::default(),
             fog_shafts: true,
         }
     }
 }
 
 impl RenderConfig {
+    /// The default settings for `shading`: [`RenderConfig::default`] with `shading` set and
+    /// `rcas_sharpness` at that model's own default ([`STYLISED_RCAS_SHARPNESS`] `0.45`, or
+    /// [`PHYSICAL_RCAS_SHARPNESS`] `0.15`).
+    pub fn for_shading(shading: ShadingModel) -> Self {
+        Self { shading, rcas_sharpness: Self::default_rcas_sharpness(shading), ..Self::default() }
+    }
+
+    /// The RCAS sharpening default of `shading`: `0.45` stylised, `0.15` physical (the physical
+    /// image carries finer real detail and noise that stronger sharpening turns into grain).
+    pub fn default_rcas_sharpness(shading: ShadingModel) -> f32 {
+        match shading {
+            ShadingModel::Physical => PHYSICAL_RCAS_SHARPNESS,
+            ShadingModel::Stylised => STYLISED_RCAS_SHARPNESS,
+        }
+    }
+
+    /// Switch to `shading` (what `--shading` does): sets the model and, when `rcas_sharpness` is
+    /// still at the default of either model, writes the new model's default, so the field says
+    /// what the frame uses. A sharpness that was set by hand is kept.
+    pub fn set_shading(&mut self, shading: ShadingModel) {
+        self.shading = shading;
+        let unset = [ShadingModel::Stylised, ShadingModel::Physical]
+            .iter()
+            .any(|&m| (self.rcas_sharpness - Self::default_rcas_sharpness(m)).abs() < 1.0e-6);
+        if unset {
+            self.rcas_sharpness = Self::default_rcas_sharpness(shading);
+        }
+    }
+
+    /// For code that switched models by assigning `shading` (as a game's `adjust_render_config`
+    /// may): when `shading` differs from `before.shading` and `rcas_sharpness` was left as it was
+    /// in `before`, do what [`RenderConfig::set_shading`] does, so a sharpening default written
+    /// for one model (`--shading physical` writes `0.15`) does not stay on the other model's
+    /// frames. A sharpness the code changed in the same step is kept. The app runs this after
+    /// every `adjust_render_config`.
+    pub fn follow_shading_change(&mut self, before: &RenderConfig) {
+        if self.shading != before.shading && self.rcas_sharpness.to_bits() == before.rcas_sharpness.to_bits() {
+            self.set_shading(self.shading);
+        }
+    }
+
     /// RCAS sharpening strength handed to the upscaler for `shading`: physical mode uses
     /// [`PHYSICAL_RCAS_SHARPNESS`] (`0.15`) when `rcas_sharpness` is still at the stylised
     /// default ([`STYLISED_RCAS_SHARPNESS`], `0.45`), while preserving explicit overrides.
+    /// So `0.45` cannot be asked for in physical mode: it reads as "not set". Write the value
+    /// you mean with [`RenderConfig::for_shading`] or [`RenderConfig::default_rcas_sharpness`]
+    /// (the app and CLI do when `--shading` is parsed), and use e.g. `0.449` for the stylised
+    /// strength on a physical frame.
     pub fn effective_rcas_sharpness(&self, shading: ShadingModel) -> f32 {
         if shading == ShadingModel::Physical && (self.rcas_sharpness - STYLISED_RCAS_SHARPNESS).abs() < 1.0e-6 {
             PHYSICAL_RCAS_SHARPNESS
@@ -3301,6 +3362,17 @@ impl Renderer {
     /// Whether [`Renderer::prepare_physical`] succeeded.
     pub fn physical_ready(&self) -> bool {
         self.physical.is_some()
+    }
+
+    /// The shading model frames are drawn with right now: [`ShadingModel::Physical`] only when
+    /// [`RenderConfig::shading`] asks for it and the physical pipelines are prepared, else
+    /// [`ShadingModel::Stylised`] (`config.shading` alone is the model that was requested).
+    pub fn active_shading(&self) -> ShadingModel {
+        if self.config.shading == ShadingModel::Physical && self.physical.is_some() {
+            ShadingModel::Physical
+        } else {
+            ShadingModel::Stylised
+        }
     }
 
     pub fn compile_times(&self) -> CompileTimes {

@@ -25,9 +25,9 @@ use manifold_procgen::{ComposeConfig, LevelArchetype, compose_level};
 use manifold_render::fixtures::{ALL_FIXTURES, Fixture, FixtureId};
 use manifold_render::{
     BackendPreference, DebugView, FrameScene, MsStats, PARITY_RANGE, PHYSICAL_PRIMARY_RANGE, ParityMeshes,
-    QualityPreset, RayQuality, RenderConfig, Renderer, ShadingModel, UpscaleMode, WALK_COST_JOBS, WalkCostReport,
-    create_headless_context, enumerate_adapters, fixtures, render_cpu_preview_png, render_unfolded_map_png,
-    summarize_pass_timings, walk_cost_job_name,
+    PhysicalOptions, QualityPreset, RayQuality, RenderConfig, Renderer, ShadingModel, UpscaleMode, WALK_COST_JOBS,
+    WalkCostReport, create_headless_context, enumerate_adapters, fixtures, render_cpu_preview_png,
+    render_unfolded_map_png, summarize_pass_timings, walk_cost_job_name,
 };
 use manifold_ui::{UiController, UiLevelItem, UiScreen, UiSettingsSnapshot};
 use serde::{Deserialize, Serialize};
@@ -140,14 +140,14 @@ fn subcommand_usage(cmd: &str) -> Option<String> {
         "audio" => "manifold audio list [--dir assets]\n  List the Audio Center catalog and report clips that failed to load.\nmanifold audio preview <slug> [--out out/audio_preview.wav] [--secs 2.5] [--dir assets]\n  Render one asset alone (no ambience hum) to a 16-bit stereo WAV (0.1-30 s).\nmanifold audio validate [--dir assets]\n  Check audio/score.toml, audio/palette.toml, every clip they use (exists and decodes), stem\n  lengths, tempo data, and the audio rule actions and music tracks of every level; exit 1 on errors.\nmanifold audio score [--dir assets]\n  Print the resolved score: parameters, states and layers, transitions, auto rules, stingers,\n  bindings, mix routes, per-level states (and the palette's entries).\nmanifold audio timeline <timeline.toml> [--out out/audio_timeline.wav] [--dir assets]\n  Render a scripted timeline offline (deterministic) and print peak, RMS, clicks and transitions.\n  Keys: seconds, sample_rate, hum, ambience, [[cue]] at, state, state_now, fade, params, stinger,\n  event, music, stop_music, level.\nmanifold audio init-score [--dir assets] [--force]\n  Write commented audio/score.toml and audio/palette.toml templates to start from.\nmanifold audio cut <in.wav|.ogg> [--out-dir out/audio_cuts] [--prefix clip] [--threshold 0.03] [--min-silence 0.15] [--min-clip 0.08] [--pad 0.02] [--fade 0.01]\n  Split a field recording into separate WAV clips by RMS loudness with click-free edge fades.\nmanifold audio loop <in.wav|.ogg> [--out out/audio_loop.wav] [--secs 2.0] [--fade 0.15] [--highpass 0] [--half-rate]\n  Find the steadiest stretch of a recording, optionally high-pass and halve sample rate, and equal-power crossfade a seamless WAV loop.".to_string(),
         "levels" => "manifold levels list [--dir assets]\nmanifold levels validate [--dir assets] [--strict]\n  List or validate every level in level_playlist.toml (exit 1 if any fails; warnings are printed, and --strict also fails on any warning).".to_string(),
         "validate" => format!("manifold validate [WORLD SOURCE]\n  Print the validation report as JSON (errors, warnings, reachability_warnings); exit 1 if the world has errors.\n  --strict  also exit 1 if there are any warnings.\n  --physical  also print (to stderr) the stylised-only sky and fog settings that physical shading would ignore.\n{WORLD_FLAGS}"),
-        "shot" => format!("manifold shot [WORLD SOURCE] [OPTIONS]\n  Render a screenshot PNG.\nOPTIONS:\n  --out <file.png>  (default out/shot.png)   --size WxH (default 1280x720)\n  --quality off|low|high|ultra   --shading stylised|physical\n  --upscale auto|dlss|tsr|bilinear (metalfx = tsr)\n  --preset native|quality|balanced|performance|ultra   --debug <view>\n  --backend auto|vulkan|dx12|metal   --frames <1-64> (default 4)\n  --showcase <index|name>   --no-hud   --cpu (CPU ray-cast preview, no GPU)\n  --third-person  (player 0's built-in third-person view, snapped fully out)\n  --ui-screen hud|dialogue|pause|codex|codex-npcs|levels|settings|controls\n  --talk-npc <npc_id>   (error if the NPC does not exist)\n{WORLD_FLAGS}"),
+        "shot" => format!("manifold shot [WORLD SOURCE] [OPTIONS]\n  Render a screenshot PNG.\nOPTIONS:\n  --out <file.png>  (default out/shot.png)   --size WxH (default 1280x720)\n  --quality off|low|medium|high|ultra   --shading stylised|physical\n  (medium: physical shading traces reflections but no near-field GI rays; a physical shot\n   starts from automatic exposure and the photographic look)\n  --upscale auto|dlss|tsr|bilinear (metalfx = tsr)\n  --preset native|quality|balanced|performance|ultra   --debug <view>\n  --backend auto|vulkan|dx12|metal   --frames <1-64> (default 4)\n  --showcase <index|name>   --no-hud   --cpu (CPU ray-cast preview, no GPU)\n  --third-person  (player 0's built-in third-person view, snapped fully out)\n  --ui-screen hud|dialogue|pause|codex|codex-npcs|levels|settings|controls\n  --talk-npc <npc_id>   (error if the NPC does not exist)\n{WORLD_FLAGS}"),
         "playtest" => "manifold playtest --script <file.toml> [--out-dir out/playtest] [--size WxH] [--backend ...]\n  Run a scripted playtest; prints a JSON report and exits 1 if an assertion fails.\n  Unknown keys in the script are errors. See the schema in `manifold playtest --schema`.".to_string(),
         "map" => format!("manifold map [WORLD SOURCE] [--out out/map.png] [--size <px>] [--depth <n>]\n  Render the unfolded topology map.\n{WORLD_FLAGS}"),
         "agree" => format!(
             "manifold agree [WORLD SOURCE] [--fixture NAME|all] [--shading stylised|physical] [--meshes] [--backend auto|vulkan|dx12|metal]\n  CPU vs GPU primary-ray parity; exit 1 below 99.5%.\n  --fixture NAME|all  test a built-in fixture scene (room_lights, courtyard_sun, portals, meshes, materials, dynamic) or all six instead of a world source\n  --shading S  stylised (default) or physical (compiles the physical set first)\n  --meshes  also trace the level's placed meshes on both sides (instances and triangles must agree)\n{WORLD_FLAGS}"
         ),
         "bench" => format!(
-            "manifold bench [WORLD SOURCE] [--fixture NAME] [--shading stylised|physical] [--memory] [--walk-cost] [--size WxH] [--frames N] [--passes] [--preset P] [--quality Q] [--warmup W] [--sprites N [--sprites-here]] [--decals N] [--backend auto|vulkan|dx12|metal]\n  Time shader compilation and frames; --sprites adds N spark billboards (spread over every cell, or all in the player's cell), --decals places N decals over the cells' floors, walls and ceilings.\n  --fixture NAME  render a built-in fixture scene (room_lights, courtyard_sun, portals, meshes, materials, dynamic) instead of a world source\n  --shading S  stylised (default) or physical (compiles the physical set first)\n  --memory  list the GPU memory of every texture and buffer the renderer holds\n  --walk-cost  after the run, render the scene in the walk-cost view at the traced size and print per-job iteration means and cut-short fractions\n  --passes  per-frame wall, CPU and per-pass GPU times (median, p90); waits for the GPU every frame\n  --warmup W  frames rendered before measuring (default 0; 16 with --passes)\n{WORLD_FLAGS}"
+            "manifold bench [WORLD SOURCE] [--fixture NAME] [--shading stylised|physical] [--memory] [--walk-cost] [--size WxH] [--frames N] [--passes] [--preset P] [--quality Q] [--warmup W] [--sprites N [--sprites-here]] [--decals N] [--backend auto|vulkan|dx12|metal]\n  Time shader compilation and frames; --sprites adds N spark billboards (spread over every cell, or all in the player's cell), --decals places N decals over the cells' floors, walls and ceilings.\n  --fixture NAME  render a built-in fixture scene (room_lights, courtyard_sun, portals, meshes, materials, dynamic) instead of a world source\n  --shading S  stylised (default) or physical (compiles the physical set first; a world's frames then start from the physical post defaults, auto exposure, AgX and physical bloom, as a game's do, so they cost a little more than the fixed-exposure frames benches measured before those defaults)\n  --memory  list the GPU memory of every texture and buffer the renderer holds\n  --walk-cost  after the run, render the scene in the walk-cost view at the traced size and print per-job iteration means and cut-short fractions\n  --passes  per-frame wall, CPU and per-pass GPU times (median, p90); waits for the GPU every frame\n  --warmup W  frames rendered before measuring (default 0; 16 with --passes)\n{WORLD_FLAGS}"
         ),
         "realism-reference" => reference_cmd::USAGE.to_string(),
         "realism-demo" => demo_cmd::USAGE.to_string(),
@@ -631,6 +631,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
     let mut out_path = PathBuf::from("out/shot.png");
     let mut size = (1280u32, 720u32);
     let mut quality = RayQuality::High;
+    let mut physical_options = PhysicalOptions::default();
     let mut upscale = UpscaleMode::Auto;
     let mut preset = QualityPreset::Quality;
     let mut debug_view = DebugView::None;
@@ -660,13 +661,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
                 third_person = true;
             }
             "--quality" if i + 1 < args.len() => {
-                quality = match args[i + 1].to_ascii_lowercase().as_str() {
-                    "off" => RayQuality::Off,
-                    "low" => RayQuality::Low,
-                    "high" => RayQuality::High,
-                    "ultra" => RayQuality::Ultra,
-                    other => return Err(format!("unknown --quality '{other}'")),
-                };
+                (quality, physical_options) = parse_quality_tier(&args[i + 1])?;
                 i += 1;
             }
             "--shading" if i + 1 < args.len() => {
@@ -775,12 +770,15 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
         output_size: size,
         debug_view,
         shading,
+        physical: physical_options,
         ..RenderConfig::default()
     };
     let mut renderer = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     if shading == ShadingModel::Physical {
         renderer.prepare_physical(&ctx.device, ctx.adapter.get_downlevel_capabilities().flags)?;
     }
+    // Physical shots start from physical post defaults (`GameSession::frame_post`).
+    session.shading = renderer.active_shading();
     renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
     let _ = renderer.upload_mesh_assets(&ctx.device, &ctx.queue, &session.assets);
     if session.assets.has_material_overrides() {
@@ -890,7 +888,7 @@ fn cmd_shot(args: &[String]) -> Result<(), String> {
             fog_density: session.world.meta.fog_density,
             light_color: session.world.meta.light_color,
             time_secs: session.elapsed_secs,
-            post: session.post,
+            post: session.frame_post(),
             hud: if show_hud && debug_view == DebugView::None { Some(&session.hud) } else { None },
             hud_overlay_rgba: if show_hud && debug_view == DebugView::None { Some(&ui_rgba) } else { None },
             hud_overlay_revision: None,
@@ -1189,6 +1187,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut passes_mode = false;
     let mut preset = QualityPreset::Quality;
     let mut quality = RayQuality::High;
+    let mut physical_options = PhysicalOptions::default();
     let mut warmup_opt: Option<u32> = None;
     let sprites_here = args.iter().any(|a| a == "--sprites-here");
     let mut i = 0;
@@ -1205,7 +1204,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             }
             "--quality" => {
                 let val = args.get(i + 1).ok_or("missing value for --quality")?;
-                quality = parse_bench_quality(val)?;
+                (quality, physical_options) = parse_quality_tier(val)?;
                 i += 1;
             }
             "--warmup" => {
@@ -1258,6 +1257,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         output_size: size,
         debug_view: DebugView::None,
         shading,
+        physical: physical_options,
         ..RenderConfig::default()
     };
     let mut renderer = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
@@ -1273,6 +1273,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         let (world, post_profile) = world_loaded.expect("world loaded");
         let assets = AssetRegistry::builtin_starter();
         let mut session = GameSession::new(world, assets, post_profile);
+        session.shading = renderer.active_shading();
         renderer.upload_cells(&ctx.device, &ctx.queue, &session.gpu_cells);
         // `--decals N`: N placed decals over every cell's floor, walls and ceiling in turn.
         for k in 0..placed_decals {
@@ -1497,7 +1498,7 @@ fn run_bench_walk_cost(
                     fog_density: session.world.meta.fog_density,
                     light_color: session.world.meta.light_color,
                     time_secs: session.elapsed_secs,
-                    post: session.post,
+                    post: session.frame_post(),
                     hud: None,
                     hud_overlay_rgba: None,
                     hud_overlay_revision: None,
@@ -1614,13 +1615,14 @@ fn print_agree_mesh_report(
     );
 }
 
-fn parse_bench_quality(v: &str) -> Result<RayQuality, String> {
-    match v.trim().to_ascii_lowercase().as_str() {
-        "off" => Ok(RayQuality::Off),
-        "low" => Ok(RayQuality::Low),
-        "high" => Ok(RayQuality::High),
-        "ultra" => Ok(RayQuality::Ultra),
-        other => Err(format!("unknown --quality '{other}' (expected off|low|high|ultra)")),
+/// A `--quality` value: the ray tier and the physical options its name implies. `medium` is
+/// `High` without near-field GI rays (physical shading; stylised draws it as `High`).
+fn parse_quality_tier(v: &str) -> Result<(RayQuality, PhysicalOptions), String> {
+    let mut cfg = RenderConfig::default();
+    if cfg.set_quality_name(v) {
+        Ok((cfg.quality, cfg.physical))
+    } else {
+        Err(format!("unknown --quality '{}' (expected off|low|medium|high|ultra)", v.trim().to_ascii_lowercase()))
     }
 }
 
@@ -1684,7 +1686,7 @@ fn encode_bench_step(
                 fog_density: session.world.meta.fog_density,
                 light_color: session.world.meta.light_color,
                 time_secs: session.elapsed_secs,
-                post: session.post,
+                post: session.frame_post(),
                 hud: Some(&session.hud),
                 hud_overlay_rgba: None,
                 hud_overlay_revision: None,
@@ -1755,7 +1757,7 @@ fn run_bench_passes(
                     fog_density: session.world.meta.fog_density,
                     light_color: session.world.meta.light_color,
                     time_secs: session.elapsed_secs,
-                    post: session.post,
+                    post: session.frame_post(),
                     hud: Some(&session.hud),
                     hud_overlay_rgba: None,
                     hud_overlay_revision: None,
@@ -2888,7 +2890,7 @@ fn run_playtest(
                 fog_density: session.world.meta.fog_density,
                 light_color: session.world.meta.light_color,
                 time_secs: session.elapsed_secs,
-                post: session.post,
+                post: session.frame_post(),
                 hud: Some(&session.hud),
                 hud_overlay_rgba: Some(&ui_rgba),
                 hud_overlay_revision: None,

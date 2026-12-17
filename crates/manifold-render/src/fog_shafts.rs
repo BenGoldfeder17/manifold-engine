@@ -2,7 +2,8 @@
 //! each primary ray, the fraction the sun reaches, so the resolve pass can shadow the fog's sun
 //! glow (`HeightFog::phase_g`). See `fog_shafts.wgsl` for the method.
 //!
-//! The pass runs only when it can change the picture: physical shading, fog with a sun glow, a
+//! The pass runs only when it can change the picture: physical shading, fog (the physical
+//! density: `HeightFog::density` when set, otherwise `fog_density`) with a sun glow, a
 //! sun (or moon) above the horizon, ray quality `High` or `Ultra`, and
 //! [`crate::RenderConfig::fog_shafts`]. Otherwise the resolve pass is handed a single white texel
 //! and applies fog exactly as it did before this pass existed. Its GPU time is counted in
@@ -177,12 +178,15 @@ impl FogShafts {
     /// Whether this frame has fog whose sun glow can be shadowed, and the settings ask for it.
     fn wanted(&self, ctx: &PassCtx<'_>) -> bool {
         let fog = ctx.sky.height_fog;
+        // The density physical fog uses (`env.fog.w`, see `env::fog_block`): the fog's own
+        // `density` when the game set one, otherwise the level's `fog_density`.
+        let density = fog.density.filter(|d| d.is_finite()).unwrap_or(ctx.fog[3]);
         ctx.shading == ShadingModel::Physical
             && ctx.config.fog_shafts
             && matches!(ctx.config.quality, RayQuality::High | RayQuality::Ultra)
             && ctx.config.debug_view == DebugView::None
             && ctx.sky.enabled
-            && ctx.fog[3] > 0.0
+            && density > 0.0
             && fog.phase_g.is_finite()
             && fog.phase_g != 0.0
             && ctx.env.sky.last_info().is_some_and(|s| s.sun_lux > 0.0 && sun_is_up(s.sun_dir))
