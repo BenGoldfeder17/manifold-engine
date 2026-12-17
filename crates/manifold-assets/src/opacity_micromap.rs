@@ -50,9 +50,10 @@ pub fn clear_micromaps(tris: &mut [GpuMeshTri]) {
     }
 }
 
-/// Writes the opacity micro-map of every triangle of `tris` (see [`fill_micromaps`]); called once
-/// per static rest pose by `MeshAsset::compute_rest_bvh`; posed triangles of animated meshes carry
-/// none.
+/// Writes the opacity micro-map of every triangle of `tris` (see [`fill_micromaps`]). Called once
+/// per static rest pose by `MeshAsset::compute_rest_bvh`, and by `MeshAsset::rest_pose_bvh` on
+/// every call for an animated mesh's rest pose (a fixed pose; it reads the mesh's own layers only).
+/// The per-frame poses of animated meshes carry none.
 pub fn pack_opacity_micromap(tris: &mut [GpuMeshTri], asset: &MeshAsset) {
     fill_micromaps(tris, asset);
 }

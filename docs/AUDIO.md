@@ -305,6 +305,8 @@ max_distance = 10.0
 ## 4. Drive it from Rust and from blueprints
 
 ```rust
+use manifold_gameplay::AudioEmitterDef;
+
 // In ManifoldGame::on_tick or before_step; nothing here touches the audio thread.
 let s = game.session_mut();
 s.set_audio_param("intensity", hunters_close as f32 / 3.0);
