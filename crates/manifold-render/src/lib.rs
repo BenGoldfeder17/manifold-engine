@@ -19,6 +19,8 @@ mod blue_noise;
 #[doc(hidden)]
 pub use blue_noise::{BLUE_NOISE_SEED, BLUE_NOISE_SIZE, blue_noise_data, generate_blue_noise};
 mod cell_runs;
+mod cell_tlas;
+pub mod clouds;
 pub mod debug_cpu;
 mod denoise;
 pub use denoise::Denoise;
@@ -31,19 +33,24 @@ mod environment;
 mod exposure;
 #[doc(hidden)]
 pub mod fixtures;
+mod fog_shafts;
 pub mod hdr;
 mod instances;
 mod light_profiles;
 mod memory;
 mod mesh_materials;
 mod mesh_upload;
+pub mod night_sky;
 mod passes;
+mod physical_options;
+pub use physical_options::PhysicalOptions;
 #[doc(hidden)]
 pub mod probes;
 mod readback;
 pub mod realism_demo;
 pub mod reference;
 pub mod shading;
+mod sky_build;
 mod surface_params;
 #[doc(hidden)]
 pub mod test_support;
@@ -57,6 +64,7 @@ pub use debug_cpu::{
 };
 pub use mesh_upload::{MeshUploadStats, mesh_buffer_capacity};
 pub use readback::{GBufferReadback, GBufferSample, ResolvedReadback};
+pub use sky_build::SkyUpdate;
 pub use timing::{
     GpuTimer, MsStats, PassId, PassSpan, PassSummary, PassTimings, TIMER_QUERY_COUNT, summarize_pass_timings,
 };
@@ -71,8 +79,9 @@ pub use device::{
 };
 pub use device::{GPU_TIMESTAMPS_ENV, OPTIONAL_FEATURES, features_to_request, required_features};
 pub use env::{
-    DEFAULT_PHYSICAL_EV100, EV100_UNITY, EnvUniforms, PHYSICAL_MAX_RAY_STEPS, PHYSICAL_PRIMARY_RANGE, STYL_TO_NITS,
-    ev100_to_exposure, gradient_sky_sh, sun_disc_radiance,
+    DEFAULT_PHYSICAL_EV100, EV100_UNITY, EnvUniforms, MIN_PRIMARY_RANGE, MIN_SUN_SHADOW_REACH, PHYSICAL_MAX_RAY_STEPS,
+    PHYSICAL_PRIMARY_RANGE, STYL_TO_NITS, STYLISED_PRIMARY_RANGE, SUN_SHADOW_REACH, ev100_to_exposure, gradient_sky_sh,
+    sun_disc_radiance,
 };
 pub use env_map::{
     EnvironmentMap, ExtractedSun, GRADIENT_SKY_NITS_PER_LUX, PreparedEnvironment, load_environment_hdr,
@@ -119,7 +128,7 @@ use manifold_assets::{
     AtlasRect, GpuBvhNode, GpuMeshInst, GpuMeshTri, MESH_TEX_SIZE, MeshGpuFrame, decal_atlas, decor_atlas, sprite_atlas,
 };
 use manifold_core::gpu::GpuCell;
-use manifold_core::march::{Surf, march, march_physical};
+use manifold_core::march::{Surf, march_physical, march_primary};
 use manifold_core::view::{Camera, GpuSprite, HudState, MAX_SPRITES, PostEffectsState, SpriteInst};
 use manifold_core::view::{MAX_DECALS_PER_CELL, MAX_PLACED_DECALS, PlacedDecal};
 use manifold_core::world::{SkySettings, World};
@@ -167,10 +176,37 @@ pub fn cap_render_size(size: (u32, u32), max_height: u32) -> (u32, u32) {
     ((scaled as u32).clamp(1, w), max_height)
 }
 
+/// Width (in cells) of what one traced pixel covers at `distance` cells along the view axis, for a
+/// camera with vertical field of view `fov_y` (radians) traced at `render_height` pixels (the
+/// traced height, before upscaling: `Renderer::render_size().1`). It is the expression the shaders
+/// use for texture and grain footprints: `distance * 2 * tan(fov_y / 2) / render_height`. Returns
+/// 0 for a non-finite or negative distance, a field of view outside `0..PI` or a zero height.
+///
+/// Use it to keep thin geometry visible: a part narrower than about one footprint (a wire of
+/// radius below half of it) is hit by some pixels' rays and missed by others and breaks into dots,
+/// so clamp `PartBuilder::add_wire`'s radius to `0.5 * pixel_footprint(..)` at the farthest
+/// distance the wire should read as a line. At the default `Quality` preset in a 1920x1080 window
+/// (720 traced rows) with a 60-degree view, a pixel is 0.0016 cells (3.2 mm) wide per cell (2 m)
+/// of distance: about 8 mm at 5 m, so a 4 mm wire is thinner than a pixel beyond about 2.5 m.
+pub fn pixel_footprint(distance: f32, fov_y: f32, render_height: u32) -> f32 {
+    if !(distance.is_finite() && distance >= 0.0)
+        || !(fov_y.is_finite() && fov_y > 0.0 && fov_y < std::f32::consts::PI)
+        || render_height == 0
+    {
+        return 0.0;
+    }
+    distance * 2.0 * (fov_y * 0.5).tan() / render_height as f32
+}
+
 /// Total G-buffer MRT bytes/sample (`Rgba32Float` 16B + `Rg32Uint` 8B + `Rgba16Float` 8B = 32B).
 pub const GBUFFER_BYTES_PER_SAMPLE: u32 = 32;
 
 /// Ray-tracing secondary-ray budget tier.
+///
+/// In physical shading `High` is `Low` plus two ray features, traced reflections and near-field
+/// GI; [`PhysicalOptions::reflections`] and [`PhysicalOptions::near_field_gi`] switch them one by
+/// one (for example `High` with `near_field_gi: Some(false)` is a middle tier with reflections
+/// only). At `Low` glossy surfaces reflect the light probes and, under open sky, the sky map.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RayQuality {
@@ -262,6 +298,9 @@ pub struct RenderConfig {
     pub quality: RayQuality,
     pub upscale_mode: UpscaleMode,
     pub quality_preset: QualityPreset,
+    /// RCAS sharpening after the upscaler, `0..=1`. Default `0.45`, the stylised default; a
+    /// physical frame reads exactly `0.45` as "not set" and uses `0.15`
+    /// ([`RenderConfig::effective_rcas_sharpness`]).
     pub rcas_sharpness: f32,
     pub output_size: (u32, u32),
     /// Largest height, in pixels, the frame is traced at (0, the default, means no cap). When
@@ -284,6 +323,39 @@ pub struct RenderConfig {
     /// Physical mode only: whether lighting is denoised (default) or shown raw.
     #[serde(default)]
     pub denoise: Denoise,
+    /// Physical mode only: per-feature switches (reflections, near-field GI, sky reflection) and
+    /// budgets (probe updates, denoiser passes). The default follows `quality` and changes nothing.
+    #[serde(default)]
+    pub physical: PhysicalOptions,
+    /// Physical mode only: shadow the fog's sun glow (`HeightFog::phase_g`) so haze in the shade
+    /// does not glow and light shafts appear (default `true`). It adds a quarter-resolution pass
+    /// that runs only with fog, a sun glow, the sun or moon up and ray quality `High` or `Ultra`
+    /// (`--quality medium` is `High`, so it runs there too).
+    #[serde(default = "default_fog_shafts")]
+    pub fog_shafts: bool,
+    /// Primary-ray range in cells: how far the camera sees before a ray "runs out". `0` (the
+    /// default) means the shading model's own range, [`STYLISED_PRIMARY_RANGE`] (60) or
+    /// [`PHYSICAL_PRIMARY_RANGE`] (160), which is also the largest value: the range can only be
+    /// shortened (down to [`MIN_PRIMARY_RANGE`]), to save walk time in a foggy or enclosed level.
+    /// Non-finite and negative values mean the default; [`RenderConfig::primary_range`] gives the
+    /// range in use. A ray that runs out while rising under open sky is sky; any other is a miss
+    /// (the fog colour in stylised shading, the far field in physical).
+    #[serde(default)]
+    pub view_range: f32,
+    /// Physical shading only: how far a sun shadow ray is walked, in cells along the ray. `0`
+    /// (the default) means [`SUN_SHADOW_REACH`] (96), which is also the largest value; smaller
+    /// values (down to [`MIN_SUN_SHADOW_REACH`]) make a low sun cheaper, since the walk of a
+    /// shadow ray grows with its horizontal run. An unblocked ray that runs out of reach is lit
+    /// in an open-sky cell (sky ceiling or `flag::OPEN_BOUNDARY`) and shadowed elsewhere, so a
+    /// shorter reach only drops the shadows of occluders farther away than the reach. It applies
+    /// to the pixel, reflection and probe sun rays alike. Non-finite and negative values mean
+    /// the default; [`RenderConfig::effective_sun_shadow_reach`] gives the reach in use.
+    #[serde(default)]
+    pub sun_shadow_reach: f32,
+}
+
+fn default_fog_shafts() -> bool {
+    true
 }
 
 impl Default for RenderConfig {
@@ -298,14 +370,63 @@ impl Default for RenderConfig {
             debug_view: DebugView::None,
             shading: ShadingModel::Stylised,
             denoise: Denoise::Filtered,
+            physical: PhysicalOptions::default(),
+            fog_shafts: true,
+            view_range: 0.0,
+            sun_shadow_reach: 0.0,
         }
     }
 }
 
 impl RenderConfig {
+    /// The default settings for `shading`: [`RenderConfig::default`] with `shading` set and
+    /// `rcas_sharpness` at that model's own default ([`STYLISED_RCAS_SHARPNESS`] `0.45`, or
+    /// [`PHYSICAL_RCAS_SHARPNESS`] `0.15`).
+    pub fn for_shading(shading: ShadingModel) -> Self {
+        Self { shading, rcas_sharpness: Self::default_rcas_sharpness(shading), ..Self::default() }
+    }
+
+    /// The RCAS sharpening default of `shading`: `0.45` stylised, `0.15` physical (the physical
+    /// image carries finer real detail and noise that stronger sharpening turns into grain).
+    pub fn default_rcas_sharpness(shading: ShadingModel) -> f32 {
+        match shading {
+            ShadingModel::Physical => PHYSICAL_RCAS_SHARPNESS,
+            ShadingModel::Stylised => STYLISED_RCAS_SHARPNESS,
+        }
+    }
+
+    /// Switch to `shading` (what `--shading` does): sets the model and, when `rcas_sharpness` is
+    /// still at the default of either model, writes the new model's default, so the field says
+    /// what the frame uses. A sharpness that was set by hand is kept.
+    pub fn set_shading(&mut self, shading: ShadingModel) {
+        self.shading = shading;
+        let unset = [ShadingModel::Stylised, ShadingModel::Physical]
+            .iter()
+            .any(|&m| (self.rcas_sharpness - Self::default_rcas_sharpness(m)).abs() < 1.0e-6);
+        if unset {
+            self.rcas_sharpness = Self::default_rcas_sharpness(shading);
+        }
+    }
+
+    /// For code that switched models by assigning `shading` (as a game's `adjust_render_config`
+    /// may): when `shading` differs from `before.shading` and `rcas_sharpness` was left as it was
+    /// in `before`, do what [`RenderConfig::set_shading`] does, so a sharpening default written
+    /// for one model (`--shading physical` writes `0.15`) does not stay on the other model's
+    /// frames. A sharpness the code changed in the same step is kept. The app runs this after
+    /// every `adjust_render_config`.
+    pub fn follow_shading_change(&mut self, before: &RenderConfig) {
+        if self.shading != before.shading && self.rcas_sharpness.to_bits() == before.rcas_sharpness.to_bits() {
+            self.set_shading(self.shading);
+        }
+    }
+
     /// RCAS sharpening strength handed to the upscaler for `shading`: physical mode uses
     /// [`PHYSICAL_RCAS_SHARPNESS`] (`0.15`) when `rcas_sharpness` is still at the stylised
     /// default ([`STYLISED_RCAS_SHARPNESS`], `0.45`), while preserving explicit overrides.
+    /// So `0.45` cannot be asked for in physical mode: it reads as "not set". Write the value
+    /// you mean with [`RenderConfig::for_shading`] or [`RenderConfig::default_rcas_sharpness`]
+    /// (the app and CLI do when `--shading` is parsed), and use e.g. `0.449` for the stylised
+    /// strength on a physical frame.
     pub fn effective_rcas_sharpness(&self, shading: ShadingModel) -> f32 {
         if shading == ShadingModel::Physical && (self.rcas_sharpness - STYLISED_RCAS_SHARPNESS).abs() < 1.0e-6 {
             PHYSICAL_RCAS_SHARPNESS
@@ -313,48 +434,75 @@ impl RenderConfig {
             self.rcas_sharpness
         }
     }
-}
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FlashlightState {
-    pub enabled: bool,
-    pub intensity: f32,
-    pub range: f32,
-    pub spot_cos: f32,
-}
+    /// The primary-ray range in cells that `shading` traces with: [`RenderConfig::view_range`]
+    /// clamped to [`MIN_PRIMARY_RANGE`]..=the model's default, or that default
+    /// ([`STYLISED_PRIMARY_RANGE`], [`PHYSICAL_PRIMARY_RANGE`]) when `view_range` is 0, negative
+    /// or not finite. Written to `EnvUniforms.ranges.x`; pass it to the CPU twins
+    /// (`march_primary`, `march_physical`, [`trace_primary_with_mesh_layers`]).
+    pub fn primary_range(&self, shading: ShadingModel) -> f32 {
+        let default = match shading {
+            ShadingModel::Stylised => STYLISED_PRIMARY_RANGE,
+            ShadingModel::Physical => PHYSICAL_PRIMARY_RANGE,
+        };
+        if self.view_range.is_finite() && self.view_range > 0.0 {
+            self.view_range.clamp(MIN_PRIMARY_RANGE, default)
+        } else {
+            default
+        }
+    }
 
-impl Default for FlashlightState {
-    fn default() -> Self {
-        Self { enabled: false, intensity: 2.2, range: 12.0, spot_cos: 0.86 }
+    /// The reach in cells of physical sun shadow rays: [`RenderConfig::sun_shadow_reach`] clamped
+    /// to [`MIN_SUN_SHADOW_REACH`]..=[`SUN_SHADOW_REACH`], or [`SUN_SHADOW_REACH`] when it is 0,
+    /// negative or not finite. Written to `EnvUniforms.ranges.z`.
+    pub fn effective_sun_shadow_reach(&self) -> f32 {
+        if self.sun_shadow_reach.is_finite() && self.sun_shadow_reach > 0.0 {
+            self.sun_shadow_reach.clamp(MIN_SUN_SHADOW_REACH, SUN_SHADOW_REACH)
+        } else {
+            SUN_SHADOW_REACH
+        }
     }
 }
 
-/// Geometric emitter shape of a [`DynamicLightInput`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[repr(u32)]
-pub enum LightShape {
-    #[default]
-    Point = 0,
-    Sphere = 1,
-    Rect = 2,
-    Disc = 3,
+/// The camera headlamp of a frame ([`FrameScene::flashlight`]): a spot light at the eye along
+/// the view, analytic and unshadowed. Build it with `..FlashlightState::default()`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlashlightState {
+    pub enabled: bool,
+    /// Strength in stylised shading (stylised units, default 2.2). Physical shading ignores it
+    /// and uses `candela`.
+    pub intensity: f32,
+    /// Reach in cells (default 12): the beam is windowed to nothing at this distance.
+    pub range: f32,
+    /// Cosine of the cone's half-angle where the beam starts (default 0.86, about 31 degrees);
+    /// it reaches full strength 0.10 above that.
+    pub spot_cos: f32,
+    /// Beam colour, linear RGB (default a warm white, `[1.0, 0.94, 0.82]`), in both shading models.
+    pub color: [f32; 3],
+    /// Axial luminous intensity in candela used by physical shading (default
+    /// [`DEFAULT_FLASHLIGHT_CANDELA`], a handheld LED torch). Stylised shading ignores it.
+    pub candela: f32,
 }
 
-/// Photometric intensity units of a [`DynamicLightInput`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[repr(u8)]
-pub enum LightUnits {
-    /// Legacy stylised intensity scale (`DYN_CD_PER_UNIT` cd/unit in physical mode;
-    /// sRGB `color` decoded by the shader).
-    #[default]
-    Stylised = 0,
-    /// Luminous intensity in candela (cd = lm/sr); `color` is linear RGB.
-    Candela = 1,
-    /// Total luminous flux in lumens (lm), converted to axial candela per shape; `color` is linear RGB.
-    Lumens = 2,
+/// Default [`FlashlightState::candela`]: 2,000 cd, a handheld LED torch (about 220 lux at 3 m).
+pub const DEFAULT_FLASHLIGHT_CANDELA: f32 = 2_000.0;
+
+impl Default for FlashlightState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            intensity: 2.2,
+            range: 12.0,
+            spot_cos: 0.86,
+            color: [1.0, 0.94, 0.82],
+            candela: DEFAULT_FLASHLIGHT_CANDELA,
+        }
+    }
 }
+
+/// Emitter shape and photometric units of a [`DynamicLightInput`] (defined in `manifold-core`
+/// so that `manifold_core::world::DynamicLightDef` can carry them).
+pub use manifold_core::world::{LightShape, LightUnits};
 
 /// Physical candela per unit of stylised [`DynamicLightInput::intensity`] (`DYN_CD_PER_UNIT` in WGSL).
 pub const DYN_CD_PER_UNIT: f32 = 13_659.84;
@@ -405,6 +553,11 @@ pub struct DynamicLightInput {
     pub sampled_emitter: bool,
     /// Photometric profile index into `LightProfiles` (`0` = none / uniform).
     pub profile_id: u16,
+    /// For a [`LightUnits::Candela`] / [`LightUnits::Lumens`] light: its strength in stylised
+    /// units in a stylised frame, instead of the converted `intensity` (`<= 0`, the default,
+    /// converts; see [`stylised_dynamic_light`]). For lights authored with one strength per
+    /// shading model, such as the players' flashlight.
+    pub stylised_intensity: f32,
 }
 
 impl Default for DynamicLightInput {
@@ -426,6 +579,7 @@ impl Default for DynamicLightInput {
             casts_shadow: true,
             sampled_emitter: false,
             profile_id: 0,
+            stylised_intensity: 0.0,
         }
     }
 }
@@ -529,6 +683,8 @@ struct RenderUniforms {
     vfx_counts: [u32; 4],
     /// x = [`FrameScene::view_player`].
     view_player: [u32; 4],
+    /// rgb = [`FlashlightState::color`] (linear), w = [`FlashlightState::candela`].
+    flash_color_cd: [f32; 4],
 }
 
 /// Cell-override region stored inside one of the three shared mesh texture array classes
@@ -552,9 +708,10 @@ struct CustomPbrUniform {
     /// Per slot: `x` = size of one override image in cells (`scale`, `[0.001, 1]`);
     /// `y` = normal convention, 0 = DirectX (green down, -Y; the engine's own maps and the
     /// default), 1 = OpenGL (+Y) (R18a); `z` = image upright, 0 = today's orientation,
-    /// 1 = upright (R18a); `w` = reserved (0).
+    /// 1 = upright (R18a); `w` = image drift along `u` in image repeats per second (0 = still).
     params: [[f32; 4]; 256],
-    /// Secondary per-slot parameters (world-UV scale, macro strength, detail/hex, scroll).
+    /// Secondary per-slot parameters (world-UV scale, macro strength and hue, anti-tiling and
+    /// the triplanar flag, image drift along `v`); see [`surface_params`].
     params2: [[f32; 4]; 256],
     /// Mean linear base colour (rgb, exact sRGB EOTF) and mean roughness (a) for probe shading.
     mean: [[f32; 4]; 256],
@@ -592,6 +749,9 @@ impl CustomPbrUniform {
         for (p, &[y, z]) in self.params.iter_mut().zip(&yz) {
             p[1] = y;
             p[2] = z;
+        }
+        for (p, rate) in self.params.iter_mut().zip(&surface_params::scroll_rates(assets)) {
+            p[3] = rate[0];
         }
         self.params2 = surface_params::params2(assets);
         self.mean = probes::material_means(assets);
@@ -947,6 +1107,7 @@ pub struct Renderer {
     mesh_materials: mesh_materials::MeshMaterialTable,
     environment: environment::Environment,
     probes: probes::Probes,
+    fog_shafts: fog_shafts::FogShafts,
     light_profiles: light_profiles::LightProfiles,
     cell_runs: cell_runs::CellRuns,
     instances: instances::InstancePrep,
@@ -1205,6 +1366,7 @@ impl Renderer {
         let mesh_materials = mesh_materials::MeshMaterialTable::new(device, queue);
         let environment = environment::Environment::new(device, queue);
         let probes = probes::Probes::new(device, queue);
+        let fog_shafts = fog_shafts::FogShafts::new(device, queue);
         let light_profiles = light_profiles::LightProfiles::new(device, queue);
         let cell_runs = cell_runs::CellRuns::new(device, queue);
         let instances = instances::InstancePrep::default();
@@ -1297,6 +1459,7 @@ impl Renderer {
             mesh_materials,
             environment,
             probes,
+            fog_shafts,
             light_profiles,
             cell_runs,
             instances,
@@ -1822,9 +1985,11 @@ impl Renderer {
     /// `AssetRegistry::large_mesh_textures`; triangles name them with `MESH_TEX_LARGE_BIT`), with
     /// full mip chains. On a device where [`large_mesh_texture_size_for`] is 256 every layer is
     /// stored reduced to `256x256` (area filter): still textured, only less detailed. Layers past
-    /// [`manifold_assets::LARGE_MESH_TEXTURE_LAYERS`] (or the device's array limit) are dropped
-    /// and render untextured. Returns a warning (also printed) when layers were reduced or
-    /// dropped.
+    /// what one array may hold ([`manifold_assets::MAX_CLASS_ARRAY_BYTES`] over 5.3 MiB per
+    /// mipmapped layer, 288 layers, or the device's `max_texture_array_layers` if lower; the
+    /// registry's own limit, [`manifold_assets::LARGE_MESH_TEXTURE_LAYERS`] by default, is
+    /// smaller) are dropped and render untextured. Returns a warning (also printed) when layers
+    /// were reduced or dropped.
     pub fn upload_large_mesh_textures<L: AsRef<[u8]>>(
         &mut self,
         device: &wgpu::Device,
@@ -3285,6 +3450,17 @@ impl Renderer {
         self.physical.is_some()
     }
 
+    /// The shading model frames are drawn with right now: [`ShadingModel::Physical`] only when
+    /// [`RenderConfig::shading`] asks for it and the physical pipelines are prepared, else
+    /// [`ShadingModel::Stylised`] (`config.shading` alone is the model that was requested).
+    pub fn active_shading(&self) -> ShadingModel {
+        if self.config.shading == ShadingModel::Physical && self.physical.is_some() {
+            ShadingModel::Physical
+        } else {
+            ShadingModel::Stylised
+        }
+    }
+
     pub fn compile_times(&self) -> CompileTimes {
         self.compile_times
     }
@@ -3473,6 +3649,8 @@ impl Renderer {
         let ids_map = ids_stage.slice(..).get_mapped_range().expect(READBACK_FAILED);
 
         let aspect = rw as f32 / rh as f32;
+        let primary_range =
+            self.config.primary_range(if phys { ShadingModel::Physical } else { ShadingModel::Stylised });
         let mut total = 0usize;
         let mut exact_matches = 0usize;
         let mut max_dist_diff = 0.0f32;
@@ -3486,9 +3664,9 @@ impl Renderer {
                 let nx = ((px as f32 + 0.5) / rw as f32) * 2.0 - 1.0;
                 let dir = camera.ray(nx, ny, aspect);
                 let cpu_hit = if phys {
-                    march_physical(world, camera.cell, camera.pos, dir, PHYSICAL_PRIMARY_RANGE, PHYSICAL_MAX_RAY_STEPS)
+                    march_physical(world, camera.cell, camera.pos, dir, primary_range, PHYSICAL_MAX_RAY_STEPS)
                 } else {
-                    march(world, camera.cell, camera.pos, dir, PARITY_RANGE, PARITY_MAX_STEPS)
+                    march_primary(world, camera.cell, camera.pos, dir, primary_range, PARITY_MAX_STEPS)
                 };
 
                 let p_off = (px * 16) as usize;
@@ -4138,6 +4316,37 @@ fn pack_dynamic_lights_in_order(
     dropped
 }
 
+/// The [`LightUnits::Stylised`] light that stands for `dl` in a stylised frame.
+///
+/// The stylised lighting pass reads every dynamic light's colour as sRGB-like (raised to 2.2)
+/// and its intensity in stylised units, whatever its units flag says, so a candela or lumen
+/// light is converted before packing: axial candela divided by [`DYN_CD_PER_UNIT`], the linear
+/// colour raised to 1/2.2, and a derived reach (`radius <= 0`) fixed at the physical light's own
+/// reach. A light that is already stylised is returned unchanged. Shape, size and the shadow
+/// switch are kept, although stylised shading lights from the centre and casts no shadows.
+/// A positive [`DynamicLightInput::stylised_intensity`] is used as the strength instead.
+pub fn stylised_dynamic_light(dl: &DynamicLightInput) -> DynamicLightInput {
+    if dl.units == LightUnits::Stylised {
+        return *dl;
+    }
+    let cd = match dl.units {
+        LightUnits::Lumens => dl.intensity.max(0.0) / light_flux_divisor(dl.shape, dl.two_sided),
+        _ => dl.intensity.max(0.0),
+    };
+    let to_srgb_like = |c: f32| if c.is_finite() { c.max(0.0).powf(1.0 / 2.2) } else { c };
+    DynamicLightInput {
+        color: dl.color.map(to_srgb_like),
+        intensity: if dl.stylised_intensity.is_finite() && dl.stylised_intensity > 0.0 {
+            dl.stylised_intensity
+        } else {
+            cd / DYN_CD_PER_UNIT
+        },
+        radius: if dl.radius.is_finite() && dl.radius <= 0.0 { derived_light_reach(dl) } else { dl.radius },
+        units: LightUnits::Stylised,
+        ..*dl
+    }
+}
+
 /// Convert a fitted [`manifold_assets::EmissiveMeshLight`] into a physical [`DynamicLightInput`]
 /// marked `sampled_emitter: true`, `casts_shadow: true`, `units: LightUnits::Lumens`, and
 /// `radius: 0.0` (intensity-derived reach).
@@ -4164,6 +4373,7 @@ pub fn dynamic_light_from_emissive(e: &manifold_assets::EmissiveMeshLight) -> Dy
         casts_shadow: true,
         sampled_emitter: true,
         profile_id: 0,
+        stylised_intensity: 0.0,
     }
 }
 
@@ -5479,6 +5689,7 @@ mod tests {
             ("mesh_materials", r.mesh_materials.memory_entries(), Some(65_536)),
             ("environment", r.environment.memory_entries(), Some(8)),
             ("probes", r.probes.memory_entries(), Some(8)),
+            ("fog_shafts", r.fog_shafts.memory_entries(), Some(1)),
             ("light_profiles", r.light_profiles.memory_entries(), Some(LIGHT_PROFILES_BYTES)),
             ("cell_runs", r.cell_runs.memory_entries(), Some(16)),
             ("denoise", r.denoise.memory_entries(), None),

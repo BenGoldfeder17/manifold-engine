@@ -1258,10 +1258,10 @@ pub fn starter_physics_proving_grounds_blueprint() -> LevelBlueprint {
             },
         ],
         lights: vec![
-            BlueprintLightDef { id: "launchpad_glow".into(), room: "kinetic_atrium".into(), x: 4.5, y: 4.5, z: 0.45, color: [0.18, 0.98, 0.72], intensity: 3.4, radius: 4.0, flicker: 0.0, spot_dir: [0.0; 3], spot_cos: 0.0 },
-            BlueprintLightDef { id: "low_g_core".into(), room: "low_g_dome".into(), x: 2.5, y: 2.5, z: 1.65, color: [0.68, 0.34, 1.0], intensity: 3.8, radius: 5.5, flicker: 0.0, spot_dir: [0.0; 3], spot_cos: 0.0 },
-            BlueprintLightDef { id: "pool_caustic".into(), room: "buoyancy_pool".into(), x: 2.5, y: 2.0, z: 0.9, color: [0.22, 0.84, 1.0], intensity: 2.8, radius: 5.0, flicker: 0.0, spot_dir: [0.0; 3], spot_cos: 0.0 },
-            BlueprintLightDef { id: "ice_portal_glow".into(), room: "ice_glide_lane".into(), x: 0.6, y: 1.5, z: 1.1, color: [0.42, 0.92, 1.0], intensity: 3.0, radius: 4.0, flicker: 0.0, spot_dir: [0.0; 3], spot_cos: 0.0 },
+            BlueprintLightDef { id: "launchpad_glow".into(), room: "kinetic_atrium".into(), x: 4.5, y: 4.5, z: 0.45, color: [0.18, 0.98, 0.72], intensity: 3.4, radius: 4.0, flicker: 0.0, spot_dir: [0.0; 3], spot_cos: 0.0, ..BlueprintLightDef::default() },
+            BlueprintLightDef { id: "low_g_core".into(), room: "low_g_dome".into(), x: 2.5, y: 2.5, z: 1.65, color: [0.68, 0.34, 1.0], intensity: 3.8, radius: 5.5, flicker: 0.0, spot_dir: [0.0; 3], spot_cos: 0.0, ..BlueprintLightDef::default() },
+            BlueprintLightDef { id: "pool_caustic".into(), room: "buoyancy_pool".into(), x: 2.5, y: 2.0, z: 0.9, color: [0.22, 0.84, 1.0], intensity: 2.8, radius: 5.0, flicker: 0.0, spot_dir: [0.0; 3], spot_cos: 0.0, ..BlueprintLightDef::default() },
+            BlueprintLightDef { id: "ice_portal_glow".into(), room: "ice_glide_lane".into(), x: 0.6, y: 1.5, z: 1.1, color: [0.42, 0.92, 1.0], intensity: 3.0, radius: 4.0, flicker: 0.0, spot_dir: [0.0; 3], spot_cos: 0.0, ..BlueprintLightDef::default() },
         ],
         triggers: vec![BlueprintTriggerDef {
             id: "enter_low_g_trigger".into(),
@@ -1680,9 +1680,9 @@ pub fn starter_zen_garden_blueprint() -> LevelBlueprint {
             },
         ],
         lights: vec![
-            BlueprintLightDef { id: "lantern_light_1".into(), room: "lotus_courtyard".into(), x: 1.8, y: 3.4, z: 0.9, color: [1.0, 0.78, 0.42], intensity: 2.8, radius: 4.5, flicker: 0.0, spot_dir: [0.0; 3], spot_cos: 0.0 },
-            BlueprintLightDef { id: "lantern_light_2".into(), room: "lotus_courtyard".into(), x: 4.8, y: 4.2, z: 0.9, color: [1.0, 0.78, 0.42], intensity: 2.8, radius: 4.5, flicker: 0.0, spot_dir: [0.0; 3], spot_cos: 0.0 },
-            BlueprintLightDef { id: "tea_hearth_glow".into(), room: "jade_tea_pavilion".into(), x: 2.5, y: 1.0, z: 0.65, color: [1.0, 0.56, 0.24], intensity: 3.2, radius: 4.8, flicker: 0.15, spot_dir: [0.0; 3], spot_cos: 0.0 },
+            BlueprintLightDef { id: "lantern_light_1".into(), room: "lotus_courtyard".into(), x: 1.8, y: 3.4, z: 0.9, color: [1.0, 0.78, 0.42], intensity: 2.8, radius: 4.5, flicker: 0.0, spot_dir: [0.0; 3], spot_cos: 0.0, ..BlueprintLightDef::default() },
+            BlueprintLightDef { id: "lantern_light_2".into(), room: "lotus_courtyard".into(), x: 4.8, y: 4.2, z: 0.9, color: [1.0, 0.78, 0.42], intensity: 2.8, radius: 4.5, flicker: 0.0, spot_dir: [0.0; 3], spot_cos: 0.0, ..BlueprintLightDef::default() },
+            BlueprintLightDef { id: "tea_hearth_glow".into(), room: "jade_tea_pavilion".into(), x: 2.5, y: 1.0, z: 0.65, color: [1.0, 0.56, 0.24], intensity: 3.2, radius: 4.8, flicker: 0.15, spot_dir: [0.0; 3], spot_cos: 0.0, ..BlueprintLightDef::default() },
         ],
         triggers: vec![],
         doors: vec![],

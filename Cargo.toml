@@ -55,6 +55,8 @@ naga = { version = "30.0.2", features = ["wgsl-in"] }
 winit = "0.30"
 pollster = "0.4"
 bytemuck = { version = "1.25", features = ["derive"] }
+# Persistent worker pool for posing animated meshes (manifold-assets)
+rayon-core = "1.12"
 
 # Serialization & declarative blueprints (TOML / RON / JSON)
 serde = { version = "1.0", features = ["derive"] }

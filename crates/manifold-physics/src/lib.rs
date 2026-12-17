@@ -5,20 +5,28 @@
 //!   wall-jumping, mid-air double-jumping, crouch power-sliding, material-driven ice/mud/trampoline friction,
 //!   swimming buoyancy, low-G/zero-G zones, standing on dynamic stacked crates, and seamless portal/lift crossing.
 //! - [`PhysicsWorld`] & [`RigidBody`]: CCD sub-stepped 3D rigid bodies with 4-iteration 3D stacking &
-//!   cross-portal body-vs-body collisions, sleeping & island waking, angular torque/tilt wobble,
+//!   cross-portal body-vs-body collisions (pairs are found per cell, so static colliders are free: a forest
+//!   of thousands of [`RigidBody::static_hitbox`] bodies costs nothing in the solver), sleeping & island waking,
+//!   angular torque/tilt wobble,
 //!   gravity-gun object carrying (`step_carry_grab`), fracture/shatter debris spawning (`spawn_shatter_debris`),
 //!   and Non-Euclidean Möbius/portal velocity + chirality transforms.
 //! - [`ForceField`]: Portal-aware 3D force fields (`GravityZone`, `WaterBuoyancy`, `WindTunnel`, `VortexAttractor`, `JumpPad`).
 //! - [`PhysicsConstraint`]: Portal-aware joints (`DistanceRope` with tension breaking, `SpringDamper`, `SliderRail`, `MotorSpinner`).
 //! - [`PhysicsMaterial`] & [`surface_physics`]: Material-driven surface physics across all 128 Manifold PBR materials.
 //! - [`Projectile`], [`PhysicsWorld::cast_ray`], [`PhysicsWorld::apply_radial_impulse`], & [`TriggerVolume`].
+//! - [`query`]: spatial queries over the bodies for game code ([`PhysicsWorld::overlap_circle`],
+//!   [`PhysicsWorld::overlap_box`], [`PhysicsWorld::any_overlap_circle`], [`PhysicsWorld::push_out_circle`],
+//!   [`PhysicsWorld::cast_ray_with`]) with a per-cell [`BodyIndex`] for many queries a frame.
 
 #![forbid(unsafe_code)]
 
+mod broadphase;
 pub mod character;
 pub mod constraints;
 pub mod fields;
 pub mod materials;
+pub mod npc_bodies;
+pub mod query;
 pub mod rigid;
 
 pub use character::{
@@ -28,6 +36,8 @@ pub use character::{
 pub use constraints::{ConstraintId, PhysicsConstraint, solve_constraints};
 pub use fields::{FieldSample, ForceField, sample_fields_at};
 pub use materials::{PhysicsMaterial, surface_physics};
+pub use npc_bodies::{NpcBlockers, NpcSeparation};
+pub use query::{BodyIndex, BodyOverlap, OverlapQuery, box_box_contact_xy};
 pub use rigid::DEFAULT_SPLASH_DAMAGE;
 pub use rigid::{
     BodyId, ColliderShape, DEFAULT_EXPLOSION_DAMAGE, ExplosionHit, MAX_PLAYER_BODY_REACH, MAX_PLAYER_BODY_STEPS,

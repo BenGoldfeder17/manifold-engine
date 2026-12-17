@@ -48,6 +48,7 @@ fn mapped_256_mesh(id: &str) -> MeshAsset {
         normal_layer: 1,
         orm_layer: 2,
         emissive_layer: 3,
+        metallic: 1.0,
         ..MeshMaterial::default()
     };
     MeshAsset::finish_full_with_options(
@@ -146,6 +147,7 @@ fn baseline_device_stores_large_data_layers_reduced_by_kind() {
         name: "large_data".into(),
         base_layer: MESH_TEX_LARGE_BIT,
         orm_layer: MESH_TEX_LARGE_BIT | 1,
+        metallic: 1.0,
         ..MeshMaterial::default()
     };
     let mesh = MeshAsset::finish_full_with_options(
@@ -198,6 +200,7 @@ fn upload_mesh_assets_1024_cost() {
         base_layer: MESH_TEX_LARGE_BIT,
         normal_layer: MESH_TEX_LARGE_BIT | 1,
         orm_layer: MESH_TEX_LARGE_BIT | 2,
+        metallic: 1.0,
         ..MeshMaterial::default()
     };
     let mesh = MeshAsset::finish_full_with_options(

@@ -89,7 +89,8 @@ const RESOLVE_BUF_BYTES: u64 = (TIMER_QUERY_COUNT as u64 / 2) * PAIR_STRIDE_BYTE
 /// Maximum plausible duration in milliseconds (10 seconds); anything larger is dropped as an artefact.
 const MAX_PASS_MS: f64 = 10_000.0;
 
-/// GPU time of one frame's passes, read back two frames after it was rendered.
+/// GPU time of one frame's passes: read back two frames after it was rendered
+/// ([`GpuTimer::latest`]), or right after it with a wait ([`GpuTimer::collect_blocking`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PassTimings {
     /// Milliseconds per pass that wrote both its timestamps this frame, in [`PassId`] order. A
@@ -253,6 +254,60 @@ impl TimerResources {
     }
 }
 
+/// Read every map buffer whose mapping finished into [`PassTimings`], unmap it and free its
+/// slot (a failed mapping only frees the slot). Returns the newest frame read, if any.
+fn reap_slots(res: &mut TimerResources, period_ns: f64) -> Option<PassTimings> {
+    let mut newest: Option<PassTimings> = None;
+    for slot in &mut res.slots {
+        match slot.state.load(Ordering::Acquire) {
+            SLOT_READY => {
+                let read_result = {
+                    let slice = slot.buf.slice(..);
+                    match slice.get_mapped_range() {
+                        Ok(view) => {
+                            let mut ticks = [0u64; PassId::ALL.len() * 2];
+                            for i in 0..PassId::ALL.len() {
+                                let off = i * PAIR_STRIDE_BYTES as usize;
+                                if off + 16 <= view.len() {
+                                    ticks[2 * i] = u64::from_le_bytes(view[off..off + 8].try_into().unwrap());
+                                    ticks[2 * i + 1] = u64::from_le_bytes(view[off + 8..off + 16].try_into().unwrap());
+                                }
+                            }
+                            Some(PassTimings::from_ticks(&ticks, slot.written, period_ns, slot.frame))
+                        }
+                        Err(_) => None,
+                    }
+                };
+                slot.buf.unmap();
+                slot.state.store(SLOT_FREE, Ordering::Release);
+                if let Some(timings) = read_result
+                    && newest.as_ref().is_none_or(|prev| timings.frame >= prev.frame)
+                {
+                    newest = Some(timings);
+                }
+            }
+            SLOT_FAILED => {
+                slot.state.store(SLOT_FREE, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+    newest
+}
+
+/// Start mapping every map buffer a submitted frame copied its timestamps into.
+fn start_mapping(res: &mut TimerResources) {
+    for slot in &mut res.slots {
+        if slot.state.load(Ordering::Acquire) == SLOT_COPIED {
+            slot.state.store(SLOT_MAPPING, Ordering::Release);
+            let flag = Arc::clone(&slot.state);
+            slot.buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+                flag.store(if res.is_ok() { SLOT_READY } else { SLOT_FAILED }, Ordering::Release);
+            });
+        }
+    }
+}
+
 /// The renderer's pass timer. Created by `Renderer::new` with no GPU resources; the query set
 /// and buffers are created by the first [`Self::begin_frame`] while enabled on a device with
 /// `TIMESTAMP_QUERY`.
@@ -319,52 +374,14 @@ impl GpuTimer {
         let _ = device.poll(wgpu::PollType::Poll);
 
         // 1. Reap completed or failed mappings.
-        for slot in &mut res.slots {
-            match slot.state.load(Ordering::Acquire) {
-                SLOT_READY => {
-                    let read_result = {
-                        let slice = slot.buf.slice(..);
-                        match slice.get_mapped_range() {
-                            Ok(view) => {
-                                let mut ticks = [0u64; PassId::ALL.len() * 2];
-                                for i in 0..PassId::ALL.len() {
-                                    let off = i * PAIR_STRIDE_BYTES as usize;
-                                    if off + 16 <= view.len() {
-                                        ticks[2 * i] = u64::from_le_bytes(view[off..off + 8].try_into().unwrap());
-                                        ticks[2 * i + 1] =
-                                            u64::from_le_bytes(view[off + 8..off + 16].try_into().unwrap());
-                                    }
-                                }
-                                Some(PassTimings::from_ticks(&ticks, slot.written, self.period_ns, slot.frame))
-                            }
-                            Err(_) => None,
-                        }
-                    };
-                    slot.buf.unmap();
-                    slot.state.store(SLOT_FREE, Ordering::Release);
-                    if let Some(timings) = read_result
-                        && self.latest.as_ref().is_none_or(|prev| timings.frame >= prev.frame)
-                    {
-                        self.latest = Some(timings);
-                    }
-                }
-                SLOT_FAILED => {
-                    slot.state.store(SLOT_FREE, Ordering::Release);
-                }
-                _ => {}
-            }
+        if let Some(timings) = reap_slots(res, self.period_ns)
+            && self.latest.as_ref().is_none_or(|prev| timings.frame >= prev.frame)
+        {
+            self.latest = Some(timings);
         }
 
         // 2. Start mapping any buffer copied in an earlier submitted frame.
-        for slot in &mut res.slots {
-            if slot.state.load(Ordering::Acquire) == SLOT_COPIED {
-                slot.state.store(SLOT_MAPPING, Ordering::Release);
-                let flag = Arc::clone(&slot.state);
-                slot.buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
-                    flag.store(if res.is_ok() { SLOT_READY } else { SLOT_FAILED }, Ordering::Release);
-                });
-            }
-        }
+        start_mapping(res);
 
         // 3. Pick a free slot for this frame.
         for (idx, slot) in res.slots.iter_mut().enumerate() {
@@ -451,6 +468,33 @@ impl GpuTimer {
         slot.state.store(SLOT_COPIED, Ordering::Release);
     }
 
+    /// The timings of the frame just rendered, read now instead of two frames later: starts
+    /// mapping every copied map buffer, waits for the GPU (`PollType::wait_indefinitely`), reads
+    /// the buffers into [`Self::latest`] and frees them, so the next [`Self::begin_frame`] finds
+    /// both free and no frame is dropped.
+    ///
+    /// Precondition: the encoder of the last [`Self::begin_frame`] / [`Self::end_frame`] pair has
+    /// been submitted. Returns `None` while timing is off or unsupported, before the first frame,
+    /// when the last frame wrote no pass, or when the wait or the mapping failed. Called again
+    /// before another [`Self::begin_frame`], it returns the same frame again (`frame` says
+    /// which), so call it only for a timer that has just timed a frame. A blocking read for
+    /// headless tools; a window keeps using [`Self::latest`].
+    pub fn collect_blocking(&mut self, device: &wgpu::Device) -> Option<PassTimings> {
+        if !self.supported || !self.enabled {
+            return None;
+        }
+        let res = self.res.as_mut()?;
+        start_mapping(res);
+        let waited = device.poll(wgpu::PollType::wait_indefinitely()).is_ok();
+        if let Some(timings) = reap_slots(res, self.period_ns)
+            && self.latest.as_ref().is_none_or(|prev| timings.frame >= prev.frame)
+        {
+            self.latest = Some(timings);
+        }
+        let last_frame = self.frames_begun.checked_sub(1)?;
+        self.latest.as_ref().filter(|t| waited && t.frame == last_frame).cloned()
+    }
+
     /// Newest timings read back (two frames old).
     pub fn latest(&self) -> Option<&PassTimings> {
         self.latest.as_ref()
@@ -487,5 +531,17 @@ impl crate::Renderer {
     /// record timestamps.
     pub fn gpu_pass_ms(&self) -> Option<PassTimings> {
         if self.timer.enabled() { self.timer.latest().cloned() } else { None }
+    }
+
+    /// Per-pass GPU timings of the frame this renderer just rendered, waiting for the GPU
+    /// instead of lagging two frames ([`GpuTimer::collect_blocking`]). For headless tools that
+    /// already wait for each frame; a window should keep using [`Self::gpu_pass_ms`].
+    ///
+    /// Precondition: the frame's encoder has been submitted (`render_to_rgba8` submits its own).
+    /// Returns `None` while timing is off, on a device without `TIMESTAMP_QUERY`, or when the
+    /// frame recorded no pass. A renderer that has not rendered since the last call returns
+    /// that same frame again.
+    pub fn wait_gpu_pass_ms(&mut self, device: &wgpu::Device) -> Option<PassTimings> {
+        self.timer.collect_blocking(device)
     }
 }

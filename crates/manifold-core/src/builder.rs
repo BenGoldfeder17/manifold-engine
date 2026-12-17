@@ -267,34 +267,93 @@ impl WorldBuilder {
     /// `(patch.w + 1) * (patch.h + 1)` values, row-major from the south-west corner (corner `(i, j)`
     /// at patch x = i, y = j). Each cell gets the plane through the mean of its four corners with the
     /// mean slopes (exact for planar quads; twisted quads are approximated, so neighbours may differ
-    /// by the twist at shared edges; edge midpoints, which `can_walk` checks, always agree). Checks
+    /// by the twist at shared edges; edge midpoints, which `can_walk` checks, always agree; rays draw
+    /// the wedge between two such planes as floor up to [`crate::consts::TWIST_RISER_MAX`], see
+    /// [`crate::march::entry_below_floor`]). Checks
     /// every cell before changing any (all or nothing). Error for a wrong length, a non-finite height,
     /// or a non-sky cell whose ceiling would end up less than 0.3 cells above the floor.
     ///
     /// Heights are in cells (1 cell = 2 m). For a Euclidean patch laid out by [`Self::grid`] /
-    /// [`Self::euclidean_room`]; the ceilings are not moved.
+    /// [`Self::euclidean_room`]; the ceilings are not moved (fit them with
+    /// [`Self::set_ceil_heights`]). Where two neighbours' floors differ at their shared edge, the
+    /// step face (riser) is drawn with the higher cell's `wall_mat`, not a floor material: see
+    /// [`Self::match_wall_mats_to_floor`].
     pub fn set_floor_heights(&mut self, patch: &Patch, heights: &[f32]) -> Result<(), String> {
+        let planes = self.corner_planes("set_floor_heights", patch, heights)?;
+        for (k, &(id, plane)) in planes.iter().enumerate() {
+            let c = &self.cells[id as usize];
+            if c.ceil_mat != mat::SKY {
+                // The clearance `validate` requires, at the corners and the centre.
+                for (px, py) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)] {
+                    let gap = c.ceil.at(px, py) - plane.at(px, py);
+                    if gap < 0.3 {
+                        let (x, y) = (k % patch.w as usize, k / patch.w as usize);
+                        return Err(format!(
+                            "set_floor_heights: cell {id} (patch ({x}, {y})) would have {gap:.3} cells under its ceiling at ({px}, {py}); at least 0.3 are needed"
+                        ));
+                    }
+                }
+            }
+        }
+        for (id, plane) in planes {
+            self.cells[id as usize].floor = plane;
+        }
+        Ok(())
+    }
+
+    /// Fit every cell's ceiling plane of `patch` from corner heights, the ceiling twin of
+    /// [`Self::set_floor_heights`]: the same `(patch.w + 1) * (patch.h + 1)` absolute heights in
+    /// cells, row-major from the south-west corner, and the same fit ([`Plane::from_corners`]: exact
+    /// for planar quads; a twisted quad is approximated, so neighbouring ceilings may differ by the
+    /// twist along a shared edge while the edge midpoints agree). Works for ordinary ceilings and
+    /// for sky lids (`ceil_mat == mat::SKY`), whose plane is where rising rays become sky.
+    ///
+    /// Checks every cell before changing any (all or nothing). Error for a wrong length, a
+    /// non-finite height, a patch that reaches past the builder, or a non-sky cell whose new
+    /// ceiling would be less than 0.3 cells above its floor at a corner or the centre (the clearance
+    /// `validate` requires; sky-ceiling cells have no limit). Floors and `ceil_mat` are not touched.
+    pub fn set_ceil_heights(&mut self, patch: &Patch, heights: &[f32]) -> Result<(), String> {
+        let planes = self.corner_planes("set_ceil_heights", patch, heights)?;
+        for (k, &(id, plane)) in planes.iter().enumerate() {
+            let c = &self.cells[id as usize];
+            if c.ceil_mat != mat::SKY {
+                for (px, py) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)] {
+                    let gap = plane.at(px, py) - c.floor.at(px, py);
+                    // A non-finite floor gives a NaN gap, which must not pass.
+                    if gap.is_nan() || gap < 0.3 {
+                        let (x, y) = (k % patch.w as usize, k / patch.w as usize);
+                        return Err(format!(
+                            "set_ceil_heights: cell {id} (patch ({x}, {y})) would have {gap:.3} cells above its floor at ({px}, {py}); at least 0.3 are needed"
+                        ));
+                    }
+                }
+            }
+        }
+        for (id, plane) in planes {
+            self.cells[id as usize].ceil = plane;
+        }
+        Ok(())
+    }
+
+    /// The shared part of the corner-height functions: checks `heights` and `patch`, then fits one
+    /// plane per cell of the patch (row-major). `what` is the calling function's name for messages.
+    fn corner_planes(&self, what: &str, patch: &Patch, heights: &[f32]) -> Result<Vec<(CellId, Plane)>, String> {
         let (w, h) = (patch.w as usize, patch.h as usize);
         let want = (w + 1) * (h + 1);
         if heights.len() != want {
             return Err(format!(
-                "set_floor_heights: {} heights for a {}x{} patch, which needs (w + 1) * (h + 1) = {want}",
+                "{what}: {} heights for a {}x{} patch, which needs (w + 1) * (h + 1) = {want}",
                 heights.len(),
                 patch.w,
                 patch.h
             ));
         }
         if let Some(k) = heights.iter().position(|v| !v.is_finite()) {
-            return Err(format!(
-                "set_floor_heights: the height of corner ({}, {}) is {}",
-                k % (w + 1),
-                k / (w + 1),
-                heights[k]
-            ));
+            return Err(format!("{what}: the height of corner ({}, {}) is {}", k % (w + 1), k / (w + 1), heights[k]));
         }
         if patch.base as usize + w * h > self.cells.len() {
             return Err(format!(
-                "set_floor_heights: the {}x{} patch from cell {} reaches past the builder's {} cells",
+                "{what}: the {}x{} patch from cell {} reaches past the builder's {} cells",
                 patch.w,
                 patch.h,
                 patch.base,
@@ -305,33 +364,34 @@ impl WorldBuilder {
         let mut planes = Vec::with_capacity(w * h);
         for y in 0..h {
             for x in 0..w {
-                let (sw, se) = (corner(x, y), corner(x + 1, y));
-                let (nw, ne) = (corner(x, y + 1), corner(x + 1, y + 1));
-                let plane = Plane::sloped(
-                    (sw + se + nw + ne) * 0.25,
-                    ((se - sw) + (ne - nw)) * 0.5,
-                    ((nw - sw) + (ne - se)) * 0.5,
-                );
-                let id = patch.at(x as u32, y as u32);
-                let c = &self.cells[id as usize];
-                if c.ceil_mat != mat::SKY {
-                    // The clearance `validate` requires, at the corners and the centre.
-                    for (px, py) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)] {
-                        let gap = c.ceil.at(px, py) - plane.at(px, py);
-                        if gap < 0.3 {
-                            return Err(format!(
-                                "set_floor_heights: cell {id} (patch ({x}, {y})) would have {gap:.3} cells under its ceiling at ({px}, {py}); at least 0.3 are needed"
-                            ));
-                        }
-                    }
-                }
-                planes.push((id, plane));
+                let plane = Plane::from_corners(corner(x, y), corner(x + 1, y), corner(x, y + 1), corner(x + 1, y + 1));
+                planes.push((patch.at(x as u32, y as u32), plane));
             }
         }
-        for (id, plane) in planes {
-            self.cells[id as usize].floor = plane;
+        Ok(planes)
+    }
+
+    /// Give every cell of `patch` its floor material as its wall material (`wall_mat = floor_mat`),
+    /// so the step faces (risers) between terrain cells of different heights are drawn in the
+    /// ground material instead of the default wall material: a riser takes the `wall_mat` of the
+    /// higher cell. Cells whose floor is `mat::SKY` are skipped. Returns the number of cells
+    /// changed, and 0 (changing nothing) for a patch that reaches past the builder. The cells'
+    /// walls, pillars and soffits change with it, so call it on open terrain, not on rooms.
+    pub fn match_wall_mats_to_floor(&mut self, patch: &Patch) -> usize {
+        if patch.base as usize + patch.w as usize * patch.h as usize > self.cells.len() {
+            return 0;
         }
-        Ok(())
+        let mut changed = 0;
+        for y in 0..patch.h {
+            for x in 0..patch.w {
+                let c = &mut self.cells[patch.at(x, y) as usize];
+                if c.floor_mat != mat::SKY && c.wall_mat != c.floor_mat {
+                    c.wall_mat = c.floor_mat;
+                    changed += 1;
+                }
+            }
+        }
+        changed
     }
 
     /// Paint a band `half_width` cells either side of the polyline `line` (patch coordinates) with
@@ -348,6 +408,12 @@ impl WorldBuilder {
     /// nearest the centre is drawn, and a later call replaces an earlier call's blend. An edge cell
     /// that is already wholly `mat` is left as it is. Only the look changes: physics and
     /// footsteps use each cell's `floor_mat`.
+    ///
+    /// Over floor splats ([`crate::world::FloorSplat`], e.g. from [`Self::paint_floor_splat`]):
+    /// cells wholly inside lose their splat with their blend, and in an edge cell with a valid
+    /// splat the edge becomes the splat's line layer ([`crate::world::FloorLine`]), on top of its
+    /// corner layers, instead of a floor blend (which the splat would hide); a second corner
+    /// layer gives way (the lighter of the two is dropped).
     pub fn paint_floor_band(&mut self, patch: &Patch, line: &[[f32; 2]], half_width: f32, mat: u8) -> usize {
         type V2 = [f32; 2];
         fn closest_on_seg(p: V2, a: V2, b: V2) -> V2 {
@@ -430,11 +496,12 @@ impl WorldBuilder {
                 ks.iter().map(|&k| seg_square_dist(segs[k].0, segs[k].1, [x, y])).fold(f32::MAX, f32::min) < half_width;
             let id = patch.at(i as u32 % patch.w, i as u32 / patch.w) as usize;
             let c = &mut self.cells[id];
-            let before = (c.floor_mat, c.floor_blend);
+            let before = (c.floor_mat, c.floor_blend, c.floor_splat);
             if wholly_inside {
                 c.floor_mat = mat;
                 c.floor_blend = None;
-            } else if reached && !(c.floor_mat == mat && c.floor_blend.is_none()) {
+                c.floor_splat = None;
+            } else if reached && !(c.floor_mat == mat && c.floor_blend.is_none() && c.floor_splat.is_none()) {
                 // The band edge nearest the centre: `half_width` from the closest point `q` of the
                 // line, on the centre's side; the blend line is its tangent there.
                 let centre = [x + 0.5, y + 0.5];
@@ -453,18 +520,180 @@ impl WorldBuilder {
                     let len = (t[0] * t[0] + t[1] * t[1]).sqrt();
                     if len > 0.0 { [-t[1] / len, t[0] / len] } else { [1.0, 0.0] }
                 };
-                c.floor_blend = Some(crate::world::FloorBlend {
-                    mat,
-                    angle: (-u[1]).atan2(-u[0]),
-                    offset: r - half_width,
-                    width: 0.05,
-                });
+                let (angle, offset) = ((-u[1]).atan2(-u[0]), r - half_width);
+                if c.floor_splat.is_some_and(|s| s.check().is_ok()) {
+                    // A splat would hide a floor blend: the edge becomes its line layer, on top.
+                    crate::splat::put_line_layer(c, mat, crate::world::FloorLine::edge(angle, offset, 0.05));
+                } else {
+                    c.floor_blend = Some(crate::world::FloorBlend { mat, angle, offset, width: 0.05 });
+                }
             }
-            if (c.floor_mat, c.floor_blend) != before {
+            if (c.floor_mat, c.floor_blend, c.floor_splat) != before {
                 changed += 1;
             }
         }
         changed
+    }
+
+    /// Paint floor material `mat` over `patch` from a corner weight field, as a floor splat
+    /// ([`crate::world::FloorSplat`]): `corner_weights` has `(patch.w + 1) * (patch.h + 1)` values
+    /// in `0..=1`, row-major from the south-west corner like [`Self::set_floor_heights`] (1 =
+    /// wholly `mat` at that corner). The material's border runs where the interpolated weight
+    /// crosses one half, through cells at any angle and with as many bends as the field has, and
+    /// is continuous from cell to cell because neighbours share their corner values.
+    ///
+    /// Per cell: all four corners 1 makes the cell wholly `mat` (`floor_mat = mat`, no splat, no
+    /// floor blend); all four 0 removes a corner layer of `mat` painted earlier and changes nothing
+    /// else; otherwise the cell gets `mat` as a splat layer over what it shows now (its
+    /// `floor_mat` and any earlier layer). A cell holds two layers: a layer already holding `mat`
+    /// is repainted; when both hold other materials the one with the smaller corner weights is
+    /// dropped. A road's edge stays on top: a valid floor blend (from
+    /// [`Self::paint_floor_band`]) becomes the splat's line layer ([`crate::world::FloorLine`])
+    /// with the same line and width, and next to a line layer (a road's edge or a strip from
+    /// [`Self::paint_floor_strip`]) `mat` takes the one corner layer, under the line. A cell whose
+    /// `floor_mat` is already `mat` and that has no splat is left as it is. New splats take the
+    /// default border ([`crate::world::FloorSplat::DEFAULT_SHARPNESS`], `DEFAULT_NOISE`); change
+    /// it on `cell_mut(id).floor_splat`.
+    ///
+    /// Returns the number of cells changed. Error (changing nothing) for a wrong length, a weight
+    /// that is not finite or outside `0..=1`, or a patch that reaches past the builder. Only the
+    /// look changes: physics and footsteps use each cell's `floor_mat`.
+    pub fn paint_floor_splat(&mut self, patch: &Patch, mat: u8, corner_weights: &[f32]) -> Result<usize, String> {
+        use crate::world::FloorSplat;
+        let (w, h) = (patch.w as usize, patch.h as usize);
+        let want = (w + 1) * (h + 1);
+        if corner_weights.len() != want {
+            return Err(format!(
+                "paint_floor_splat: {} weights for a {}x{} patch, which needs (w + 1) * (h + 1) = {want}",
+                corner_weights.len(),
+                patch.w,
+                patch.h
+            ));
+        }
+        if let Some(k) = corner_weights.iter().position(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) {
+            return Err(format!(
+                "paint_floor_splat: the weight of corner ({}, {}) is {}, outside 0..=1",
+                k % (w + 1),
+                k / (w + 1),
+                corner_weights[k]
+            ));
+        }
+        if patch.base as usize + w * h > self.cells.len() {
+            return Err(format!(
+                "paint_floor_splat: the {}x{} patch from cell {} reaches past the builder's {} cells",
+                patch.w,
+                patch.h,
+                patch.base,
+                self.cells.len()
+            ));
+        }
+        let corner = |i: usize, j: usize| (corner_weights[j * (w + 1) + i] * 255.0).round() as u8;
+        let mut changed = 0;
+        for y in 0..h {
+            for x in 0..w {
+                // The engine's corner order: SE, NE, NW, SW.
+                let wts = [corner(x + 1, y), corner(x + 1, y + 1), corner(x, y + 1), corner(x, y)];
+                let c = &mut self.cells[patch.at(x as u32, y as u32) as usize];
+                let before = (c.floor_mat, c.floor_blend, c.floor_splat);
+                if wts == [255; 4] {
+                    c.floor_mat = mat;
+                    c.floor_blend = None;
+                    c.floor_splat = None;
+                } else if wts == [0; 4] {
+                    // No `mat` here: take back a corner layer of it painted earlier.
+                    if let Some(mut s) = c.floor_splat {
+                        if s.line.is_none() && s.layer_used(1) && s.mats[1] == mat {
+                            s.weights[1] = [0; 4];
+                        } else if s.layer_used(0) && s.mats[0] == mat {
+                            if s.line.is_none() {
+                                (s.mats[0], s.weights[0]) = (s.mats[1], s.weights[1]);
+                                s.weights[1] = [0; 4];
+                            } else {
+                                s.weights[0] = [0; 4];
+                            }
+                        }
+                        c.floor_splat = (s.layer_used(0) || s.layer_used(1)).then_some(s);
+                    }
+                } else if !(c.floor_mat == mat && c.floor_splat.is_none()) {
+                    let mut s = c.floor_splat.unwrap_or_else(|| FloorSplat::new(mat, [0; 4]));
+                    // A floor blend (a road's edge) stays drawn, as the splat's line layer.
+                    if c.floor_splat.is_none()
+                        && let Some(fb) = c.floor_blend.filter(|fb| fb.check().is_ok())
+                    {
+                        s = s.with_line(fb.mat, crate::world::FloorLine::edge(fb.angle, fb.offset, fb.width));
+                    }
+                    let sum = |k: usize| s.weights[k].iter().map(|&v| v as u32).sum::<u32>();
+                    if s.line.is_some() {
+                        // The line layer stays on top: `mat` takes the one corner layer.
+                        (s.mats[0], s.weights[0]) = (mat, wts);
+                    } else if s.layer_used(1) && s.mats[1] == mat {
+                        s.weights[1] = wts;
+                    } else if !s.layer_used(1) && (!s.layer_used(0) || s.mats[0] == mat) {
+                        (s.mats[0], s.weights[0]) = (mat, wts);
+                    } else {
+                        // `mat` goes on top; of two other layers the lighter one is dropped.
+                        if s.layer_used(1) && (s.mats[0] == mat || sum(0) <= sum(1)) {
+                            (s.mats[0], s.weights[0]) = (s.mats[1], s.weights[1]);
+                        }
+                        (s.mats[1], s.weights[1]) = (mat, wts);
+                    }
+                    c.floor_splat = Some(s);
+                    c.floor_blend = None;
+                }
+                if (c.floor_mat, c.floor_blend, c.floor_splat) != before {
+                    changed += 1;
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Give every cell of `patch` the water surface `water` (`Cell::water`), or take it away with
+    /// `None`: one call floods a lake at one level, and the shoreline appears where the terrain
+    /// rises through the surface. Returns the number of cells changed, and 0 (changing nothing)
+    /// for a patch that reaches past the builder or a surface that fails
+    /// [`crate::world::WaterSurface::check`]. Include the shore cells; cells whose floor is wholly
+    /// above the surface simply show no water.
+    pub fn set_water(&mut self, patch: &Patch, water: Option<crate::world::WaterSurface>) -> usize {
+        if patch.base as usize + patch.w as usize * patch.h as usize > self.cells.len()
+            || water.is_some_and(|w| w.check().is_err())
+        {
+            return 0;
+        }
+        let mut changed = 0;
+        for y in 0..patch.h {
+            for x in 0..patch.w {
+                let c = &mut self.cells[patch.at(x, y) as usize];
+                if c.water != water {
+                    c.water = water;
+                    changed += 1;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Fit a water surface to every cell of `patch` from corner heights, for a stream that runs
+    /// downhill or a pond that follows a slope: `heights` is laid out and fitted exactly as in
+    /// [`Self::set_floor_heights`] (`(patch.w + 1) * (patch.h + 1)` absolute heights in cells,
+    /// row-major from the south-west corner; neighbours agree at edge midpoints). `look` gives
+    /// the material, clarity and ripple; its own plane is ignored. Checks everything before
+    /// changing any cell: error for a wrong length, a non-finite height, a patch that reaches
+    /// past the builder, or a `look` that fails its check.
+    pub fn set_water_heights(
+        &mut self,
+        patch: &Patch,
+        heights: &[f32],
+        look: crate::world::WaterSurface,
+    ) -> Result<(), String> {
+        let planes = self.corner_planes("set_water_heights", patch, heights)?;
+        look.check().map_err(|e| format!("set_water_heights: {e}"))?;
+        for (id, plane) in planes {
+            let mut w = look;
+            w.plane = plane;
+            self.cells[id as usize].water = Some(w);
+        }
+        Ok(())
     }
 
     /// Lay `patch`'s cells in texture space with its corner cell `(0, 0)` at `origin`: cell `(x, y)`

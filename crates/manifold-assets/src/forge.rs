@@ -30,7 +30,10 @@ use crate::gltf_mesh::{
     AnimChannel, AnimationClip, ChannelValues, CoordSpace, MeshAsset, MeshImportOptions, MeshNode, PartBuilder,
 };
 use crate::materials::{MaterialAssetDef, builtin_material_defs};
-use crate::math::{QUAT_IDENTITY, normalize3, quat_from_axis_angle};
+use crate::math::{
+    QUAT_IDENTITY, mat4_from_trs, mat4_mul, mat4_transform_point, normalize3, quat_from_axis_angle, quat_mul,
+};
+pub use crate::recipe_anim::{MESH_INTERPOLATIONS, MeshClipRecipe, MeshTrackRecipe};
 use crate::starter::{
     AssetManifest, AudioManifestEntry, EnvironmentManifestEntry, EnvironmentPreset, LevelManifestEntry,
     MaterialManifestEntry, MeshManifestEntry,
@@ -496,17 +499,42 @@ pub const MESH_SHAPES: &[&str] = &[
     "capsule",
     "beam",
     "pipe",
+    "wire",
+    "line",
 ];
 
+/// One node (joint) of a mesh recipe: a rest transform relative to its parent, and optionally a
+/// preset animation. Parts attached to the node (`node = "<name>"`) are in the node's space, so
+/// they move, turn and scale with it and with its parents. Build one in code with
+/// `MeshNodeRecipe { name: "arm".into(), ..Default::default() }`, so later fields keep it compiling.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MeshNodeRecipe {
     pub name: String,
     /// Parent node name (`"root"` when omitted). It must be `root` or a node declared earlier.
     #[serde(default)]
     pub parent: Option<String>,
+    /// Rest position of the node's origin, in its parent's space. It, `anim_duration` and
+    /// `anim_amplitude` must be finite numbers (else an error).
     #[serde(default)]
     pub position: [f32; 3],
+    /// Rest rotation as Euler angles in degrees: about X, then Y, then Z, about the parent's
+    /// axes ([`crate::math::quat_from_euler_deg`]). The node turns about its own origin
+    /// (`position`). Give this or `rotation_quat`, not both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<[f32; 3]>,
+    /// Rest rotation as a quaternion `[x, y, z, w]` (normalised; all zero is an error).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_quat: Option<[f32; 4]>,
+    /// Rest scale per axis (finite and not zero; default `[1, 1, 1]`). A negative component
+    /// mirrors the node's parts and children across that axis (a right arm from a left one);
+    /// their surfaces still face out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<[f32; 3]>,
     /// Animation mode: `"none"`, `"spin_z"`, `"spin_x"`, `"spin_y"`, `"bob_z"`, `"head_look"`, `"sway_x"`.
+    /// The presets of all nodes form one clip called `"default"` (clip 0) and start from the
+    /// node's rest transform: a spinning node with a rest rotation spins about its own turned
+    /// axis. Named clips with keyframes are `[[clips]]` ([`MeshClipRecipe`]).
     #[serde(default = "default_anim_none")]
     pub anim: String,
     /// Seconds per cycle. All animated nodes of a recipe share one clip as long as the longest
@@ -516,6 +544,24 @@ pub struct MeshNodeRecipe {
     pub anim_duration: f32,
     #[serde(default = "default_anim_amp")]
     pub anim_amplitude: f32,
+}
+
+impl Default for MeshNodeRecipe {
+    /// A node with the TOML defaults: no name, child of `root` at its origin, no rotation or
+    /// scale, `anim = "none"` (duration 3 s, amplitude 0.08).
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            parent: None,
+            position: [0.0; 3],
+            rotation: None,
+            rotation_quat: None,
+            scale: None,
+            anim: default_anim_none(),
+            anim_duration: default_anim_duration(),
+            anim_amplitude: default_anim_amp(),
+        }
+    }
 }
 
 fn default_anim_none() -> String {
@@ -549,22 +595,34 @@ fn default_custom_cat() -> String {
     "custom".into()
 }
 
+/// One primitive of a mesh recipe. Build one in code with
+/// `MeshPartRecipe { shape: "cone".into(), ..Default::default() }`, so later fields keep it compiling.
+///
+/// Triangles per shape (`n` = `sides`): box 12; cylinder and frustum `2n` plus `n - 2` per cap;
+/// cone and pyramid `n` plus `n - 2` for the base; sphere `2n * (rings - 1)`; crystal `2n`;
+/// capsule `2n + 2n * (2 * rings - 1)`; torus `2n * minor_sides`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MeshPartRecipe {
-    /// Primitive shape: `"box"`, `"cylinder"`, `"cone"`, `"frustum"`, `"sphere"`, `"torus"`, `"crystal"`, `"pyramid"`, `"capsule"`.
+    /// Primitive shape: `"box"`, `"cylinder"`, `"cone"`, `"frustum"`, `"sphere"`, `"torus"`, `"crystal"`, `"pyramid"`, `"capsule"`, `"wire"`, `"line"`.
     #[serde(default = "default_shape_box")]
     pub shape: String,
     #[serde(default = "default_root_node")]
     pub node: String,
     /// Anchor position: bottom-center `[cx, cy, z0]` for box/cylinder/cone/frustum/crystal/pyramid,
-    /// center `[cx, cy, cz]` for sphere/torus, start point for capsule, one corner for a box given
-    /// by `pos` + `pos2`.
+    /// center `[cx, cy, cz]` for sphere/torus and for a cylinder with `axis = "x"` or `"y"`, start
+    /// point for capsule, one corner for a box given by `pos` + `pos2`.
+    ///
+    /// Like every coordinate of a part (`pos2`, `min`, `max`, `pivot`), it is in the space of the
+    /// part's `node`: relative to that node's origin and turned and scaled with it, not relative
+    /// to the model's origin.
     #[serde(default)]
     pub pos: [f32; 3],
     /// End point for `"capsule"`; for `"box"`, the corner opposite `pos` (the box spans `pos..pos2`).
     #[serde(default)]
     pub pos2: Option<[f32; 3]>,
-    /// Explicit AABB minimum for `"box"`.
+    /// Explicit AABB minimum for `"box"`. With `max` (or `pos` with `pos2`) the corners may come
+    /// in either order; they must differ on at least two axes (a flat box is a two-sided plane).
     #[serde(default)]
     pub min: Option<[f32; 3]>,
     /// Explicit AABB maximum for `"box"`.
@@ -574,21 +632,53 @@ pub struct MeshPartRecipe {
     /// `[radius, _, height]` for cylinder/cone; `[major_r, minor_r, _]` for torus.
     #[serde(default)]
     pub size: [f32; 3],
+    /// Radius (torus: of the ring). When given it must be a positive number, else an error;
+    /// without it `size` or the shape's default is used.
     #[serde(default)]
     pub radius: Option<f32>,
+    /// Top radius of a frustum (0 or more), tube radius of a torus (positive).
     #[serde(default)]
     pub radius_top: Option<f32>,
+    /// Height. When given it must be a positive number, else an error.
     #[serde(default)]
     pub height: Option<f32>,
     /// Segments around the shape (cylinder/cone/frustum/sphere/torus ring 12, crystal 6, capsule 12;
-    /// a pyramid with 4 sides, the default, is rectangular `size[0] x size[1]`).
+    /// a pyramid with 4 sides, the default, is rectangular `size[0] x size[1]`). At least 3 (a
+    /// torus ring at least 6); at most 256 (crystal and capsule 64).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sides: Option<usize>,
+    /// Sphere: bands from pole to pole (default `sides / 2`, at least 2). Capsule: bands of each
+    /// rounded end (default `sides / 4`, at least 1). Ignored by other shapes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rings: Option<usize>,
+    /// `false` leaves out the flat end caps of a cylinder or frustum and the base of a cone or
+    /// pyramid (for ends that are hidden: a trunk standing on the ground). Default `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caps: Option<bool>,
+    /// Smooth shading of the shape's curved surface (cylinder, cone and frustum sides, sphere,
+    /// torus, capsule); caps, boxes, crystals and pyramids stay faceted. Default `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub smooth: bool,
     /// Segments around a torus tube (default 8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minor_sides: Option<usize>,
+    /// Axis of a cylinder: `"x"`, `"y"` or `"z"` (default). Other shapes ignore it; use `rotation`.
     #[serde(default = "default_axis_z")]
     pub axis: String,
+    /// Rotation of the part as Euler angles in degrees: about X, then Y, then Z, about the axes
+    /// of the part's node ([`crate::math::quat_from_euler_deg`]), turning about `pivot`. It is
+    /// applied after the shape is built (after `axis`). Give this or `rotation_quat`, not both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<[f32; 3]>,
+    /// Rotation of the part as a quaternion `[x, y, z, w]` (normalised; all zero is an error).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_quat: Option<[f32; 4]>,
+    /// The point the rotation turns about, in the node's space. Default: `pos` (the bottom
+    /// centre, the centre of a sphere or torus, a capsule's start point), the first point of a
+    /// wire or line, or the centre of a box given by `min`/`max` or `pos` + `pos2`. Used only with
+    /// a rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot: Option<[f32; 3]>,
     #[serde(default = "default_part_color")]
     pub color: String,
     #[serde(default = "default_roughness")]
@@ -602,6 +692,54 @@ pub struct MeshPartRecipe {
     /// resampled to `256x256` and multiplied by `color`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture: Option<String>,
+    /// The polyline of a `"wire"` (a tube of `radius` through these points, see
+    /// [`PartBuilder::add_wire_sides`]; `sides` defaults to 4) or a `"line"` (a line of true
+    /// `radius` drawn at least a pixel wide, see [`crate::line::LineBuilder`]). When empty, it runs
+    /// from `pos` to `pos2`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<[f32; 3]>,
+    /// The part is a two-sided sheet (cloth, a flag, a leaf card): see
+    /// [`crate::PartSurface::double_sided`]. Parts of one node with and without the key become
+    /// separate mesh parts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub double_sided: bool,
+}
+
+impl Default for MeshPartRecipe {
+    /// A part with the TOML defaults: a box on `root` at the origin with the default colour
+    /// (`#cbd5e1`) and roughness (0.45), no rotation, caps on, flat shading, one-sided. Start
+    /// from it (`MeshPartRecipe { shape: "wire".into(), ..Default::default() }`) so later fields
+    /// do not break the build.
+    fn default() -> Self {
+        Self {
+            shape: default_shape_box(),
+            node: default_root_node(),
+            pos: [0.0; 3],
+            pos2: None,
+            min: None,
+            max: None,
+            size: [0.0; 3],
+            radius: None,
+            radius_top: None,
+            height: None,
+            sides: None,
+            rings: None,
+            caps: None,
+            smooth: false,
+            minor_sides: None,
+            axis: default_axis_z(),
+            rotation: None,
+            rotation_quat: None,
+            pivot: None,
+            color: default_part_color(),
+            roughness: default_roughness(),
+            metallic: 0.0,
+            emissive: 0.0,
+            texture: None,
+            points: Vec::new(),
+            double_sided: false,
+        }
+    }
 }
 
 /// Complete declarative 3D model blueprint stored in `assets/recipes/meshes/<slug>.toml`
@@ -613,7 +751,10 @@ pub struct MeshPartRecipe {
 /// `keep_origin` the authored origin stays the pivot instead of the model being grounded and
 /// centred (for parts that rotate about a joint: wheels, limbs). Code that builds a recipe
 /// should start from [`MeshRecipe::default`] and update fields, so later fields keep it compiling.
+/// A key that the recipe, a node, a part, a clip or a track does not have is a parse error that
+/// lists the valid keys.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MeshRecipe {
     pub id: String,
     #[serde(default = "default_custom_cat")]
@@ -645,6 +786,11 @@ pub struct MeshRecipe {
     pub nodes: Vec<MeshNodeRecipe>,
     #[serde(default)]
     pub parts: Vec<MeshPartRecipe>,
+    /// Named, keyframed animation clips (`[[clips]]`), in file order after the preset clip
+    /// `"default"` when any node has a preset `anim`. A model with clips is sized over all of
+    /// them, so set `scale` or `real_scale` when a clip must not change the model's size.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clips: Vec<MeshClipRecipe>,
 }
 
 impl Default for MeshRecipe {
@@ -663,6 +809,7 @@ impl Default for MeshRecipe {
             texture_size: None,
             nodes: Vec::new(),
             parts: Vec::new(),
+            clips: Vec::new(),
         }
     }
 }
@@ -758,7 +905,21 @@ impl MeshRecipe {
                 })?,
             };
             let idx = nodes.len();
-            nodes.push(MeshNode::from_trs(&n.name, Some(parent_idx), n.position, QUAT_IDENTITY, [1.0; 3]));
+            let node_at = format!("mesh recipe '{slug}': node '{}'", n.name);
+            crate::recipe_check::check_node_numbers(n, &node_at)?;
+            let rest_rot = crate::recipe_anim::recipe_rotation(n.rotation, n.rotation_quat, &node_at)?;
+            if let Some(s) = n.scale
+                && !s.iter().all(|v| v.is_finite() && *v != 0.0)
+            {
+                return Err(format!("{node_at}: scale {s:?} must be three finite numbers other than 0"));
+            }
+            nodes.push(MeshNode::from_trs(
+                &n.name,
+                Some(parent_idx),
+                n.position,
+                rest_rot.unwrap_or(QUAT_IDENTITY),
+                n.scale.unwrap_or([1.0; 3]),
+            ));
             name_to_idx.insert(n.name.clone(), idx);
 
             let anim = choose(&format!("animation on node '{}'", n.name), &n.anim, MESH_ANIMS)?;
@@ -816,6 +977,13 @@ impl MeshRecipe {
                 }
             };
             if let Some((fracs, vals)) = cyc {
+                // Channels replace the node's own values, so a preset turns from the rest rotation.
+                let vals = match (vals, rest_rot) {
+                    (CycleValues::Rotation(v), Some(rest)) => {
+                        CycleValues::Rotation(v.into_iter().map(|q| quat_mul(rest, q)).collect())
+                    }
+                    (vals, _) => vals,
+                };
                 cycles.push((idx, fracs, vals, dur));
             }
         }
@@ -830,6 +998,12 @@ impl MeshRecipe {
             .collect();
 
         let mut builders: Vec<PartBuilder> = (0..nodes.len()).map(PartBuilder::new).collect();
+        // Builders with a smooth part: their vertices are shared before the part is finished.
+        let mut weld = vec![false; nodes.len()];
+        let mut sheet_builders: Vec<Option<PartBuilder>> = (0..nodes.len()).map(|_| None).collect();
+        let mut sheet_weld = vec![false; nodes.len()];
+        // Lines of a node are a mesh part of their own (`PartSurface::line`).
+        let mut line_builders: Vec<Option<crate::line::LineBuilder>> = (0..nodes.len()).map(|_| None).collect();
         let mut textures: Vec<Vec<u8>> = Vec::new();
         let mut large_textures: Vec<Vec<u8>> = Vec::new();
         let mut huge_textures: Vec<Vec<u8>> = Vec::new();
@@ -885,23 +1059,65 @@ impl MeshRecipe {
                     }
                 }
             };
-            let pb = &mut builders[node_idx];
+            // Two-sided parts of a node get a builder (a mesh part) of their own: the flag is per part.
+            let pb = if part.double_sided {
+                sheet_builders[node_idx].get_or_insert_with(|| {
+                    let mut pb = PartBuilder::new(node_idx);
+                    pb.set_double_sided(true);
+                    pb
+                })
+            } else {
+                &mut builders[node_idx]
+            };
             pb.set_texture(layer);
             pb.set_metallic(part.metallic);
             let sides = |default: usize| part.sides.unwrap_or(default).clamp(3, 256);
+            let caps = part.caps.unwrap_or(true);
+            pb.set_smooth(part.smooth);
+            if part.double_sided {
+                sheet_weld[node_idx] |= part.smooth;
+            } else {
+                weld[node_idx] |= part.smooth;
+            }
+            // A turn of nothing leaves the part exactly as it is without the key.
+            let turn = crate::recipe_anim::recipe_rotation(part.rotation, part.rotation_quat, &format!("part #{pi}"))?
+                .filter(|q| q[0] != 0.0 || q[1] != 0.0 || q[2] != 0.0);
+            if let Some(p) = part.pivot
+                && !p.iter().all(|v| v.is_finite())
+            {
+                return Err(format!("part #{pi}: pivot {p:?} has a value that is not a finite number"));
+            }
+            // Place the shape: `first` (the `axis` of a cylinder), then the part's rotation about
+            // its pivot (`anchor` unless `pivot` is set).
+            let orient = |pb: &mut PartBuilder, anchor: [f32; 3], first: Option<crate::math::Mat4>| {
+                let turn = turn.map(|q| {
+                    let p = part.pivot.unwrap_or(anchor);
+                    mat4_mul(
+                        &mat4_from_trs(p, q, [1.0; 3]),
+                        &mat4_from_trs([-p[0], -p[1], -p[2]], QUAT_IDENTITY, [1.0; 3]),
+                    )
+                });
+                pb.set_transform(match (turn, first) {
+                    (Some(t), Some(f)) => Some(mat4_mul(&t, &f)),
+                    (t, f) => t.or(f),
+                });
+            };
 
             let shape = choose(&format!("part shape on part #{pi}"), &part.shape, MESH_SHAPES)?;
             let axis = choose(&format!("axis on part #{pi}"), &part.axis, &["x", "y", "z"])?;
+            crate::recipe_check::check_part_numbers(part, &shape, &format!("part #{pi}"))?;
             match shape.as_str() {
                 "box" | "cube" => {
-                    let (lo, hi) = if let (Some(mn), Some(mx)) = (part.min, part.max) {
-                        (mn, mx)
+                    let centre = |lo: [f32; 3], hi: [f32; 3]| {
+                        [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])]
+                    };
+                    let (lo, hi, anchor) = if let (Some(mn), Some(mx)) = (part.min, part.max) {
+                        let (lo, hi) = crate::recipe_check::box_corners(mn, mx, "min/max", &format!("part #{pi}"))?;
+                        (lo, hi, centre(lo, hi))
                     } else if let Some(p2) = part.pos2 {
-                        let p = part.pos;
-                        (
-                            [p[0].min(p2[0]), p[1].min(p2[1]), p[2].min(p2[2])],
-                            [p[0].max(p2[0]), p[1].max(p2[1]), p[2].max(p2[2])],
-                        )
+                        let (lo, hi) =
+                            crate::recipe_check::box_corners(part.pos, p2, "pos/pos2", &format!("part #{pi}"))?;
+                        (lo, hi, centre(lo, hi))
                     } else {
                         let wx = if part.size[0] > 0.0 { part.size[0] } else { 0.3 };
                         let wy = if part.size[1] > 0.0 { part.size[1] } else { wx };
@@ -909,46 +1125,59 @@ impl MeshRecipe {
                         (
                             [part.pos[0] - wx * 0.5, part.pos[1] - wy * 0.5, part.pos[2]],
                             [part.pos[0] + wx * 0.5, part.pos[1] + wy * 0.5, part.pos[2] + hz],
+                            part.pos,
                         )
                     };
+                    orient(pb, anchor, None);
                     pb.add_box(lo, hi, color, rough, emit);
                 }
                 "cylinder" | "cyl" => {
                     let r = part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.18 });
                     let h = part.height.unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.5 });
-                    if axis == "x" {
-                        pb.add_cylinder_x(
-                            part.pos[0] - h * 0.5,
-                            part.pos[0] + h * 0.5,
-                            part.pos[1],
-                            part.pos[2],
-                            r,
-                            sides(12),
-                            color,
-                            rough,
-                            emit,
-                        );
-                    } else if axis == "y" {
-                        add_cylinder_y(
-                            pb,
-                            part.pos[0],
-                            part.pos[1] - h * 0.5,
-                            part.pos[1] + h * 0.5,
-                            part.pos[2],
-                            r,
-                            sides(12),
-                            color,
-                            rough,
-                            emit,
-                        );
-                    } else {
-                        pb.add_frustum_z(
+                    if axis == "z" {
+                        orient(pb, part.pos, None);
+                        pb.add_frustum_lean(
                             [part.pos[0], part.pos[1]],
                             part.pos[2],
                             part.pos[2] + h,
                             r,
                             r,
                             sides(12),
+                            caps,
+                            caps,
+                            color,
+                            rough,
+                            emit,
+                        );
+                    } else {
+                        // Built along +Z around the origin, then laid along the axis and moved to
+                        // `pos` (its centre): the ring starts at +Y for "x" and at +X for "y".
+                        let [px, py, pz] = part.pos;
+                        let lay: crate::math::Mat4 = if axis == "x" {
+                            [
+                                [0.0, 1.0, 0.0, 0.0],
+                                [0.0, 0.0, 1.0, 0.0],
+                                [1.0, 0.0, 0.0, 0.0],
+                                [px, py, pz, 1.0],
+                            ]
+                        } else {
+                            [
+                                [1.0, 0.0, 0.0, 0.0],
+                                [0.0, 0.0, 1.0, 0.0],
+                                [0.0, 1.0, 0.0, 0.0],
+                                [px, py, pz, 1.0],
+                            ]
+                        };
+                        orient(pb, part.pos, Some(lay));
+                        pb.add_frustum_lean(
+                            [0.0, 0.0],
+                            -h * 0.5,
+                            h * 0.5,
+                            r,
+                            r,
+                            sides(12),
+                            caps,
+                            caps,
                             color,
                             rough,
                             emit,
@@ -958,13 +1187,16 @@ impl MeshRecipe {
                 "cone" => {
                     let r0 = part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.22 });
                     let h = part.height.unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.5 });
-                    pb.add_frustum_z(
+                    orient(pb, part.pos, None);
+                    pb.add_frustum_lean(
                         [part.pos[0], part.pos[1]],
                         part.pos[2],
                         part.pos[2] + h,
                         r0,
                         0.0,
                         sides(12),
+                        caps,
+                        false,
                         color,
                         rough,
                         emit,
@@ -975,13 +1207,16 @@ impl MeshRecipe {
                     let r1 =
                         part.radius_top.unwrap_or_else(|| if part.size[1] > 0.0 { part.size[1] } else { r0 * 0.6 });
                     let h = part.height.unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.45 });
-                    pb.add_frustum_z(
+                    orient(pb, part.pos, None);
+                    pb.add_frustum_lean(
                         [part.pos[0], part.pos[1]],
                         part.pos[2],
                         part.pos[2] + h,
                         r0,
                         r1,
                         sides(12),
+                        caps,
+                        caps,
                         color,
                         rough,
                         emit,
@@ -989,13 +1224,16 @@ impl MeshRecipe {
                 }
                 "sphere" | "orb" => {
                     let r = part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.20 });
-                    let segs = sides(12).max(8);
-                    pb.add_uv_sphere(part.pos, r, (segs / 2).max(6), segs, color, rough, emit);
+                    let sectors = sides(12);
+                    let rings = part.rings.unwrap_or(sectors / 2).clamp(2, 128);
+                    orient(pb, part.pos, None);
+                    pb.add_sphere_lean(part.pos, r, rings, sectors, color, rough, emit);
                 }
                 "torus" | "ring" => {
                     let major = part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.26 });
                     let minor =
                         part.radius_top.unwrap_or_else(|| if part.size[1] > 0.0 { part.size[1] } else { major * 0.18 });
+                    orient(pb, part.pos, None);
                     pb.add_torus_z(
                         part.pos,
                         major,
@@ -1010,26 +1248,13 @@ impl MeshRecipe {
                 "crystal" | "diamond" | "octahedron" => {
                     let r = part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.16 });
                     let h = part.height.unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.42 });
-                    let mid = part.pos[2] + h * 0.5;
-                    let facets = sides(6).clamp(3, 64);
-                    pb.add_frustum_z(
+                    orient(pb, part.pos, None);
+                    pb.add_bipyramid(
                         [part.pos[0], part.pos[1]],
                         part.pos[2],
-                        mid,
-                        0.002,
-                        r,
-                        facets,
-                        color,
-                        rough,
-                        emit,
-                    );
-                    pb.add_frustum_z(
-                        [part.pos[0], part.pos[1]],
-                        mid,
                         part.pos[2] + h,
                         r,
-                        0.002,
-                        facets,
+                        sides(6).clamp(3, 64),
                         color,
                         rough,
                         emit,
@@ -1038,6 +1263,7 @@ impl MeshRecipe {
                 "pyramid" => {
                     let h = part.height.unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.45 });
                     let n = sides(4);
+                    orient(pb, part.pos, None);
                     if n == 4 {
                         // Rectangular base `size[0] x size[1]` (or a square of diagonal 2 * radius).
                         let wx = if part.size[0] > 0.0 {
@@ -1046,21 +1272,69 @@ impl MeshRecipe {
                             part.radius.map(|r| r * std::f32::consts::SQRT_2).unwrap_or(0.40)
                         };
                         let wy = if part.size[1] > 0.0 { part.size[1] } else { wx };
-                        add_rect_pyramid(pb, part.pos, wx, wy, h, color, rough, emit);
+                        add_rect_pyramid(pb, part.pos, wx, wy, h, caps, color, rough, emit);
                     } else {
                         let r =
                             part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] * 0.5 } else { 0.28 });
-                        pb.add_frustum_z(
+                        pb.add_frustum_lean(
                             [part.pos[0], part.pos[1]],
                             part.pos[2],
                             part.pos[2] + h,
                             r,
                             0.0,
                             n,
+                            caps,
+                            false,
                             color,
                             rough,
                             emit,
                         );
+                    }
+                }
+                "wire" => {
+                    let r = part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.01 });
+                    let line: Vec<[f32; 3]> = if part.points.is_empty() {
+                        let p0 = part.pos;
+                        vec![p0, part.pos2.unwrap_or([p0[0], p0[1], p0[2] + part.height.unwrap_or(0.45)])]
+                    } else {
+                        part.points.clone()
+                    };
+                    orient(pb, line[0], None);
+                    if pb.add_wire_sides(&line, r, part.sides.unwrap_or(4), color, rough, emit) == 0 {
+                        return Err(format!(
+                            "part #{pi}: a wire needs at least two distinct finite points and a positive radius"
+                        ));
+                    }
+                }
+                "line" => {
+                    if part.texture.is_some() {
+                        return Err(format!("part #{pi}: a line carries no texture"));
+                    }
+                    let r = part.radius.unwrap_or(0.002);
+                    let points: Vec<[f32; 3]> = if part.points.is_empty() {
+                        let p0 = part.pos;
+                        vec![p0, part.pos2.unwrap_or([p0[0], p0[1], p0[2] + part.height.unwrap_or(0.45)])]
+                    } else {
+                        part.points.clone()
+                    };
+                    // A line builder has no transform: the part's rotation turns its points.
+                    let points: Vec<[f32; 3]> = match turn {
+                        Some(q) => {
+                            let p = part.pivot.unwrap_or(points[0]);
+                            let m = mat4_mul(
+                                &mat4_from_trs(p, q, [1.0; 3]),
+                                &mat4_from_trs([-p[0], -p[1], -p[2]], QUAT_IDENTITY, [1.0; 3]),
+                            );
+                            points.iter().map(|&x| mat4_transform_point(&m, x)).collect()
+                        }
+                        None => points,
+                    };
+                    let lb = line_builders[node_idx].get_or_insert_with(|| crate::line::LineBuilder::new(node_idx));
+                    lb.set_metallic(part.metallic);
+                    if lb.add_line(&points, r, color, rough, emit) == 0 {
+                        return Err(format!(
+                            "part #{pi}: a line needs at least two distinct finite points and a positive radius"
+                        ));
                     }
                 }
                 _ => {
@@ -1072,22 +1346,49 @@ impl MeshRecipe {
                         p0[1],
                         p0[2] + part.height.unwrap_or_else(|| if part.size[2] > 0.0 { part.size[2] } else { 0.45 }),
                     ]);
-                    add_capsule_segment(pb, p0, p1, r, sides(12).clamp(6, 64), color, rough, emit);
+                    let n = sides(12).min(64);
+                    let rings = part.rings.unwrap_or(n / 4).clamp(1, 64);
+                    orient(pb, p0, None);
+                    pb.add_capsule_lean(p0, p1, r, n, rings, color, rough, emit);
                 }
             }
             pb.set_texture(crate::bvh::NO_MESH_TEX);
+            pb.clear_transform();
+            pb.set_smooth(false);
         }
 
-        let parts = builders.into_iter().map(PartBuilder::finish).filter(|p| !p.tris.is_empty()).collect::<Vec<_>>();
+        let finish = |(mut pb, weld): (PartBuilder, bool)| {
+            if weld {
+                pb.weld_vertices();
+            }
+            pb.finish()
+        };
+        let sheets = sheet_builders.into_iter().zip(sheet_weld).filter_map(|(pb, weld)| pb.map(|pb| (pb, weld)));
+        let parts = builders
+            .into_iter()
+            .zip(weld)
+            .chain(sheets)
+            .map(finish)
+            .chain(line_builders.into_iter().flatten().map(crate::line::LineBuilder::finish))
+            .filter(|p| !p.tris.is_empty())
+            .collect::<Vec<_>>();
         if parts.is_empty() {
             return Err(format!("mesh recipe '{slug}' produced zero triangles"));
         }
 
-        let animations = if anim_channels.is_empty() {
+        let mut animations = if anim_channels.is_empty() {
             Vec::new()
         } else {
             vec![AnimationClip::named("default", clip_len, anim_channels)]
         };
+        let has_preset_clip = !animations.is_empty();
+        animations.extend(crate::recipe_anim::compile_clips(
+            &slug,
+            &self.clips,
+            &nodes,
+            &name_to_idx,
+            has_preset_clip,
+        )?);
 
         let desc = if self.description.trim().is_empty() {
             format!("Custom 3D model '{}'", title_case(&slug))
@@ -1157,6 +1458,7 @@ fn add_rect_pyramid(
     wx: f32,
     wy: f32,
     h: f32,
+    base_cap: bool,
     color: [f32; 4],
     rough: f32,
     emit: f32,
@@ -1172,6 +1474,9 @@ fn add_rect_pyramid(
         let n = normalize3(crate::math::cross3(crate::math::sub3(b, a), crate::math::sub3(apex, a)));
         pb.add_tri_uv([a, b, apex], [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]], n, color, rough, emit);
     }
+    if !base_cap {
+        return;
+    }
     pb.add_quad_uv(
         [base[0], base[3], base[2], base[1]],
         [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
@@ -1182,128 +1487,14 @@ fn add_rect_pyramid(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn add_cylinder_y(
-    pb: &mut PartBuilder,
-    cx: f32,
-    y0: f32,
-    y1: f32,
-    cz: f32,
-    radius: f32,
-    sides: usize,
-    color: [f32; 4],
-    rough: f32,
-    emit: f32,
-) {
-    let n_sides = sides.max(4);
-    for i in 0..n_sides {
-        let a0 = (i as f32 / n_sides as f32) * TAU;
-        let a1 = ((i + 1) as f32 / n_sides as f32) * TAU;
-        let (u0, u1) = (i as f32 / n_sides as f32, (i + 1) as f32 / n_sides as f32);
-        let (s0, c0) = a0.sin_cos();
-        let (s1, c1) = a1.sin_cos();
-        let (sm, cm) = (0.5 * (a0 + a1)).sin_cos();
-        let p00 = [cx + c0 * radius, y0, cz + s0 * radius];
-        let p10 = [cx + c1 * radius, y0, cz + s1 * radius];
-        let p11 = [cx + c1 * radius, y1, cz + s1 * radius];
-        let p01 = [cx + c0 * radius, y1, cz + s0 * radius];
-        let cap = |c: f32, s: f32| [0.5 + 0.5 * c, 0.5 + 0.5 * s];
-        pb.add_quad_uv(
-            [p00, p10, p11, p01],
-            [[u0, 0.0], [u1, 0.0], [u1, 1.0], [u0, 1.0]],
-            [cm, 0.0, sm],
-            color,
-            rough,
-            emit,
-        );
-        pb.add_tri_uv(
-            [[cx, y1, cz], p11, p01],
-            [[0.5, 0.5], cap(c1, s1), cap(c0, s0)],
-            [0.0, 1.0, 0.0],
-            color,
-            rough,
-            emit,
-        );
-        pb.add_tri_uv(
-            [[cx, y0, cz], p00, p10],
-            [[0.5, 0.5], cap(c0, s0), cap(c1, s1)],
-            [0.0, -1.0, 0.0],
-            color,
-            rough,
-            emit,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn add_capsule_segment(
-    pb: &mut PartBuilder,
-    p0: [f32; 3],
-    p1: [f32; 3],
-    radius: f32,
-    sides: usize,
-    color: [f32; 4],
-    rough: f32,
-    emit: f32,
-) {
-    let d = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    if len < 1e-4 {
-        pb.add_uv_sphere(p0, radius, 6, sides, color, rough, emit);
-        return;
-    }
-    let ax = [d[0] / len, d[1] / len, d[2] / len];
-    let up = if ax[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
-    let u = normalize3([
-        up[1] * ax[2] - up[2] * ax[1],
-        up[2] * ax[0] - up[0] * ax[2],
-        up[0] * ax[1] - up[1] * ax[0],
-    ]);
-    let v = normalize3([
-        ax[1] * u[2] - ax[2] * u[1],
-        ax[2] * u[0] - ax[0] * u[2],
-        ax[0] * u[1] - ax[1] * u[0],
-    ]);
-    let n_sides = sides.max(6);
-    for i in 0..n_sides {
-        let a0 = (i as f32 / n_sides as f32) * TAU;
-        let a1 = ((i + 1) as f32 / n_sides as f32) * TAU;
-        let (t0, t1) = (i as f32 / n_sides as f32, (i + 1) as f32 / n_sides as f32);
-        let (s0, c0) = a0.sin_cos();
-        let (s1, c1) = a1.sin_cos();
-        let dir0 = [u[0] * c0 + v[0] * s0, u[1] * c0 + v[1] * s0, u[2] * c0 + v[2] * s0];
-        let dir1 = [u[0] * c1 + v[0] * s1, u[1] * c1 + v[1] * s1, u[2] * c1 + v[2] * s1];
-        let n = normalize3([dir0[0] + dir1[0], dir0[1] + dir1[1], dir0[2] + dir1[2]]);
-        let q00 = [p0[0] + dir0[0] * radius, p0[1] + dir0[1] * radius, p0[2] + dir0[2] * radius];
-        let q10 = [p0[0] + dir1[0] * radius, p0[1] + dir1[1] * radius, p0[2] + dir1[2] * radius];
-        let q11 = [p1[0] + dir1[0] * radius, p1[1] + dir1[1] * radius, p1[2] + dir1[2] * radius];
-        let q01 = [p1[0] + dir0[0] * radius, p1[1] + dir0[1] * radius, p1[2] + dir0[2] * radius];
-        pb.add_quad_uv([q00, q10, q11, q01], [[t0, 0.0], [t1, 0.0], [t1, 1.0], [t0, 1.0]], n, color, rough, emit);
-    }
-    pb.add_uv_sphere(p0, radius, 5, n_sides, color, rough, emit);
-    pb.add_uv_sphere(p1, radius, 5, n_sides, color, rough, emit);
-}
-
 fn part_base(shape: &str, node: &str, color: &str, rough: f32, emit: f32) -> MeshPartRecipe {
     MeshPartRecipe {
         shape: shape.into(),
         node: node.into(),
-        pos: [0.0; 3],
-        pos2: None,
-        min: None,
-        max: None,
-        size: [0.0; 3],
-        radius: None,
-        radius_top: None,
-        height: None,
-        sides: None,
-        minor_sides: None,
-        axis: "z".into(),
         color: color.into(),
         roughness: rough,
-        metallic: 0.0,
         emissive: emit,
-        texture: None,
+        ..MeshPartRecipe::default()
     }
 }
 
@@ -1335,6 +1526,7 @@ pub fn mesh_recipe_from_template(
                 anim: anim_override.unwrap_or("head_look").into(),
                 anim_duration: 3.4,
                 anim_amplitude: 0.34,
+                ..MeshNodeRecipe::default()
             }];
             let mut p = Vec::new();
             // Boots & legs
@@ -1399,6 +1591,7 @@ pub fn mesh_recipe_from_template(
                 anim: anim_override.unwrap_or("bob_z").into(),
                 anim_duration: 2.6,
                 anim_amplitude: 0.045,
+                ..MeshNodeRecipe::default()
             }];
             let mut p = Vec::new();
             let mut body = part_base("box", "hull", primary_color, 0.28, 0.0);
@@ -1447,6 +1640,7 @@ pub fn mesh_recipe_from_template(
                 anim: anim_override.unwrap_or("spin_z").into(),
                 anim_duration: 3.6,
                 anim_amplitude: 0.08,
+                ..MeshNodeRecipe::default()
             }];
             let mut p = Vec::new();
             let mut plinth = part_base("frustum", "root", "#1f242e", 0.36, 0.0);
@@ -1509,6 +1703,7 @@ pub fn mesh_recipe_from_template(
                 anim: anim_override.unwrap_or("spin_z").into(),
                 anim_duration: 2.8,
                 anim_amplitude: 0.08,
+                ..MeshNodeRecipe::default()
             }];
             let mut p = Vec::new();
             let mut base = part_base("frustum", "root", "#242936", 0.50, 0.0);
@@ -1585,6 +1780,7 @@ pub fn mesh_recipe_from_template(
                 anim: anim_override.unwrap_or("head_look").into(),
                 anim_duration: 2.6,
                 anim_amplitude: 0.36,
+                ..MeshNodeRecipe::default()
             }];
             let mut p = Vec::new();
             for (lx, ly) in [(-0.18, -0.11), (-0.18, 0.11), (0.16, -0.11), (0.16, 0.11)] {
@@ -1628,6 +1824,7 @@ pub fn mesh_recipe_from_template(
                 anim: anim_override.unwrap_or("spin_z").into(),
                 anim_duration: 3.2,
                 anim_amplitude: 0.06,
+                ..MeshNodeRecipe::default()
             }];
             let mut p = Vec::new();
             let mut base = part_base("frustum", "root", "#222733", 0.42, 0.0);
@@ -2273,6 +2470,8 @@ pub struct MaterialImport {
     pub world_uv: bool,
     /// Two-octave slow albedo/roughness variation in `0..=1` (world-UV slots only).
     pub macro_strength: f32,
+    /// `true` to blend three projections on steep floors and ceilings (needs `world_uv`).
+    pub triplanar: bool,
     /// Replace existing `textures/custom/<slot>_*` files.
     pub force: bool,
 }
@@ -2378,6 +2577,9 @@ pub fn import_material_maps(assets_dir: &Path, req: &MaterialImport) -> Result<M
     }
     let scale = crate::starter::checked_slot_scale(req.scale, req.world_uv)?;
     let macro_strength = crate::starter::checked_macro_strength(req.macro_strength)?;
+    if req.triplanar && !req.world_uv {
+        return Err("triplanar needs world_uv (pass --world-uv)".into());
+    }
 
     let custom_dir = assets_dir.join("textures/custom");
     let dst_albedo = custom_dir.join(format!("{slug}_albedo.png"));
@@ -2556,6 +2758,7 @@ pub fn import_material_maps(assets_dir: &Path, req: &MaterialImport) -> Result<M
     meta.image_upright = req.image_upright;
     meta.world_uv = req.world_uv;
     meta.macro_strength = macro_strength;
+    meta.triplanar = req.triplanar;
     let meta_toml = toml::to_string_pretty(&meta).map_err(|e| e.to_string())?;
 
     // 5. Stage all four files in `custom_dir`, then rename into place once every write succeeds.
@@ -4335,6 +4538,7 @@ pub fn create_level_asset(
             flicker: 0.0,
             spot_dir: [0.0; 3],
             spot_cos: 0.0,
+            ..BlueprintLightDef::default()
         }],
         triggers: vec![],
         doors: vec![],
@@ -4587,6 +4791,7 @@ pub fn studio_preview_blueprint(mesh_id: Option<&str>, material_slug: Option<&st
                 flicker: 0.0,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "rim_cyan".into(),
@@ -4600,6 +4805,7 @@ pub fn studio_preview_blueprint(mesh_id: Option<&str>, material_slug: Option<&st
                 flicker: 0.0,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
         ],
         triggers: vec![],
@@ -4626,14 +4832,16 @@ target_height = 0.90
 [[nodes]]
 name = "core"
 parent = "root"
-position = [0.0, 0.0, 0.45]
-anim = "spin_z"        # none | spin_z | spin_x | spin_y | bob_z | head_look | sway_x
+position = [0.0, 0.0, 0.45]   # rest position, in the parent's space
+# rotation = [0.0, 0.0, 30.0] # rest rotation: degrees about x, then y, then z (or rotation_quat = [x, y, z, w])
+# scale = [1.0, 1.0, 1.0]     # rest scale
+anim = "spin_z"        # none | spin_z | spin_x | spin_y | bob_z | head_look | sway_x (the clip "default")
 anim_duration = 3.0
 anim_amplitude = 0.08
 
 [[parts]]
-shape = "frustum"      # box | cylinder | cone | frustum | sphere | torus | crystal | pyramid | capsule
-node = "root"
+shape = "frustum"      # box | cylinder | cone | frustum | sphere | torus | crystal | pyramid | capsule | wire | line
+node = "root"          # part coordinates are relative to their node, not to the model
 pos = [0.0, 0.0, 0.0]
 radius = 0.24
 radius_top = 0.18
@@ -4661,8 +4869,44 @@ pos2 = [0.2, 0.2, 0.05]
 color = "white"        # multiplies the texture
 metallic = 0.3
 texture = "textures/my_plate.png"  # optional .png/.jpg, relative to the assets dir; per-shape UVs
+
+[[parts]]
+shape = "cone"         # a tilted spike: any part can be turned
+node = "root"
+pos = [0.18, 0.0, 0.05]
+radius = 0.03
+height = 0.16
+rotation = [0.0, 35.0, 0.0]  # degrees about x, then y, then z, about `pos` (or rotation_quat = [x, y, z, w])
+# pivot = [0.18, 0.0, 0.05]  # turn about another point (default: pos; the centre of a min/max or pos + pos2 box)
+sides = 6              # segments, at least 3; a cone costs sides + (sides - 2) triangles
+color = "steel"
 # Other part fields: radius, radius_top, height, sides (segments; pyramid 4 = rectangular base),
-# minor_sides (torus tube), axis = "x" | "y" | "z" (cylinders).
+# rings (sphere: pole to pole, default sides / 2; capsule: per rounded end, default sides / 4),
+# caps = false (no end caps on a cylinder or frustum, no base on a cone or pyramid),
+# smooth = true (smooth shading of curved sides), minor_sides (torus tube),
+# axis = "x" | "y" | "z" (cylinders).
+# double_sided = true      # per part: a two-sided sheet (cloth, flag, leaf card), so light probes
+#                          # beside it do not take its back for the inside of a solid.
+# shape = "wire": a tube of `radius` (default 0.01) through `points = [[x, y, z], ...]` (or from
+# `pos` to `pos2`), `sides` around (default 4). Keep wires at least about a pixel thick where they
+# are seen (see "Thin geometry" in AGENTS.md); thinner ones break into dots.
+# shape = "line": a line of true `radius` (default 0.002) through `points` (or `pos` to `pos2`),
+# drawn at least one traced pixel wide and as faint as its real coverage, so it never breaks into
+# dots (wires, strings, stitching). No texture; the .glb gets a plain tube of the true radius.
+
+# Named, keyframed clips, played by name (`anim_clip` of actors and NPCs, `AvatarClips`). A value
+# replaces the node's rest value while the clip plays; relative = true makes values offsets from
+# the rest pose. Per track: times (seconds) and any of position, rotation (degrees, as above) or
+# rotation_quat, scale, one value per time; interpolation = "linear" | "step".
+[[clips]]
+name = "pulse"
+# duration = 1.0       # default: the last key time
+
+[[clips.tracks]]
+node = "core"
+times = [0.0, 0.5, 1.0]
+scale = [[1.0, 1.0, 1.0], [1.25, 1.25, 1.25], [1.0, 1.0, 1.0]]
+relative = true
 # replace_builtin = true   # top-level: required when `id` is a built-in mesh
 "##
         }
@@ -4808,6 +5052,10 @@ fn upsert_mesh_in_manifest_with_group(
     entry.set_import_options(&asset.import);
     if let Some(slot) = m.meshes.iter_mut().find(|e| e.id == entry.id) {
         entry.materials = std::mem::take(&mut slot.materials);
+        entry.lods = std::mem::take(&mut slot.lods);
+        entry.shadow_proxy = std::mem::take(&mut slot.shadow_proxy);
+        entry.secondary_proxy = std::mem::take(&mut slot.secondary_proxy);
+        entry.ordered_bvh = slot.ordered_bvh.take();
         if entry.source.is_none() {
             entry.source = std::mem::take(&mut slot.source);
         }
@@ -5039,6 +5287,7 @@ mod tests {
             anim: "spin_z".into(),
             anim_duration: 0.5,
             anim_amplitude: 0.0,
+            ..MeshNodeRecipe::default()
         });
         let mut p = part_base("box", "fast", "#fff", 0.5, 0.0);
         p.size = [0.05, 0.3, 0.05];

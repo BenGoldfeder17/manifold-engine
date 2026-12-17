@@ -74,6 +74,26 @@ impl Default for AudioEmitterDef {
     }
 }
 
+/// The synthesized luminaire hum (60 / 120 / 240 Hz sines on the ambience bus), chosen per
+/// session with `session.audio.ambient_hum`. It is not a clip: for a hum that is part of a
+/// level's sound, play the `ambient_fluorescent_hum` ambience instead.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum AmbientHum {
+    /// No hum (the default).
+    #[default]
+    Off,
+    /// The level picks, as the engine did before the switch existed: [`AMBIENT_HUM_SKY`]
+    /// (0.012) in a world with a sky, [`AMBIENT_HUM_INDOOR`] (0.045) in one without.
+    Auto,
+    /// This gain, limited to `0..=0.2`; a value that is not finite is off.
+    Level(f32),
+}
+
+/// Hum gain of [`AmbientHum::Auto`] in a world with a sky (`world.meta.sky.enabled`).
+pub const AMBIENT_HUM_SKY: f32 = 0.012;
+/// Hum gain of [`AmbientHum::Auto`] in a world without a sky.
+pub const AMBIENT_HUM_INDOOR: f32 = 0.045;
+
 /// A game event seen this frame, for palette sounds and score bindings.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HeardEvent {
@@ -165,6 +185,11 @@ fn record_registration(list: &mut Vec<SoundRegistration>, reg: SoundRegistration
 pub struct SessionAudio {
     /// Requests waiting for the next `sync_audio`.
     pub commands: Vec<AudioCommand>,
+    /// The synthesized luminaire hum under the mix: off unless the game asks for it. The window
+    /// app reads it every frame ([`GameSession::ambient_hum_gain`]). It is kept by checkpoints
+    /// and by `GameSession::replace_world`; a level loaded by a `LevelManager` starts a new
+    /// session with it off again, so a managed game sets it in `on_level_loaded`.
+    pub ambient_hum: AmbientHum,
     /// Values of parameters as last set from this session (built-ins included).
     params: BTreeMap<String, f32>,
     pub(crate) events: Vec<HeardEvent>,
@@ -217,10 +242,15 @@ impl SessionAudio {
         self.registrations.iter().find(|r| r.slug == slug)
     }
 
-    /// The part of the session's audio a checkpoint keeps: runtime emitters and the combat
-    /// timer (no queued work, events or parameter mirror).
+    /// The part of the session's audio a checkpoint keeps: runtime emitters, the combat timer
+    /// and the hum switch (no queued work, events or parameter mirror).
     pub(crate) fn checkpoint(&self) -> SessionAudio {
-        SessionAudio { emitters: self.emitters.clone(), combat_secs: self.combat_secs, ..SessionAudio::default() }
+        SessionAudio {
+            emitters: self.emitters.clone(),
+            combat_secs: self.combat_secs,
+            ambient_hum: self.ambient_hum,
+            ..SessionAudio::default()
+        }
     }
 }
 
@@ -355,6 +385,8 @@ pub fn game_event_sound_name(ev: &GameEvent) -> Option<(&'static str, Option<Str
         GameEvent::WeaponEquipped { weapon_id } => ("weapon_equipped", Some(weapon_id.clone())),
         GameEvent::NpcFell { npc_id } => ("npc_fell", Some(npc_id.clone())),
         GameEvent::PlayerDown { player } => ("player_down", Some(player.to_string())),
+        GameEvent::PlayerDamaged { source, .. } => ("player_damaged", Some(source.clone())),
+        GameEvent::NpcBlocked { npc_id, .. } => ("npc_blocked", Some(npc_id.clone())),
         GameEvent::JumpPadLaunched { field_id } => ("jump_pad_launched", Some(field_id.clone())),
         GameEvent::PlayerWaterEntered => ("player_water_entered", None),
         GameEvent::ConstraintBroken { name } => ("constraint_broken", Some(name.clone())),
@@ -371,10 +403,25 @@ fn is_combat_event(ev: &GameEvent) -> bool {
             | GameEvent::ActorDestroyed { .. }
             | GameEvent::Explosion { .. }
             | GameEvent::PlayerCaught { .. }
+            | GameEvent::PlayerDamaged { .. }
     )
 }
 
 impl GameSession {
+    /// Gain of the synthesized luminaire hum this session asks for (`session.audio.ambient_hum`):
+    /// 0 for [`AmbientHum::Off`], the level's value for `Auto`, the given gain for `Level`
+    /// (limited to `0..=0.2`, 0 when not finite). The window app passes it to
+    /// `AudioEngine::set_ambient_hum` every frame, also while the game is paused.
+    pub fn ambient_hum_gain(&self) -> f32 {
+        match self.audio.ambient_hum {
+            AmbientHum::Off => 0.0,
+            AmbientHum::Auto if self.world.meta.sky.enabled => AMBIENT_HUM_SKY,
+            AmbientHum::Auto => AMBIENT_HUM_INDOOR,
+            AmbientHum::Level(g) if g.is_finite() => g.clamp(0.0, 0.2),
+            AmbientHum::Level(_) => 0.0,
+        }
+    }
+
     /// Ask the score for music state `state`. It switches on the score's sync point (beat,
     /// bar, loop end or now); auto rules and holding bindings still take precedence. Unknown
     /// names are reported in `AudioCenter::runtime_warnings`.
@@ -643,6 +690,7 @@ impl GameSession {
     pub(crate) fn restore_audio(&mut self, saved: &SessionAudio) {
         self.audio.emitters = saved.emitters.clone();
         self.audio.combat_secs = saved.combat_secs;
+        self.audio.ambient_hum = saved.ambient_hum;
         self.audio.last_health = Some(self.player.health);
         self.audio.events.clear();
         self.mirror_builtin_audio_params();

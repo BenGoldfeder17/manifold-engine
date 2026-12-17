@@ -20,6 +20,22 @@ pub const STYL_TO_NITS: f32 = 614.4;
 /// Default primary view range in physical shading mode (cells), written to `EnvUniforms.ranges.x`.
 pub const PHYSICAL_PRIMARY_RANGE: f32 = 160.0;
 
+/// Default primary view range in stylised shading mode (cells), written to `EnvUniforms.ranges.x`.
+/// The stylised depth encoding (`far_z = 64` in `resolve.wgsl`) and the walk's 192 portal steps
+/// are sized for it, so [`crate::RenderConfig::view_range`] cannot raise it.
+pub const STYLISED_PRIMARY_RANGE: f32 = 60.0;
+
+/// Shortest primary view range [`crate::RenderConfig::view_range`] can ask for (cells).
+pub const MIN_PRIMARY_RANGE: f32 = 8.0;
+
+/// Default and largest reach of a physical sun shadow ray (cells along the ray), written to
+/// `EnvUniforms.ranges.z`; the sun jobs' iteration caps (`CAP_SUN`, `CAP_SLOT_SUN`,
+/// `PROBE_CAP_SUN`) are sized for it. See [`crate::RenderConfig::sun_shadow_reach`].
+pub const SUN_SHADOW_REACH: f32 = 96.0;
+
+/// Shortest reach [`crate::RenderConfig::sun_shadow_reach`] can ask for (cells).
+pub const MIN_SUN_SHADOW_REACH: f32 = 4.0;
+
 /// Maximum portal crossings for a primary ray in physical shading mode (`GBUFFER_PHYS_MAX_RAY_STEPS`).
 pub const PHYSICAL_MAX_RAY_STEPS: u32 = 512;
 
@@ -253,7 +269,8 @@ pub struct EnvUniforms {
     /// `x` = atlas width in cells; `y` = cells with probes; `z` = first slice cell; `w` = bit 0 folded.
     pub probe_grid: [u32; 4],
     /// `x` = sky model (0 gradient, 1 physical, 2 map); `y` = bit 0 physical, bit 1 raw, bit 2 sky on;
-    /// `z` = bit 0 physical far-field active; `w` reserved.
+    /// `z` = bit 0 physical far-field active; `w` = physical ray features: bit 0 reflection rays,
+    /// bit 1 near-field GI rays, bit 2 sky reflection without a ray (`RenderConfig::physical`).
     pub flags: [u32; 4],
     /// `rgb` = ground albedo below the horizon; `w` = env map decode factor (cd/m2 per stored texel unit).
     pub ground: [f32; 4],
@@ -388,6 +405,15 @@ fn fog_block(scene: &FrameScene<'_>, physical: bool, notes: &mut EnvNotes) -> ([
     }
     let hf = scene.sky.height_fog;
     let hf_def = HeightFog::default();
+    // Physical mode's own density, when the game set one (stylised keeps `fog_density` above).
+    let density_raw = match hf.density {
+        Some(d) if d.is_finite() => d,
+        Some(_) => {
+            notes.bad_input = true;
+            density_raw
+        }
+        None => density_raw,
+    };
     let mut albedo = [0.0f32; 3];
     for ch in 0..3 {
         if hf.albedo[ch].is_finite() {
@@ -424,8 +450,9 @@ fn fog_block(scene: &FrameScene<'_>, physical: bool, notes: &mut EnvNotes) -> ([
     ([albedo[0], albedo[1], albedo[2], density_raw.max(0.0)], [falloff, base_height, phase_g, max_opacity])
 }
 
-fn range_block(physical: bool) -> [f32; 4] {
-    [if physical { PHYSICAL_PRIMARY_RANGE } else { 60.0 }, 32.0, 96.0, 0.0]
+fn range_block(physical: bool, config: &RenderConfig) -> [f32; 4] {
+    let shading = if physical { crate::ShadingModel::Physical } else { crate::ShadingModel::Stylised };
+    [config.primary_range(shading), 32.0, config.effective_sun_shadow_reach(), 0.0]
 }
 
 fn probe_block(physical: bool) -> ([f32; 4], [u32; 4]) {
@@ -455,7 +482,7 @@ fn mode_block(scene: &FrameScene<'_>, physical: bool, config: &RenderConfig) -> 
     if scene.sky.enabled {
         y |= 4;
     }
-    [0, y, 1, 0]
+    [0, y, 1, config.physical_feature_bits()]
 }
 
 fn ground_block() -> [f32; 4] {
@@ -488,7 +515,7 @@ pub fn build_env_uniforms_with(
     let (sun_dir_radius, sun_radiance) = sun_block(&scene.sky, notes);
     let sky_sh = sky_block(&scene.sky, sky_sh, notes);
     let (fog, fog_height) = fog_block(scene, physical, notes);
-    let ranges = range_block(physical);
+    let ranges = range_block(physical, config);
     let (probe, probe_grid) = probe_block(physical);
     let flags = mode_block(scene, physical, config);
     let ground = ground_block();
@@ -516,6 +543,44 @@ fn sky_all_finite(s: &SkySettings) -> bool {
         && s.sun_intensity.is_finite()
         && s.sun_illuminance_lux.is_finite()
         && s.sun_angular_radius.is_finite()
+        && s.moon.dir.iter().chain(&s.moon.color).all(|v| v.is_finite())
+        && s.moon.illuminance_lux.is_finite()
+        && s.moon.angular_radius.is_finite()
+        && s.night.airglow_lux.is_finite()
+        && s.night.stars.is_finite()
+        && s.night.star_yaw.is_finite()
+        && s.clouds.drift.iter().all(|v| v.is_finite())
+        && s.clouds.coverage.is_finite()
+        && s.clouds.opacity.is_finite()
+        && s.clouds.scale.is_finite()
+        && s.clouds.softness.is_finite()
+}
+
+/// The part of `sky` that `manifold_core::physical_sky_notes` reads (every other field at its
+/// default, and the values it only compares with zero or with their default reduced to that), so
+/// the notes check is not run again while a game animates the rest.
+pub(crate) fn sky_notes_inputs(sky: &SkySettings) -> SkySettings {
+    use manifold_core::world::{CloudLayer, HeightFog, MoonSettings, NightSky};
+    let def = SkySettings::default();
+    let flag = |on: bool| if on { 1.0 } else { 0.0 };
+    SkySettings {
+        enabled: sky.enabled,
+        zenith_color: sky.zenith_color,
+        horizon_color: sky.horizon_color,
+        sun_color: sky.sun_color,
+        sun_intensity: sky.sun_intensity,
+        sun_illuminance_lux: flag(sky.sun_illuminance_lux == def.sun_illuminance_lux),
+        model: sky.model,
+        height_fog: HeightFog { albedo: sky.height_fog.albedo, ..HeightFog::default() },
+        moon: MoonSettings { enabled: sky.moon.enabled, ..MoonSettings::default() },
+        night: NightSky {
+            airglow_lux: flag(sky.night.airglow_lux > 0.0),
+            stars: flag(sky.night.stars > 0.0),
+            ..NightSky::default()
+        },
+        clouds: CloudLayer { coverage: flag(sky.clouds.coverage > 0.0), ..CloudLayer::default() },
+        ..def
+    }
 }
 
 pub(crate) struct EnvState {
@@ -526,6 +591,10 @@ pub(crate) struct EnvState {
     pub(crate) sky: crate::environment::SkyCache,
     warned_fixed_physical: bool,
     warned_bad_input: bool,
+    /// Stylised-only sky and fog values physical shading ignored (issue #104), each printed once.
+    sky_notes: Vec<String>,
+    /// The settings `sky_notes` was last checked for.
+    sky_notes_key: Option<(SkySettings, [u32; 4])>,
     pub(crate) post_tracker: crate::exposure::PostTracker,
 }
 
@@ -547,6 +616,8 @@ impl EnvState {
             sky: crate::environment::SkyCache::default(),
             warned_fixed_physical: false,
             warned_bad_input: false,
+            sky_notes: Vec::new(),
+            sky_notes_key: None,
             post_tracker: crate::exposure::PostTracker::default(),
         }
     }
@@ -558,6 +629,34 @@ impl EnvState {
     /// The pre-exposure `P` (`exposure.x`) written by the most recent [`Self::write_frame`] call.
     pub(crate) fn last_exposure(&self) -> f32 {
         self.prev_exposure.unwrap_or(1.0)
+    }
+
+    /// Every note about stylised-only settings ignored by physical shading printed so far.
+    pub(crate) fn sky_notes(&self) -> &[String] {
+        &self.sky_notes
+    }
+
+    /// Print (once each) and remember the stylised-only sky and fog values this physical frame
+    /// ignores. The check runs only when the settings it reads change, not when a game animates
+    /// the sun, the moon, the clouds' drift, the stars or the lux.
+    fn note_ignored_stylised(&mut self, scene: &FrameScene<'_>) {
+        let read = sky_notes_inputs(&scene.sky);
+        let fog = [
+            scene.fog_color[0].to_bits(),
+            scene.fog_color[1].to_bits(),
+            scene.fog_color[2].to_bits(),
+            u32::from(scene.fog_density > 0.0),
+        ];
+        if self.sky_notes_key.as_ref().is_some_and(|(s, f)| *s == read && *f == fog) {
+            return;
+        }
+        self.sky_notes_key = Some((read, fog));
+        for note in manifold_core::physical_sky_notes(&scene.sky, scene.fog_color, scene.fog_density) {
+            if !self.sky_notes.contains(&note) && self.sky_notes.len() < 32 {
+                eprintln!("manifold-render: note: {note} (noted once)");
+                self.sky_notes.push(note);
+            }
+        }
     }
 
     pub(crate) fn write_frame(
@@ -585,12 +684,16 @@ impl EnvState {
             self.sky_cache = Some((scene.sky, env.sky_sh));
         }
         self.sky.apply(&mut env, &scene.sky, physical);
+        if physical {
+            self.note_ignored_stylised(scene);
+        }
 
         if notes.fixed_in_physical && !self.warned_fixed_physical {
             self.warned_fixed_physical = true;
             eprintln!(
-                "manifold-render: physical shading with ExposureMode::Fixed exposes at EV100 9 \
-                 (set PostEffectsState::exposure_mode to Manual {{ ev100 }}) (warned once)"
+                "manifold-render: physical shading with ExposureMode::Fixed exposes at EV100 9, a lit \
+                 interior (daylight is about EV100 15): pass PostEffectsState::for_physical() for \
+                 automatic exposure, or set exposure_mode to Manual {{ ev100 }} (warned once)"
             );
         }
         if notes.bad_input && !self.warned_bad_input {

@@ -1,4 +1,4 @@
-//! R56b CPU-only CI smoke test (`ROADMAP.md` §4.2 & §7):
+//! R56b CPU-only CI smoke test (`docs/ARCHITECTURE.md`, "Realism demo checks"):
 //! verifies Quick realism-kit generation, zero dropped import entries, automatic mesh splitting
 //! (`R16`), construction and validation of the budget, density, L2, leak-room, and P8 worlds,
 //! pose `P1`–`P9` geometry and animation stepping, `.hdr` physical sky round-trip, and CPU

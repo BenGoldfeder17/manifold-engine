@@ -186,7 +186,9 @@ fn list_text(values: &[f32]) -> String {
 /// placement, one readable message each (at most 200): cell floor/ceiling planes (`z`, `gx`,
 /// `gy`), edge lifts `dz` and floor blends (a blend that fails
 /// [`FloorBlend::check`](crate::world::FloorBlend::check), which the GPU would draw as no blend:
-/// a non-finite `angle`, `offset` or `width`, or a `width` outside `0..=0.5`); the spawn pose (`x`, `y`, `yaw`); actor, NPC (and NPC waypoint)
+/// a non-finite `angle`, `offset` or `width`, or a `width` outside `0..=0.5`) and floor splats
+/// (a `sharpness` or `noise` that is not finite or outside `0..=1`) and water surfaces (a
+/// non-finite plane, a `clarity` outside `0.02..=8`, a `ripple` outside `0..=1`); the spawn pose (`x`, `y`, `yaw`); actor, NPC (and NPC waypoint)
 /// poses with `z_offset`, `scale`, `pitch`, `roll`; dynamic light `pos`, `color`, `intensity`,
 /// `radius`, `flicker`, `spot_dir`, `spot_cos`; trigger `pos`/`radius`; force field
 /// `pos`/`radius`/`height`/`strength`/`direction`; constraint `anchor_pos`; `kill_z`; every
@@ -219,6 +221,16 @@ pub fn non_finite_values(world: &World) -> Vec<String> {
         }
         if let Some(blend) = &c.floor_blend
             && let Err(msg) = blend.check()
+        {
+            push(format!("cell {ci}: {msg}"));
+        }
+        if let Some(splat) = &c.floor_splat
+            && let Err(msg) = splat.check()
+        {
+            push(format!("cell {ci}: {msg}"));
+        }
+        if let Some(water) = &c.water
+            && let Err(msg) = water.check()
         {
             push(format!("cell {ci}: {msg}"));
         }
@@ -263,6 +275,15 @@ pub fn non_finite_values(world: &World) -> Vec<String> {
     }
     for l in &m.lights {
         let scalars = [l.intensity, l.radius, l.flicker, l.spot_cos];
+        if !all_finite(l.half_size.into_iter().chain(l.axis_u).chain(l.axis_v)) {
+            push(format!(
+                "light '{}': its source shape has a non-finite value (half_size={}, axis_u={}, axis_v={})",
+                l.id,
+                list_text(&l.half_size),
+                list_text(&l.axis_u),
+                list_text(&l.axis_v)
+            ));
+        }
         if !all_finite(l.pos.into_iter().chain(l.color).chain(l.spot_dir).chain(scalars)) {
             push(format!(
                 "light '{}': a setting has a non-finite value (pos={}, color={}, intensity={}, radius={}, flicker={}, spot_dir={}, spot_cos={})",
@@ -321,6 +342,36 @@ pub fn non_finite_values(world: &World) -> Vec<String> {
         s.sun_illuminance_lux,
         s.sun_angular_radius,
     ]);
+    let night = s.moon.dir.into_iter().chain(s.moon.color).chain([
+        s.moon.illuminance_lux,
+        s.moon.angular_radius,
+        s.night.airglow_lux,
+        s.night.stars,
+        s.night.star_yaw,
+    ]);
+    let c = &s.clouds;
+    if !all_finite(c.drift.into_iter().chain([c.coverage, c.opacity, c.scale, c.softness])) {
+        push(format!(
+            "sky: a cloud setting has a non-finite value (clouds.coverage={}, clouds.opacity={}, clouds.scale={}, clouds.softness={}, clouds.drift={})",
+            c.coverage,
+            c.opacity,
+            c.scale,
+            c.softness,
+            list_text(&c.drift),
+        ));
+    }
+    if !all_finite(night) {
+        push(format!(
+            "sky: a moon or night setting has a non-finite value (moon.dir={}, moon.color={}, moon.illuminance_lux={}, moon.angular_radius={}, night.airglow_lux={}, night.stars={}, night.star_yaw={})",
+            list_text(&s.moon.dir),
+            list_text(&s.moon.color),
+            s.moon.illuminance_lux,
+            s.moon.angular_radius,
+            s.night.airglow_lux,
+            s.night.stars,
+            s.night.star_yaw,
+        ));
+    }
     if !all_finite(sky) {
         push(format!(
             "sky: a setting has a non-finite value (zenith_color={}, horizon_color={}, sun_dir={}, sun_color={}, sun_intensity={}, sun_illuminance_lux={}, sun_angular_radius={})",
@@ -332,6 +383,9 @@ pub fn non_finite_values(world: &World) -> Vec<String> {
             s.sun_illuminance_lux,
             s.sun_angular_radius,
         ));
+    }
+    if let Some(d) = s.height_fog.density.filter(|d| !d.is_finite()) {
+        push(format!("sky: height_fog.density has a non-finite value ({d})"));
     }
     if !all_finite(m.fog_color.into_iter().chain(m.light_color).chain([m.fog_density])) {
         push(format!(
@@ -431,6 +485,13 @@ pub fn validate(world: &World) -> Report {
 
     if !r.errors.is_empty() {
         return r;
+    }
+
+    let both = world.cells.iter().filter(|c| c.floor_splat.is_some() && c.floor_blend.is_some()).count();
+    if both > 0 {
+        r.warnings.push(format!(
+            "{both} cell(s) have both a floor splat and a floor blend: the splat is drawn and the blend is ignored"
+        ));
     }
 
     let mut bare = 0usize;

@@ -13,24 +13,35 @@
 #![forbid(unsafe_code)]
 
 pub mod avatar;
+mod backdrop;
+pub mod damage;
+pub mod flashlight;
 pub mod level_manager;
+mod nav;
 pub mod npc;
 mod players;
 pub mod session_audio;
 pub mod third_person;
+pub mod view_distance;
+pub mod view_model_attach;
 pub mod weapon;
 
 pub use avatar::{AvatarClips, AvatarState, PlayerAvatar};
+pub use damage::HURT_FLASH_SECS;
+pub use flashlight::FlashlightMode;
 pub use level_manager::{
     CheckpointSnapshot, LevelDescriptor, LevelManager, LevelPlaylistEntry, LevelPlaylistManifest, LevelSource,
     ManagedGame, PersistentProgress, builtin_level_playlist_entries,
 };
 pub use npc::{
-    ActiveNpcDialogue, NpcEntity, NpcStepContext, NpcStepOutcome, QuestEntry, QuestStatus, ShotSpec,
-    aim_projectile_at_player,
+    ActiveNpcDialogue, NPC_BLOCKED_EVENT_SECS, NpcEntity, NpcStepContext, NpcStepOutcome, QuestEntry, QuestStatus,
+    ShotSpec, aim_projectile_at_player,
 };
-pub use session_audio::{AudioCommand, AudioEmitterDef, SessionAudio, SoundRegistration};
+pub use session_audio::{
+    AMBIENT_HUM_INDOOR, AMBIENT_HUM_SKY, AmbientHum, AudioCommand, AudioEmitterDef, SessionAudio, SoundRegistration,
+};
 pub use third_person::{OWN_BODY_HIDE_DIST, PlayerView, THIRD_PERSON_AIM_RANGE, ThirdPersonRig, ViewMode};
+pub use view_model_attach::ViewModelAttach;
 pub use weapon::{
     CarriedWeapon, FireMode, MuzzleFlash, WeaponBlast, WeaponDef, WeaponProjectile, WeaponRecoil, WeaponSounds,
 };
@@ -38,7 +49,6 @@ pub use weapon::{
 pub use manifold_assets::MeshTilt;
 use manifold_assets::{AssetRegistry, MeshGpuFrame, MeshPlacement};
 use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R, EYE, EYE_CROUCH, decal, flag};
-use manifold_core::follow::walk_segment;
 use manifold_core::gpu::{GpuCell, LightBake, pack_cell, pack_cells};
 use manifold_core::march::{Surf, clear_line, march};
 use manifold_core::motion::{Body, try_move};
@@ -57,19 +67,21 @@ use manifold_core::world::{
     NpcSpawnDef, Pose, RuleAction, RuleCondition, StalkerTuning, World,
 };
 use manifold_light::{BakeConfig, bake, rebake_around};
+pub use manifold_physics::BodyId;
 use manifold_physics::PhysicsRayHit;
 use manifold_physics::{
-    BodyId, CharacterMoveCmd, CharacterPhysics, ColliderShape, DEFAULT_EXPLOSION_DAMAGE, DEFAULT_SPLASH_DAMAGE,
-    PhysicsEvent, PhysicsWorld, Projectile, RigidBody, TriggerVolume, step_character_physics_ex,
+    CharacterMoveCmd, CharacterPhysics, ColliderShape, DEFAULT_EXPLOSION_DAMAGE, DEFAULT_SPLASH_DAMAGE, PhysicsEvent,
+    PhysicsWorld, Projectile, RigidBody, TriggerVolume, step_character_physics_ex,
 };
-use manifold_render::{DynamicLightInput, FlashlightState, RenderConfig};
-pub use manifold_ui::{UiAnchor, UiCustomElement};
+use manifold_render::{DynamicLightInput, FlashlightState, RenderConfig, ShadingModel};
+pub use manifold_ui::{UiAnchor, UiCustomElement, UiInteractPrompt};
 use manifold_ui::{
-    UiAssetStats, UiInteractPrompt, UiLevelItem, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot, UiNpcSummary,
-    UiQuestSummary, UiRenderContext, UiSettingsSnapshot,
+    UiAssetStats, UiLevelItem, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot, UiNpcSummary, UiQuestSummary,
+    UiRenderContext, UiSettingsSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+pub use view_distance::{VIEW_DISTANCE_MAX_CELLS, ViewDistances};
 
 /// Device-independent per-frame player controls (from Keyboard/Mouse, Gamepad, or Playtest Script).
 ///
@@ -307,12 +319,45 @@ pub enum GameEvent {
     NpcFell {
         npc_id: String,
     },
-    /// Local multiplayer only (a session with guests): player `player` lost its last hit point
-    /// or was caught and is down (no input, not targeted, camera kept). When it was the last
-    /// player standing, [`GameEvent::PlayerCaught`] follows and the game is over. A single-player
-    /// session never sends it.
+    /// Player `player` lost its last hit point or was caught and is down (no input, not
+    /// targeted, camera kept). When it was the last player standing,
+    /// [`GameEvent::PlayerCaught`] follows and the game is over. Sent in local multiplayer (a
+    /// session with guests), and in every session while [`GameSession::death_ends_game`] is
+    /// `false` (then the game is not over: the status stays `Playing`). A single-player session
+    /// with the default `death_ends_game` never sends it.
     PlayerDown {
         player: usize,
+    },
+    /// Player `player` lost `amount` health (what was really removed: at most the health it
+    /// had) and has `health` left. Emitted for every hit that takes health, before the events of
+    /// a death it causes. `source` names what did it: `"npc:<id>"` for an NPC's melee hit, the
+    /// projectile's owner for a shot (`"npc:<id>"`, a turret's actor id, `"turret"` when
+    /// unknown), `"explosion"`, `"fall"`, `"rule"` (the `damage_player` rule action), or the text
+    /// a game passed to [`GameSession::damage_player`]. `from` is the place it came from, a cell
+    /// and a position in that cell's chart (the NPC, the shooter when it is known, the blast's
+    /// centre, the point given to [`GameSession::damage_player_from`]); `None` when there is no
+    /// place. Health a game writes directly into `CharacterController::health` is not reported.
+    PlayerDamaged {
+        player: usize,
+        amount: f32,
+        health: f32,
+        source: String,
+        from: Option<(CellId, [f32; 2])>,
+    },
+    /// NPC `npc_id` walked into physics body `body_id`, a body that stops NPCs
+    /// (`RigidBody::blocks_npcs`, `[actors.physics] blocks_npcs = true`), and was held back by
+    /// it; `actor_id` is the body's actor when it has one, and `cell` / `pos` is where the NPC
+    /// stands. Sent when an NPC is first stopped, at once when it goes from one body straight to
+    /// another, and every [`NPC_BLOCKED_EVENT_SECS`] (0.5 s) while it stays stopped; an NPC that
+    /// only stands next to a body is not stopped. [`NpcEntity::blocked_by`] and
+    /// [`NpcEntity::blocked_secs`] hold the same state every frame. For walls NPCs must break
+    /// through: the game takes the wall's health down from this event.
+    NpcBlocked {
+        npc_id: String,
+        body_id: BodyId,
+        actor_id: Option<String>,
+        cell: CellId,
+        pos: [f32; 2],
     },
 }
 
@@ -327,7 +372,19 @@ pub struct CharacterController {
     pub health: f32,
     pub max_health: f32,
     pub stamina: f32,
+    /// Flashlight charge, `0..=1`. While the flashlight is on and [`CharacterController::battery_drains`]
+    /// is `true` it falls by [`CharacterController::battery_drain`] per second, and the light
+    /// switches itself off when it reaches 0. The engine never recharges it; a game writes it.
     pub battery: f32,
+    /// Fraction of a full battery the flashlight uses per second while it is on (default
+    /// [`DEFAULT_BATTERY_DRAIN`] = 0.010: a full battery lasts 100 s; 0.0025 makes it last 400 s).
+    /// A rate that is not finite and positive (0, negative, NaN, infinite) uses nothing and never
+    /// charges. A new controller (level load) starts at the default: set it again in
+    /// `on_level_loaded`. A new guest copies player 0's.
+    pub battery_drain: f32,
+    /// Whether the flashlight uses the battery at all (default `true`). With `false` the battery
+    /// keeps its charge and the light is never switched off by the engine, also at charge 0.
+    pub battery_drains: bool,
     /// Rounds in the equipped weapon's magazine. With `max_ammo`, `fire_cooldown` and
     /// `ammo_regen_accum` this mirrors the equipped [`CarriedWeapon`] (`rounds`, `def.magazine`,
     /// `cooldown`, `regen_accum`; all 0 without a weapon): refreshed after every step and weapon
@@ -378,9 +435,10 @@ pub struct CharacterController {
     /// Weapon events and sounds from methods and timers, reported by the next step.
     weapon_events: Vec<GameEvent>,
     weapon_sfx: Vec<String>,
-    /// Local multiplayer: this player is down (see [`GameEvent::PlayerDown`]). A down player
-    /// gets no input and is not targeted; [`GameSession::revive_player`] stands it up again.
-    /// Never set in a single-player session.
+    /// This player is down (see [`GameEvent::PlayerDown`]). A down player gets no input and is
+    /// not targeted; [`GameSession::revive_player`] stands it up again. Set in local multiplayer
+    /// and, while [`GameSession::death_ends_game`] is `false`, in a single-player session too;
+    /// never in a single-player session with the default `death_ends_game`.
     pub down: bool,
     /// Local multiplayer: a guest's own throw cooldown and jump-pad cooldowns (one per entry of
     /// `PhysicsWorld::fields`) while it is not acting. The session and the physics world keep
@@ -390,6 +448,10 @@ pub struct CharacterController {
     /// Local multiplayer: seconds left of a guest's hit marker (player 0's is
     /// [`GameSession::hitmarker_timer`]).
     hitmarker_timer: f32,
+    /// Seconds left of the hurt flash ([`CharacterController::hurt_flash`]) and where the hit
+    /// that started it came from ([`CharacterController::hurt_source`]).
+    hurt_timer: f32,
+    hurt_from: Option<(CellId, [f32; 2])>,
     /// The exit edge this player is touching (only kept while
     /// [`GameSession::exit_ends_level`] is `false`), so a touch reports
     /// [`GameEvent::ExitReached`] once and not on every frame of pushing against the panel or
@@ -398,6 +460,10 @@ pub struct CharacterController {
     /// restored while touching an exit reports it again only after leaving it.
     touching_exit: Option<(CellId, u8)>,
 }
+
+/// Default [`CharacterController::battery_drain`]: the fraction of a full flashlight battery used
+/// per second while the light is on (a full battery lasts 100 s).
+pub const DEFAULT_BATTERY_DRAIN: f32 = 0.010;
 
 /// How far (cells) the edge of a player's body may be from the panel of the exit it touched
 /// and still count as touching it. A player stopped against the panel stands `EXIT_PANEL_T`
@@ -440,6 +506,8 @@ impl CharacterController {
             max_health: 100.0,
             stamina: 1.0,
             battery: 1.0,
+            battery_drain: DEFAULT_BATTERY_DRAIN,
+            battery_drains: true,
             ammo: 24,
             max_ammo: 24,
             fire_cooldown: 0.0,
@@ -468,6 +536,8 @@ impl CharacterController {
             throw_cooldown: 0.0,
             pad_cooldowns: Vec::new(),
             hitmarker_timer: 0.0,
+            hurt_timer: 0.0,
+            hurt_from: None,
             touching_exit: None,
         };
         c.sync_ammo_out();
@@ -505,6 +575,23 @@ impl CharacterController {
             mirror: self.pose.mirror,
             fov_y: self.eye_fov(),
         }
+    }
+
+    /// Battery used per second while the flashlight is on: [`CharacterController::battery_drain`]
+    /// when draining is on and the rate is finite and positive, else 0.
+    fn effective_battery_drain(&self) -> f32 {
+        if self.battery_drains && self.battery_drain.is_finite() && self.battery_drain > 0.0 {
+            self.battery_drain
+        } else {
+            0.0
+        }
+    }
+
+    /// Seconds of flashlight the battery still holds at the current drain rate; infinite when
+    /// the flashlight does not use the battery (draining off, or a rate that uses nothing).
+    pub fn battery_seconds(&self) -> f32 {
+        let rate = self.effective_battery_drain();
+        if rate > 0.0 { self.battery.max(0.0) / rate } else { f32::INFINITY }
     }
 
     /// Vertical field of view of the eye: 64 degrees divided by the zoom (1..=3), kept within
@@ -586,6 +673,17 @@ pub struct Actor {
     /// Pitch and roll of the mesh after `pose.yaw` (from `ActorSpawnDef::pitch` / `roll`).
     /// Visual only: the physics body does not tilt.
     pub tilt: MeshTilt,
+    /// Colour multiplied into the mesh's base colour (default `[1.0; 3]`; see
+    /// `MeshPlacement::tint`): a damage flash, team colours, variety between copies of one mesh.
+    pub tint: [f32; 3],
+    /// Opacity of the mesh in `0.0..=1.0` (default `1.0`; see `MeshPlacement::opacity`). Visual
+    /// only: the collider stays.
+    pub opacity: f32,
+    /// The mesh's glowing parts light the scene (default `true`, from
+    /// `ActorSpawnDef::emits_light`). `false`: in physical shading no area light is fitted from
+    /// this actor's mesh and its glow adds no bounce light; it is still seen glowing
+    /// (`MeshPlacement::emits_light`).
+    pub emits_light: bool,
     /// `Some` makes this actor a first-person view model (a held weapon, arms): the engine
     /// places it in front of the player's camera every frame in
     /// [`GameSession::build_visual_entities`], so `pose` and `z_offset` are ignored; it is drawn
@@ -594,6 +692,12 @@ pub struct Actor {
     /// physics, projectiles and blasts run), cannot be interacted
     /// with, pushed or hit by projectiles, and runs no archetype behaviour.
     pub view_model: Option<ViewModelMount>,
+    /// `Some` attaches this actor's mesh to another view-model actor (an arm on the tool it
+    /// holds): it is placed in the parent's model frame every frame, so it follows the parent's
+    /// mount as one rigid piece, is drawn in the parent holder's view, and is a view model in
+    /// every other respect ([`Actor::is_view_model`]). Ignored when `view_model` is `Some`.
+    /// While the parent is missing, dead or not a view model, it is not drawn.
+    pub view_model_parent: Option<ViewModelAttach>,
     /// In which split-screen views the actor is drawn (default: every view). Used by
     /// [`GameSession::build_visual_entities_for_view`].
     pub view_visibility: ViewVisibility,
@@ -679,13 +783,31 @@ impl ViewModelMount {
     }
 }
 
+/// Clip of the LOD level `drawn` that stands for clip `clip` of `source`: the same index on the
+/// same mesh, else the clip of the same name, else clip 0.
+fn lod_clip(source: &manifold_assets::MeshAsset, drawn: &manifold_assets::MeshAsset, clip: usize) -> usize {
+    if std::ptr::eq(source, drawn) {
+        return clip;
+    }
+    source.clip_name(clip).and_then(|name| drawn.clip_index(name)).unwrap_or(0)
+}
+
+/// Key in the session's warned set for `extra_meshes` handles of another registry.
+const STALE_MESH_HANDLE: &str = "<mesh handle of another registry>";
+
 /// A mesh the game draws this frame without an `Actor` (see `GameSession::extra_meshes`).
 /// Build it with `..ExtraMesh::default()`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExtraMesh {
     /// Mesh id in the session's `AssetRegistry`; an unknown id is not drawn and is reported once
-    /// in [`GameSession::setup_warnings`] by the next step.
+    /// in [`GameSession::setup_warnings`] by the next step. Ignored (leave it empty) when `mesh`
+    /// is set.
     pub mesh_id: String,
+    /// The mesh as a handle from `session.assets.mesh_handle(id)`, instead of `mesh_id`: `Copy`,
+    /// so a list rebuilt every frame allocates no `String` per entry (see
+    /// [`ExtraMesh::with_handle`]). A handle from another registry is not drawn and is reported
+    /// once in [`GameSession::setup_warnings`].
+    pub mesh: Option<manifold_assets::MeshHandle>,
     /// Position, yaw and mirror state in this world (`pose.cell` is the chart of `z`).
     pub pose: Pose,
     /// Height above the floor at the pose, or (with `absolute_z`) absolute in the pose's chart.
@@ -695,8 +817,14 @@ pub struct ExtraMesh {
     /// through it (foliage cards, small clutter); camera, reflection and GI rays still see it.
     pub casts_shadow: bool,
     /// Which rays see this mesh (default [`manifold_assets::bvh::RayMask::ALL`]). `casts_shadow:
-    /// false` and `ray_mask.shadow: false` both disable shadows.
+    /// false` and `ray_mask.shadow: false` both disable shadows. `secondary: false`
+    /// (`RayMask::NO_SECONDARY`) hides it from reflection, GI and probe rays; `primary: false`
+    /// leaves a shadow-only proxy; a mask with every ray off draws nothing.
     pub ray_mask: manifold_assets::bvh::RayMask,
+    /// The mesh's glowing parts light the scene (default `true`). `false`: in physical shading
+    /// no area light is fitted from this mesh and its glow adds no bounce light; it is still
+    /// seen glowing, also in sharp reflections (`MeshPlacement::emits_light`).
+    pub emits_light: bool,
     /// Uniform scale (default 1.0).
     pub scale: f32,
     /// Pitch and roll after `pose.yaw` (visual only; see [`MeshTilt`]).
@@ -706,10 +834,42 @@ pub struct ExtraMesh {
     /// Animation clip by name (`None` = clip 0; an unknown name plays clip 0 and is reported once
     /// in [`GameSession::setup_warnings`]).
     pub anim_clip: Option<String>,
+    /// Animation clip by index (`MeshAsset::clip_index`), instead of `anim_clip` and without its
+    /// `String`; wins over `anim_clip` when both are set. An index the mesh does not have plays
+    /// clip 0.
+    pub clip: Option<u32>,
+    /// Do not draw the entry in a view whose camera is farther than this many cells from
+    /// `pose` (`0.0`, the default, = always drawn). Measured horizontally from the camera to the
+    /// pose, through portals ([`GameSession::view_distances`]); the mesh's own size is not
+    /// added, so give large meshes a larger distance. A culled entry is gone for every ray of
+    /// that view: it casts no shadow and is in no reflection. The count of entries culled in the
+    /// last frame built is [`GameSession::last_extra_meshes_culled`].
+    pub cull_distance: f32,
+    /// Follow the mesh's LOD chain (`AssetRegistry::set_mesh_lods`, `lods` in `assets.toml`):
+    /// draw the level that applies at the distance from the view's camera (default `true`).
+    /// `false` always draws the mesh named.
+    pub lod: bool,
     pub highlighted: bool,
+    /// Colour multiplied into the mesh's base colour (default `[1.0; 3]`, no change): each
+    /// component is `0.0..=2.0` and multiplies the sRGB-encoded base colour, clamped to a valid
+    /// albedo (see `MeshPlacement::tint`). `[1.0, 0.35, 0.35]` reddens, `[0.4; 3]` darkens.
+    pub tint: [f32; 3],
+    /// Opacity in `0.0..=1.0` (default `1.0`). Below 1 the camera sees a stochastic cut-out that
+    /// TSR blends into a steady, slightly grainy translucency; shadows, reflections and GI treat the mesh
+    /// as solid from `0.5` up and as absent below (see `MeshPlacement::opacity`). `0.0` draws
+    /// nothing.
+    pub opacity: f32,
     /// Split-screen views that draw it (default every view).
     pub view_visibility: ViewVisibility,
     /// Persistent entity key for per-object motion vectors (`0` = untracked/static, default).
+    ///
+    /// Give each moving entry its own non-zero key, the same every frame and unique among the
+    /// frame's entries. The engine assigns no keys itself (actors, NPCs and avatars are untracked),
+    /// so only a game's own keys can clash. Two
+    /// entries with one key are told apart only by mesh and, for the same mesh in one cell, by the
+    /// nearest previous position, and animated copies of one mesh under one key share one previous
+    /// shape: a clash gives wrong motion vectors (smearing), never a crash. A keyed animated entry
+    /// gets a posed copy of its own instead of sharing one with entries at the same clip and time.
     pub motion_key: u64,
 }
 
@@ -717,19 +877,34 @@ impl Default for ExtraMesh {
     fn default() -> Self {
         Self {
             mesh_id: String::new(),
+            mesh: None,
             pose: Pose::new(0, 0.5, 0.5, 0.0),
             z: 0.0,
             absolute_z: false,
             casts_shadow: true,
             ray_mask: manifold_assets::bvh::RayMask::ALL,
+            emits_light: true,
             scale: 1.0,
             tilt: MeshTilt::NONE,
             anim_time: 0.0,
             anim_clip: None,
+            clip: None,
+            cull_distance: 0.0,
+            lod: true,
             highlighted: false,
+            tint: [1.0; 3],
+            opacity: 1.0,
             view_visibility: ViewVisibility::All,
             motion_key: 0,
         }
+    }
+}
+
+impl ExtraMesh {
+    /// An entry drawing the mesh behind `mesh` (from `session.assets.mesh_handle(id)`) at `pose`,
+    /// with every other field at its default and no heap allocation.
+    pub fn with_handle(mesh: manifold_assets::MeshHandle, pose: Pose) -> Self {
+        Self { mesh: Some(mesh), pose, ..Self::default() }
     }
 }
 
@@ -901,7 +1076,11 @@ impl Actor {
             blocked_doors: 0,
             anim_clip: None,
             tilt: MeshTilt::new(def.pitch, def.roll),
+            tint: [1.0; 3],
+            opacity: 1.0,
+            emits_light: def.emits_light,
             view_model: None,
+            view_model_parent: None,
             view_visibility: ViewVisibility::All,
         }
     }
@@ -1452,7 +1631,31 @@ pub struct GameSession {
     pub extra_meshes: Vec<ExtraMesh>,
     /// Mesh ids of `extra_meshes` already reported as unknown.
     warned_extra_meshes: BTreeSet<String>,
+    /// Entries of `extra_meshes` left out by `cull_distance` in the last frame built.
+    extra_meshes_culled: std::sync::atomic::AtomicU32,
+    /// Ids of attached view models already reported for a parent that cannot hold them.
+    warned_view_model_parents: BTreeSet<String>,
     pub dynamic_lights: Vec<DynamicLightDef>,
+    /// Every local player's flashlight: colour (linear RGB), cone (`spot_cos`), reach (`range`,
+    /// cells) and strength (`candela` in physical shading, `intensity` in stylised shading).
+    /// `enabled` is ignored: a player's own `flashlight_on` switches it. Default
+    /// `FlashlightState::default()` (2,000 cd, a 31-degree half-angle, 12 cells); a session
+    /// setting, so set it again in `on_level_loaded`.
+    pub flashlight: FlashlightState,
+    /// Where the first-person flashlight sits: the camera headlamp (default) or a shadow-casting
+    /// spot held away from the eye. See [`FlashlightMode`].
+    pub flashlight_mode: FlashlightMode,
+    /// Physical shading: a cylindrical horizon backdrop (distant hills, a skyline) composited
+    /// into the sky of every view, or `None` (default). `manifold-app` hands it to the renderers
+    /// each frame (`Renderer::set_backdrop_shared`); replacing the `Arc` re-uploads the sky, so
+    /// build it once and keep it ([`GameSession::set_backdrop`] keeps the `Arc` when given an
+    /// equal image). It is not part of the world: [`GameSession::replace_world`] keeps it, a new
+    /// session starts without one, and checkpoints do not save it.
+    pub sky_backdrop: Option<std::sync::Arc<manifold_core::world::Backdrop>>,
+    /// Physical shading, `SkyModel::Map`: the environment map of every view
+    /// (`manifold_render::load_environment_hdr(path)?.prepare()`), or `None` (default; `Map`
+    /// then falls back to the gradient sky). Handed over and kept like [`Self::sky_backdrop`].
+    pub sky_environment: Option<std::sync::Arc<manifold_render::PreparedEnvironment>>,
     transient_lights: Vec<TransientLight>,
     rules: Vec<RuleState>,
     rules_started: bool,
@@ -1473,6 +1676,27 @@ pub struct GameSession {
     /// message is shown, and the game decides what happens. A [`LevelManager`] still loads the
     /// next level on that event while its `auto_advance_on_exit` is on.
     pub exit_ends_level: bool,
+    /// What a player's death does. `true` (default): in a single-player session the status
+    /// becomes [`GameStatus::GameOver`] and [`GameEvent::PlayerCaught`] is emitted; with guests a
+    /// player goes down ([`GameEvent::PlayerDown`]) and the game is over when nobody is left
+    /// standing. `false`: the game handles death. The status stays `Playing` whatever happens,
+    /// and every player, also the only one, goes *down* at 0 HP or when caught
+    /// ([`CharacterController::down`]: health 0, no input, not targeted, spared by blasts):
+    /// [`GameEvent::PlayerDown`] is emitted once, followed by [`GameEvent::PlayerCaught`] (naming
+    /// what killed it) when nobody is left standing, and nothing more until the game stands the
+    /// player up again with [`GameSession::revive_player`]. The world keeps simulating meanwhile.
+    /// A [`LevelManager`] starts its automatic respawn on [`GameEvent::PlayerCaught`] only while
+    /// this is `true`, so with it off the manager does not restore the checkpoint by itself.
+    pub death_ends_game: bool,
+    /// Draw the built-in hurt indicator in the HUD (default `true`): a red arc round the screen
+    /// centre on the side the damage came from (a full thin ring when the source has no place),
+    /// fading with [`CharacterController::hurt_flash`]. `false` draws none, for a game with its
+    /// own effect; [`GameEvent::PlayerDamaged`], the `player_damaged` sound-event name and
+    /// `hurt_flash` / [`GameSession::hurt_direction`] work either way.
+    pub hurt_feedback: bool,
+    /// Events raised between steps ([`GameSession::damage_player`], [`GameSession::kill_player`]),
+    /// reported at the start of the next step's events.
+    pending_events: Vec<GameEvent>,
     /// Seconds left of player 0's hit marker (set when a projectile that is not a guest's hits
     /// an NPC or actor; each guest has its own).
     pub hitmarker_timer: f32,
@@ -1486,7 +1710,21 @@ pub struct GameSession {
     /// The session belongs to a `LevelManager`: the built-in Game Over / Victory subtitles mention
     /// `[F9]` / `[F6]`; set by `LevelManager` on every session it creates. Default `false`.
     pub has_level_manager: bool,
+    /// The post settings of the game. A physical frame is drawn with
+    /// [`GameSession::frame_post`], which fills in what is left unset here.
     pub post: PostEffectsState,
+    /// The shading model frames are drawn with (`manifold_render::Renderer::active_shading`):
+    /// `Physical` only when it was asked for (`--shading physical`) and the device supports it.
+    /// The app writes it before the first `before_step` and keeps it current; it is carried over
+    /// `replace_world` and `LevelManager` level loads. `Stylised` in a session nothing draws
+    /// (tests, `--simulate`). A game that supports both models branches on it, e.g. to pick the
+    /// palette or to set `world.meta.sky` values that only one model reads.
+    pub shading: ShadingModel,
+    /// Whether a physical frame takes [`PostEffectsState::for_physical`] of `post` (default
+    /// `true`): automatic exposure when `post.exposure_mode` was left at `Fixed`, and the
+    /// photographic look when the look fields were left at their stylised defaults. Set `false`
+    /// to draw physical frames with `post` exactly as it is. Carried over like `shading`.
+    pub physical_post_defaults: bool,
     pub hud: HudState,
     /// Game-defined HUD elements (boss bars, score and wave counters, banners) drawn over the
     /// built-in HUD. The session never changes this list; the game owns it.
@@ -1557,6 +1795,16 @@ pub struct GameSession {
     /// Interaction prompt of each guest (`guest_prompts[i - 1]` for player `i`), the guests'
     /// counterpart of `nearby_prompt`.
     pub guest_prompts: Vec<Option<UiInteractPrompt>>,
+    /// The game's own interaction prompt for each local player (`interact_prompt_overrides[i]`
+    /// for player `i`; missing or `None` = the engine's prompt). While an entry is `Some`, that
+    /// player's HUD shows it instead of the engine's prompt (`nearby_prompt` / `guest_prompts`,
+    /// which keep holding what the engine found, so a game can read them to decide). Set it with
+    /// [`GameSession::set_interact_prompt`]; it stays until the game clears it. The session never
+    /// changes it, except that `remove_guest(i)` removes entry `i`; it is not saved in
+    /// checkpoints, and a new session ([`GameSession::replace_world`], a level load) starts
+    /// without any. The interact key is not routed: the game reads `PlayerInput::interact` in
+    /// `before_step` for its own target (and may clear it there so the engine does not act).
+    pub interact_prompt_overrides: Vec<Option<UiInteractPrompt>>,
     /// Game-supplied camera of each local player's view (`camera_overrides[i]` for player `i`;
     /// missing or `None` = that player's eye). Set with [`GameSession::set_camera_override`].
     /// Not saved in checkpoints (`restore_state` keeps the live ones); a new session (level
@@ -1640,7 +1888,13 @@ impl GameSession {
             particles: Vec::new(),
             extra_meshes: Vec::new(),
             warned_extra_meshes: BTreeSet::new(),
+            extra_meshes_culled: std::sync::atomic::AtomicU32::new(0),
+            warned_view_model_parents: BTreeSet::new(),
             dynamic_lights,
+            flashlight: FlashlightState::default(),
+            flashlight_mode: FlashlightMode::Headlamp,
+            sky_backdrop: None,
+            sky_environment: None,
             transient_lights: Vec::new(),
             rules,
             rules_started: false,
@@ -1650,6 +1904,9 @@ impl GameSession {
             nearby_prompt: None,
             interact_by_gaze: false,
             exit_ends_level: true,
+            death_ends_game: true,
+            hurt_feedback: true,
+            pending_events: Vec::new(),
             hitmarker_timer: 0.0,
             pending_dirty_cells: Vec::new(),
             queued_sfx: Vec::new(),
@@ -1660,6 +1917,8 @@ impl GameSession {
             status: GameStatus::Playing,
             has_level_manager: false,
             post,
+            shading: ShadingModel::Stylised,
+            physical_post_defaults: true,
             hud,
             hud_custom: Vec::new(),
             hud_custom_per_player: Vec::new(),
@@ -1690,6 +1949,7 @@ impl GameSession {
             guests: Vec::new(),
             dialogue_player: 0,
             guest_prompts: Vec::new(),
+            interact_prompt_overrides: Vec::new(),
             camera_overrides: Vec::new(),
             warned_camera_overrides: BTreeSet::new(),
             warned_player_values: BTreeSet::new(),
@@ -1787,6 +2047,7 @@ impl GameSession {
         }
         // Pickups are walked over and collected, not bumped into.
         body.blocks_player = actor.tag.as_deref() != Some("pickup");
+        body.blocks_npcs = def.physics.blocks_npcs == Some(true);
         actor.body_id = Some(self.physics.add_body(body));
         self.actors.push(actor);
     }
@@ -1821,7 +2082,7 @@ impl GameSession {
     /// model) is reported once per id in [`GameSession::setup_warnings`].
     pub fn spawn_actor(&mut self, actor: Actor) {
         if actor.body_id.is_none()
-            && actor.view_model.is_none()
+            && !actor.is_view_model()
             && matches!(actor.archetype, ActorArchetype::StalkerAi | ActorArchetype::DefenseTurret)
             && self.warned_bodyless.insert(actor.id.clone())
         {
@@ -2176,7 +2437,8 @@ impl GameSession {
                     self.player.phys.grounded = false;
                 }
                 let dmg = player_damage.max(0.0) * h.falloff;
-                self.player.health = (self.player.health - dmg).max(0.0);
+                // The `player` field holds the acting player (a guest during its own turn).
+                self.hurt_player(self.acting_player, dmg, "explosion", Some((cell, [pos[0], pos[1]])), events);
             } else if let Some(aid) = &h.actor_id {
                 if let Some(npc_id) = aid.strip_prefix("npc:") {
                     if let Some(ni) = self
@@ -2214,7 +2476,7 @@ impl GameSession {
                 }
             }
         }
-        self.blast_guests(cell, pos, radius, force, player_damage);
+        self.blast_guests(cell, pos, radius, force, player_damage, events);
 
         for (cc, cp, cr, cf) in chain_explosions {
             self.trigger_explosion_owned(
@@ -2300,14 +2562,16 @@ impl GameSession {
     /// physics, HUD (`session.hud`, including its panel switches, `minimal` and the Game Over /
     /// Victory texts) and every setting are those of `GameSession::new` (`has_level_manager`
     /// included: it is `false` again). `extra_meshes` and `camera_overrides` are emptied, since
-    /// their poses and cameras name cells of the old world. Audio requests queued and not yet
+    /// their poses and cameras name cells of the old world; `sky_backdrop`, `sky_environment`,
+    /// `shading` and `physical_post_defaults` are kept. Audio requests queued and not yet
     /// synced (music and ambience requests, `queued_sfx`, `queued_positional_sfx`,
     /// `audio.commands`, the frame's game events for palette sounds and score bindings, and
     /// sounds queued by [`GameSession::register_sound`]) are carried into the new session ahead
     /// of anything queued after the swap, as a `LevelManager` level change does: the Audio Center
     /// outlives sessions, and a positional sound was resolved to pan and distance when it was
     /// queued. Runtime emitters are not carried (the next sync fades them out), and `audio_param`
-    /// answers for the new session only. Call it from
+    /// answers for the new session only; the luminaire hum switch (`audio.ambient_hum`) is
+    /// carried. Call it from
     /// `ManifoldGame::before_step` or `on_tick`: the app then
     /// notices the new generation at the end of the frame, gives each player whose new view is
     /// still the default its previous [`PlayerView`] back, calls `on_level_loaded` (which may set
@@ -2326,6 +2590,7 @@ impl GameSession {
         let generation = self.world_generation;
         let outbox = self.take_audio_outbox();
         let mut fresh = GameSession::new(world, assets, post_profile);
+        fresh.audio.ambient_hum = self.audio.ambient_hum;
         for i in 1..=guests {
             let spawn = fresh.default_guest_spawn(i);
             if fresh.add_guest(spawn).is_err() {
@@ -2334,7 +2599,30 @@ impl GameSession {
         }
         fresh.world_generation = generation.wrapping_add(1);
         fresh.put_audio_outbox(outbox);
+        fresh.carry_render_state(self);
+        // The sky assets are not part of the world: `replace_world` keeps them (a `LevelManager`
+        // level load builds a new session, which starts without them).
+        fresh.sky_backdrop = self.sky_backdrop.take();
+        fresh.sky_environment = self.sky_environment.take();
         *self = fresh;
+    }
+
+    /// Take over what the app and the game set about drawing (`shading`,
+    /// `physical_post_defaults`) from the session this one replaces.
+    pub(crate) fn carry_render_state(&mut self, old: &GameSession) {
+        self.shading = old.shading;
+        self.physical_post_defaults = old.physical_post_defaults;
+    }
+
+    /// The post state this frame is drawn with: `post`, and on a physical frame (`shading`) with
+    /// `physical_post_defaults` set, [`PostEffectsState::for_physical`] of it. The app and the
+    /// CLI use this; a game drawing its own frames should too.
+    pub fn frame_post(&self) -> PostEffectsState {
+        if self.shading == ShadingModel::Physical && self.physical_post_defaults {
+            self.post.for_physical()
+        } else {
+            self.post
+        }
     }
 
     fn refresh_cells_into(&mut self, cells: &[CellId], dirty_cells: &mut Vec<CellId>) {
@@ -2748,8 +3036,17 @@ impl GameSession {
                 }
                 RuleAction::DamagePlayer { amount } => {
                     // Death (GameOver + PlayerCaught) is handled once, at the end of `step`.
-                    let p = self.rule_target_mut(player);
-                    p.health = (p.health - amount).max(0.0);
+                    if amount > 0.0 {
+                        let who = if player == self.acting_player || player >= self.player_count() {
+                            self.acting_player
+                        } else {
+                            player
+                        };
+                        self.hurt_player(who, amount, "rule", None, events_out);
+                    } else if !amount.is_nan() {
+                        let p = self.rule_target_mut(player);
+                        p.health = (p.health - amount).max(0.0);
+                    }
                 }
                 RuleAction::UnlockDoor { door_id } => {
                     if let Some(d) = self.doors.iter_mut().find(|d| d.def.id == door_id) {
@@ -2833,7 +3130,7 @@ impl GameSession {
     /// rule reacts to interacting with it. Crates, barrels, turrets and view models are not
     /// interactable.
     pub fn actor_is_interactable(&self, actor: &Actor) -> bool {
-        actor.view_model.is_none()
+        !actor.is_view_model()
             && (matches!(
                 actor.tag.as_deref(),
                 Some("pickup" | "interactable" | "relic" | "loot" | "objective_beacon" | "keycard")
@@ -2848,7 +3145,7 @@ impl GameSession {
     /// caught in a blast during this one.
     fn remove_view_model_bodies(&mut self) {
         for actor in &mut self.actors {
-            if actor.view_model.is_some()
+            if actor.is_view_model()
                 && let Some(bid) = actor.body_id.take()
             {
                 self.physics.remove_body(bid);
@@ -2874,6 +3171,17 @@ impl GameSession {
             };
         }
         "TURRET".into()
+    }
+
+    /// Where the shooter with projectile owner id `owner_id` stands (`"npc:<id>"` or an actor's
+    /// id): its cell and position, `None` when there is no such live NPC or actor.
+    fn shooter_place(&self, owner_id: &str) -> Option<(CellId, [f32; 2])> {
+        let pose = match owner_id.strip_prefix("npc:") {
+            Some(npc_id) => self.npcs.iter().find(|n| n.id == npc_id && n.alive)?.pose,
+            None if owner_id.is_empty() => return None,
+            None => self.actors.iter().find(|a| a.id == owner_id && a.alive)?.pose,
+        };
+        Some((pose.cell, [pose.x, pose.y]))
     }
 
     /// Aim a projectile from `shooter` (muzzle at absolute height `muzzle_z` in its chart) at the
@@ -3019,6 +3327,8 @@ impl GameSession {
         self.active_dialogue = None;
         self.active_npc_dialogue = None;
         self.nearby_prompt = None;
+        // Deaths and hits of the abandoned timeline are not reported after the restore.
+        self.pending_events.clear();
         self.queued_load_level = None;
         self.queued_checkpoint = false;
         self.status = GameStatus::Playing;
@@ -3232,7 +3542,15 @@ impl GameSession {
                 let p = pl.pose;
                 if self.world.lost_to_void(p.cell, [p.x, p.y], pl.phys.z) {
                     self.player_mut(i).health = 0.0;
-                    players::knock_down(&mut self.player, &mut self.guests, &mut self.status, i, "void".into(), events);
+                    players::knock_down(
+                        &mut self.player,
+                        &mut self.guests,
+                        &mut self.status,
+                        self.death_ends_game,
+                        i,
+                        "void".into(),
+                        events,
+                    );
                 }
             }
         }
@@ -3309,13 +3627,27 @@ impl GameSession {
         self.check_anim_clips();
         self.check_view_rigs();
         self.check_extra_meshes();
+        self.check_view_model_parents();
         self.remove_view_model_bodies();
         let dt = dt.clamp(0.0, 0.1);
-        let mut events = Vec::new();
+        // Events raised between steps (`damage_player`, `kill_player`) come first; they are
+        // reported even when one of them ended the game.
+        let mut events = std::mem::take(&mut self.pending_events);
         let mut raw_sounds: Vec<SoundAt> = Vec::new();
         let mut dirty_cells = std::mem::take(&mut self.pending_dirty_cells);
 
         if self.status != GameStatus::Playing {
+            if !events.is_empty() {
+                self.note_audio_events(&events);
+            }
+            if matches!(self.status, GameStatus::GameOver | GameStatus::Victory) {
+                // The game has ended, not stopped: the hurt flash of the last hit fades out
+                // instead of staying on the end screen.
+                for g in &mut self.guests {
+                    g.tick_hurt(dt);
+                }
+                self.player.tick_hurt(dt);
+            }
             return SessionStepOut {
                 event_players: vec![None; events.len()],
                 events,
@@ -3329,7 +3661,9 @@ impl GameSession {
         self.hitmarker_timer = (self.hitmarker_timer - dt).max(0.0);
         for g in &mut self.guests {
             g.hitmarker_timer = (g.hitmarker_timer - dt).max(0.0);
+            g.tick_hurt(dt);
         }
+        self.player.tick_hurt(dt);
         let (noises, spans) = self.step_all_player_controls(inputs, dt, &mut events, &mut raw_sounds, &mut dirty_cells);
         self.step_world(dt, &noises, &spans, events, raw_sounds, dirty_cells)
     }
@@ -3371,8 +3705,9 @@ impl GameSession {
                 gain: 0.55,
             });
         }
-        if self.player.flashlight_on {
-            self.player.battery = (self.player.battery - dt * 0.010).max(0.0);
+        if self.player.flashlight_on && self.player.battery_drains {
+            let rate = self.player.effective_battery_drain();
+            self.player.battery = (self.player.battery - dt * rate).max(0.0);
             if self.player.battery <= 0.0 {
                 self.player.flashlight_on = false;
             }
@@ -3510,7 +3845,7 @@ impl GameSession {
             });
             if move_res.landed_impact_speed > 5.5 {
                 let fall_dmg = (move_res.landed_impact_speed - 5.5) * 14.0;
-                self.player.health = (self.player.health - fall_dmg).max(0.0);
+                self.hurt_player(self.acting_player, fall_dmg, "fall", None, events);
             }
         }
 
@@ -3903,12 +4238,19 @@ impl GameSession {
                     }
                 }
                 PhysicsEvent::ProjectileHitPlayer { damage, owner_id, player, .. } => {
-                    if player >= self.player_count() {
+                    // A shot with a NaN damage does nothing (it used to zero the health).
+                    if player >= self.player_count() || damage.is_nan() {
                         continue;
                     }
-                    let hit = players::slot(&mut self.player, &mut self.guests, player);
-                    hit.health = (hit.health - damage).max(0.0);
-                    let dead = hit.health <= 0.0;
+                    if damage > 0.0 {
+                        let source = if owner_id.is_empty() { "turret" } else { owner_id.as_str() };
+                        let from = self.shooter_place(&owner_id);
+                        self.hurt_player(player, damage, source, from, &mut events);
+                    } else {
+                        let hit = players::slot(&mut self.player, &mut self.guests, player);
+                        hit.health = (hit.health - damage).max(0.0);
+                    }
+                    let dead = self.player(player).health <= 0.0;
                     let shooter = self.shooter_name(&owner_id);
                     let who = if player == 0 { String::new() } else { format!("P{} ", player + 1) };
                     let damage_text = format!("{damage:.0}");
@@ -3923,6 +4265,7 @@ impl GameSession {
                             &mut self.player,
                             &mut self.guests,
                             &mut self.status,
+                            self.death_ends_game,
                             player,
                             by,
                             &mut events,
@@ -3956,7 +4299,7 @@ impl GameSession {
                 continue;
             }
             // A view model is drawn at the camera and must not collide, be pushed or be shot.
-            if actor.view_model.is_some() {
+            if actor.is_view_model() {
                 if let Some(bid) = actor.body_id.take() {
                     self.physics.remove_body(bid);
                 }
@@ -3994,7 +4337,7 @@ impl GameSession {
         let world_len = self.world.len();
 
         for actor in &mut self.actors {
-            if !actor.alive || (actor.view_model.is_none() && (actor.pose.cell as usize) >= world_len) {
+            if !actor.alive || (!actor.is_view_model() && (actor.pose.cell as usize) >= world_len) {
                 continue;
             }
             let t = players::nearest_target(&targets, actor.pose.cell, [actor.pose.x, actor.pose.y]);
@@ -4007,7 +4350,7 @@ impl GameSession {
                 1.0
             };
             actor.anim_time += dt * speed_mult;
-            if actor.view_model.is_some() {
+            if actor.is_view_model() {
                 continue; // animates, but runs no turret or stalker behaviour
             }
 
@@ -4051,6 +4394,15 @@ impl GameSession {
 
             if actor.archetype != ActorArchetype::StalkerAi {
                 continue;
+            }
+
+            // Nobody is left to hunt (the last player is down while the session keeps `Playing`,
+            // `death_ends_game` off): it gives up and patrols until somebody stands again.
+            let nobody_to_hunt = if t.player == 0 { self.player.down } else { self.guests[t.player - 1].down };
+            if nobody_to_hunt && actor.ai_state != AiBehaviorState::Patrol {
+                actor.ai_state = AiBehaviorState::Patrol;
+                actor.ai_target_cell = None;
+                actor.lost_sight_secs = 0.0;
             }
 
             let graph_d = dist_to_player.get(actor.pose.cell as usize).copied().unwrap_or(u32::MAX);
@@ -4097,11 +4449,11 @@ impl GameSession {
                     actor.ai_state = AiBehaviorState::Investigate;
                 }
             }
-            let omniscient = actor.stalker.omniscient;
+            let omniscient = actor.stalker.omniscient && !nobody_to_hunt;
 
             // The player is pushed out of the stalker's hitbox, so "caught" means touching it.
             let stalker_r =
-                self.physics.body(actor.body_id.unwrap_or(BodyId::MAX)).map(|b| b.shape.radius_xy()).unwrap_or(0.16);
+                actor.body_id.and_then(|b| self.physics.body(b)).map(|b| b.shape.radius_xy()).unwrap_or(0.16);
             let catch_r = BODY_R + stalker_r + non_negative(actor.stalker.catch_margin);
 
             let here = actor.pose.cell;
@@ -4116,6 +4468,7 @@ impl GameSession {
                         &mut self.player,
                         &mut self.guests,
                         &mut self.status,
+                        self.death_ends_game,
                         t.player,
                         actor.id.clone(),
                         &mut events,
@@ -4299,6 +4652,9 @@ impl GameSession {
         // 7b. Step Portal-Aware NPCs (Patrol, Companion Follow, Guard, Wander, Hostile) & compute Nearby Prompt
         let talking_id = self.active_npc_dialogue.as_ref().map(|d| d.npc_id.clone());
         let mut npc_shots = Vec::new();
+        // Looked up once (again only when an NPC's blocking hitbox changes cell): without a body
+        // that stops NPCs they move as they always did.
+        let mut npc_blockers = self.physics.npc_blockers();
         for npc in &mut self.npcs {
             if !npc.alive || (npc.pose.cell as usize) >= world_len {
                 continue;
@@ -4318,15 +4674,25 @@ impl GameSession {
                 player_speed: tp.phys.vel[0].hypot(tp.phys.vel[1]),
                 dt,
             };
+            let before = npc.pose;
             let out = npc::step_npc_locomotion(npc, &ctx, is_talking, &mut self.rng);
+            npc::settle_against_bodies(npc, before, &self.world, &self.physics, &npc_blockers, dt, &mut events);
             if out.damaged_player > 0.0 {
                 let hurt = players::slot(&mut self.player, &mut self.guests, t.player);
-                hurt.health = (hurt.health - out.damaged_player).max(0.0);
+                damage::apply_hurt(
+                    hurt,
+                    t.player,
+                    out.damaged_player,
+                    &format!("npc:{}", npc.id),
+                    Some((npc.pose.cell, [npc.pose.x, npc.pose.y])),
+                    &mut events,
+                );
                 if hurt.health <= 0.0 {
                     players::knock_down(
                         &mut self.player,
                         &mut self.guests,
                         &mut self.status,
+                        self.death_ends_game,
                         t.player,
                         npc.id.clone(),
                         &mut events,
@@ -4339,9 +4705,14 @@ impl GameSession {
             if let Some(bid) = npc.body_id
                 && let Some(b) = self.physics.body_mut(bid)
             {
+                let regather = b.blocks_npcs && !b.is_debris && b.pose.cell != npc.pose.cell;
                 // The hitbox follows the NPC where it is drawn, hover height included.
                 b.pose = npc.pose;
                 b.z = npc.feet_z(&self.world);
+                if regather {
+                    // The NPCs after this one find a hitbox that stops them in its new cell.
+                    npc_blockers = self.physics.npc_blockers();
+                }
             }
         }
         for shot in npc_shots {
@@ -4418,6 +4789,7 @@ impl GameSession {
                     &mut self.player,
                     &mut self.guests,
                     &mut self.status,
+                    self.death_ends_game,
                     i,
                     "environment".into(),
                     &mut events,
@@ -4490,6 +4862,13 @@ impl GameSession {
         self.build_visual_entities_for_view(0)
     }
 
+    /// Hand a mesh frame from [`GameSession::build_visual_entities`] back once it has been
+    /// rendered, so the next one is written into its allocations
+    /// (`AssetRegistry::recycle_gpu_frame`). Optional; the engine's own run loop does it.
+    pub fn recycle_visual_entities(&self, meshes: MeshGpuFrame) {
+        self.assets.recycle_gpu_frame(meshes);
+    }
+
     /// [`GameSession::build_visual_entities`] for player `view`'s view (split-screen): actors
     /// whose [`Actor::view_visibility`] hides them in this view are left out. Every player's
     /// body is a sprite owned by its player index, so the renderer skips a body right in front
@@ -4506,22 +4885,32 @@ impl GameSession {
         let clip_of =
             |mesh: &str, clip: Option<&str>| clip.and_then(|c| self.assets.mesh(mesh)?.clip_index(c)).unwrap_or(0);
         let mut sprites = Vec::new();
+        // Distances from this view's camera, for LOD chains and `ExtraMesh::cull_distance`
+        // (flooded on first use, so a frame that needs neither pays nothing).
+        let mut distances = view_distance::LazyViewDistances::new(
+            &self.world,
+            (view < self.player_count()).then(|| self.view_camera(view)),
+            self.assets.max_lod_distance().max(self.extra_mesh_cull_range(view)),
+        );
 
         // Render all alive articulated 3D NPCs + floating world-space quest/talk badges
         for npc in &self.npcs {
             if !npc.alive {
                 continue;
             }
-            if self.assets.mesh(&npc.mesh_asset).is_some() {
-                clips.push(clip_of(&npc.mesh_asset, npc.anim_clip.as_deref()));
+            if let Some(source) = self.assets.mesh(&npc.mesh_asset) {
+                let mesh = self.lod_mesh_in_view(source, &npc.pose, &mut distances);
+                clips.push(lod_clip(source, mesh, clip_of(&npc.mesh_asset, npc.anim_clip.as_deref())));
                 placements.push(MeshPlacement {
-                    mesh_id: &npc.mesh_asset,
+                    mesh_id: &mesh.id,
                     pose: npc.pose,
                     z_offset: npc.z_offset,
                     scale: npc.scale,
                     anim_time: npc.anim_time,
                     highlighted: npc.highlight_timer > 0.0,
                     tilt: npc.tilt,
+                    tint: npc.tint,
+                    opacity: npc.opacity,
                     ..Default::default()
                 });
             }
@@ -4636,8 +5025,9 @@ impl GameSession {
             if !a.alive || !a.view_visibility.visible_in(view) {
                 continue;
             }
-            if let Some(mount) = &a.view_model {
-                if mount.player == view
+            if a.is_view_model() {
+                if let Some(mount) = self.view_model_mount(a)
+                    && mount.player == view
                     && let Some(view_camera) = &view_camera
                     && let Some(mesh_id) = &a.mesh_asset
                     && self.assets.mesh(mesh_id).is_some()
@@ -4652,23 +5042,29 @@ impl GameSession {
                         anim_time: a.anim_time,
                         tilt,
                         view_model: true,
+                        tint: a.tint,
+                        opacity: a.opacity,
                         ..Default::default()
                     });
                 }
                 continue;
             }
             if let Some(mesh_id) = &a.mesh_asset
-                && self.assets.mesh(mesh_id).is_some()
+                && let Some(source) = self.assets.mesh(mesh_id)
             {
-                clips.push(clip_of(mesh_id, a.anim_clip.as_deref()));
+                let mesh = self.lod_mesh_in_view(source, &a.pose, &mut distances);
+                clips.push(lod_clip(source, mesh, clip_of(mesh_id, a.anim_clip.as_deref())));
                 placements.push(MeshPlacement {
-                    mesh_id,
+                    mesh_id: &mesh.id,
                     pose: a.pose,
                     z_offset: a.z_offset,
                     scale: a.scale,
                     anim_time: a.anim_time,
                     highlighted: a.highlight_timer > 0.0,
                     tilt: a.tilt,
+                    tint: a.tint,
+                    opacity: a.opacity,
+                    emits_light: a.emits_light,
                     ..Default::default()
                 });
             } else if a.archetype == ActorArchetype::StalkerAi && (a.pose.cell as usize) < self.world.len() {
@@ -4796,45 +5192,135 @@ impl GameSession {
         }
 
         // The game's own meshes, after the actors.
+        let mut culled = 0u32;
         for e in &self.extra_meshes {
-            if !e.view_visibility.visible_in(view) || self.assets.mesh(&e.mesh_id).is_none() {
+            if !e.view_visibility.visible_in(view) {
                 continue;
             }
-            clips.push(clip_of(&e.mesh_id, e.anim_clip.as_deref()));
+            let Some(source) = self.extra_mesh_asset(e) else {
+                continue;
+            };
+            if e.cull_distance.is_finite()
+                && e.cull_distance > 0.0
+                && distances.get().is_some_and(|t| t.beyond(&e.pose, e.cull_distance))
+            {
+                culled += 1;
+                continue;
+            }
+            let mesh = if e.lod { self.lod_mesh_in_view(source, &e.pose, &mut distances) } else { source };
+            let clip = match e.clip {
+                Some(c) => Some(c as usize).filter(|&c| c < source.clip_count()).unwrap_or(0),
+                None => e.anim_clip.as_deref().and_then(|c| source.clip_index(c)).unwrap_or(0),
+            };
+            clips.push(lod_clip(source, mesh, clip));
             placements.push(MeshPlacement {
-                mesh_id: &e.mesh_id,
+                mesh_id: &mesh.id,
                 pose: e.pose,
                 z_offset: e.z,
                 absolute_z: e.absolute_z,
                 casts_shadow: e.casts_shadow,
                 ray_mask: e.ray_mask,
+                emits_light: e.emits_light,
                 scale: e.scale,
                 tilt: e.tilt,
                 anim_time: e.anim_time,
                 highlighted: e.highlighted,
+                tint: e.tint,
+                opacity: e.opacity,
                 motion_key: e.motion_key,
                 ..Default::default()
             });
         }
+
+        self.extra_meshes_culled.store(culled, std::sync::atomic::Ordering::Relaxed);
 
         debug_assert_eq!(clips.len(), placements.len());
         let mesh_frame = self.assets.build_gpu_frame_with_clips(&self.world, &placements, &clips);
         (mesh_frame, sprites)
     }
 
+    /// The mesh an `extra_meshes` entry draws: its handle's when it has one, else its id's.
+    fn extra_mesh_asset(&self, e: &ExtraMesh) -> Option<&manifold_assets::MeshAsset> {
+        match e.mesh {
+            Some(handle) => self.assets.mesh_by_handle(handle),
+            None => self.assets.mesh(&e.mesh_id),
+        }
+    }
+
+    /// The largest `cull_distance` of the `extra_meshes` entries visible in player `view`'s view
+    /// (`0.0` when none asks for culling).
+    fn extra_mesh_cull_range(&self, view: usize) -> f32 {
+        self.extra_meshes
+            .iter()
+            .filter(|e| e.view_visibility.visible_in(view) && e.cull_distance.is_finite())
+            .map(|e| e.cull_distance)
+            .fold(0.0f32, f32::max)
+    }
+
+    /// The mesh to draw for `mesh` at `pose` in the view `distances` measures: the level of its
+    /// LOD chain (`AssetRegistry::set_mesh_lods`) for the camera's distance, or `mesh` itself
+    /// when it has no chain or the view has no camera. A pose beyond the measured range is at
+    /// the last level.
+    fn lod_mesh_in_view<'a>(
+        &'a self,
+        mesh: &'a manifold_assets::MeshAsset,
+        pose: &Pose,
+        distances: &mut view_distance::LazyViewDistances<'_>,
+    ) -> &'a manifold_assets::MeshAsset {
+        if !self.assets.has_mesh_lods(mesh) {
+            return mesh;
+        }
+        match distances.get() {
+            Some(table) => self.assets.lod_mesh(mesh, table.distance(pose)),
+            None => mesh,
+        }
+    }
+
+    /// Distances from the camera of player `view`'s view ([`GameSession::view_camera`]) to poses
+    /// within `range` cells of it, through portals: one flood over the cells in range, then a
+    /// cheap query per pose (`table.distance(&pose)`, `None` = beyond the range). It is what
+    /// `ExtraMesh::cull_distance` uses; a game can call it once a frame for its own distance
+    /// logic (spawning, far-mesh swaps). `None` when `view` is not a player.
+    pub fn view_distances(&self, view: usize, range: f32) -> Option<ViewDistances> {
+        (view < self.player_count()).then(|| ViewDistances::new(&self.world, &self.view_camera(view), range))
+    }
+
+    /// How many `extra_meshes` entries their `cull_distance` left out of the frame built last
+    /// ([`GameSession::build_visual_entities_for_view`]; with several views, of the view built
+    /// last).
+    pub fn last_extra_meshes_culled(&self) -> usize {
+        self.extra_meshes_culled.load(std::sync::atomic::Ordering::Relaxed) as usize
+    }
+
     /// Report (once each) `extra_meshes` entries whose mesh id the registry does not hold, or
     /// whose `anim_clip` names a clip their mesh lacks, in [`GameSession::setup_warnings`].
     fn check_extra_meshes(&mut self) {
-        let mut new = Vec::new();
+        let mut new: Vec<(String, Option<String>, String)> = Vec::new();
         for e in &self.extra_meshes {
-            match (self.assets.mesh(&e.mesh_id), e.anim_clip.as_deref()) {
+            if let Some(handle) = e.mesh {
+                // A handle names its mesh by index, and `clip` its clip: only a handle of another
+                // registry can be wrong, and all of those share one warning.
+                if self.assets.mesh_by_handle(handle).is_none()
+                    && !self.warned_extra_meshes.contains(STALE_MESH_HANDLE)
+                    && !new.iter().any(|(id, ..)| id == STALE_MESH_HANDLE)
+                {
+                    let msg = "extra_meshes: a mesh handle is not from this session's registry \
+                               (AssetRegistry::mesh_handle): not drawn"
+                        .to_string();
+                    new.push((STALE_MESH_HANDLE.to_string(), None, msg));
+                }
+                continue;
+            }
+            match (self.assets.mesh(&e.mesh_id), e.anim_clip.as_deref().filter(|_| e.clip.is_none())) {
                 (None, _) if !self.warned_extra_meshes.contains(&e.mesh_id) => {
                     let msg = format!("unknown mesh '{}' used by extra_meshes: not drawn", e.mesh_id);
                     new.push((e.mesh_id.clone(), None, msg));
                 }
+                // The warned set is searched by reference: an entry that keeps an unknown clip
+                // name costs no allocation per frame once it has been reported.
                 (Some(m), Some(clip))
                     if m.clip_index(clip).is_none()
-                        && !self.warned_anim_clips.contains(&(e.mesh_id.clone(), clip.to_string())) =>
+                        && !self.warned_anim_clips.iter().any(|(wm, wc)| *wm == e.mesh_id && wc == clip) =>
                 {
                     let names: Vec<&str> = (0..m.clip_count()).filter_map(|i| m.clip_name(i)).collect();
                     let msg = format!(
@@ -4860,13 +5346,15 @@ impl GameSession {
 
     /// Build active colored dynamic point/spot lights for [`manifold_render::FrameScene::dynamic_lights`].
     ///
-    /// The flashlight of a player in a built-in third-person view
-    /// ([`GameSession::third_person_active`]) is one of them: a spot light at the character's eye
-    /// (0.15 cells ahead of it along the aim, [`GameSession::aim_camera`]) pointing along the aim,
-    /// with the headlamp's colour, intensity, range and cone, seen in every view. Like every
-    /// dynamic light it casts no shadows, lights only the cells within 3 cell steps of the
-    /// character (the renderer's dynamic-light reach; the headlamp reaches 12 cells) and takes up
-    /// to 24 of the frame's 256 GPU dynamic-light slots (one per cell it reaches).
+    /// A player's flashlight is one of them whenever it is not the camera headlamp: in a built-in
+    /// third-person view ([`GameSession::third_person_active`]) a spot light at the character's
+    /// eye (0.15 cells ahead of it along the aim, [`GameSession::aim_camera`]), and in first
+    /// person with [`FlashlightMode::Handheld`] a spot at the mode's offset from the eye. Both
+    /// point along the aim, take [`GameSession::flashlight`]'s colour, cone and reach (`range`),
+    /// its `candela` in physical shading (where they are shadowed like any dynamic light) and its
+    /// `intensity` in stylised shading ([`DynamicLightInput::stylised_intensity`]), and are seen
+    /// in every view. Every light takes one entry of the frame's GPU dynamic-light table
+    /// ([`manifold_render::MAX_GPU_DYN_LIGHTS`], 4,096 entries) per cell within its reach.
     pub fn build_dynamic_lights(&self) -> Vec<DynamicLightInput> {
         let mut out = Vec::with_capacity(
             self.dynamic_lights.len()
@@ -4890,6 +5378,14 @@ impl GameSession {
                 radius: dl.radius,
                 spot_dir: dl.spot_dir,
                 spot_cos: dl.spot_cos,
+                shape: dl.shape,
+                units: dl.units,
+                half_size: dl.half_size,
+                axis_u: dl.axis_u,
+                axis_v: dl.axis_v,
+                two_sided: dl.two_sided,
+                casts_shadow: dl.casts_shadow,
+                profile_id: dl.profile_id,
                 ..DynamicLightInput::default()
             });
         }
@@ -4906,29 +5402,8 @@ impl GameSession {
                 ..DynamicLightInput::default()
             });
         }
-        // The headlamp's linear colour (1.0, 0.94, 0.82) to the power 1/2.2: dynamic-light colours
-        // are sRGB-like, raised to 2.2 by the lighting pass.
-        const CHARACTER_FLASHLIGHT_COLOR: [f32; 3] = [1.0, 0.972, 0.914];
-        let lamp = FlashlightState::default();
-        for i in 0..self.player_count() {
-            if !self.player(i).flashlight_on || !self.third_person_active(i) {
-                continue;
-            }
-            let aim = self.aim_camera(i);
-            let Some(end) = walk_segment(&self.world, aim.cell, aim.pos, aim.basis().0, 0.15, 0.02) else {
-                continue;
-            };
-            out.push(DynamicLightInput {
-                cell: end.cell,
-                pos: end.pos,
-                color: CHARACTER_FLASHLIGHT_COLOR,
-                intensity: lamp.intensity,
-                radius: lamp.range,
-                spot_dir: end.dir,
-                spot_cos: lamp.spot_cos,
-                ..DynamicLightInput::default()
-            });
-        }
+        // Flashlights that are spot lights this frame (third-person views, handheld mode).
+        out.extend((0..self.player_count()).filter_map(|i| self.flashlight_spot(i)));
         for proj in &self.physics.projectiles {
             out.push(DynamicLightInput {
                 cell: proj.pose.cell,
@@ -5050,11 +5525,7 @@ impl GameSession {
             message: self.hud.message.clone(),
             dialogue: self.active_dialogue.clone().filter(|_| owns_dialogue),
             dialogue_tree,
-            nearby_prompt: if player == 0 {
-                self.nearby_prompt.clone()
-            } else {
-                self.guest_prompts.get(player - 1).cloned().flatten()
-            },
+            nearby_prompt: self.interact_prompt(player).cloned(),
             npcs: npc_summaries,
             quests: quest_summaries,
             minimap: Some(UiMinimapSnapshot {
@@ -5086,6 +5557,8 @@ impl GameSession {
             player_yaw: me.pose.yaw,
             hitmarker_alpha: (if player == 0 { self.hitmarker_timer } else { me.hitmarker_timer } / 0.22)
                 .clamp(0.0, 1.0),
+            hurt_alpha: if self.hurt_feedback { me.hurt_flash() } else { 0.0 },
+            hurt_angle: if self.hurt_feedback && me.hurt_flash() > 0.0 { self.hurt_direction(player) } else { None },
             fps: 60.0,
             items: self.collected_items.iter().cloned().collect(),
             active_music,
@@ -5117,10 +5590,7 @@ impl GameSession {
 
     /// [`GameSession::flashlight_state_for`] of player 0's view.
     pub fn flashlight_state(&self) -> FlashlightState {
-        FlashlightState {
-            enabled: self.player.flashlight_on && !self.third_person_active(0),
-            ..FlashlightState::default()
-        }
+        self.flashlight_state_for(0)
     }
 }
 
@@ -5134,10 +5604,16 @@ pub struct FrameStats {
     /// frame, the size it will use), in pixels.
     pub render_size: (u32, u32),
     /// Duration of the last frame in seconds (headless: the fixed step,
-    /// `manifold_app::HEADLESS_DT`).
+    /// `manifold_app::HEADLESS_DT`, unless `manifold_app::AppOptions::headless_frame_timing`
+    /// asks for a measured or simulated frame time).
     pub frame_secs: f32,
-    /// Frames per second, smoothed over the last frames (headless: `1 / frame_secs`).
+    /// Frames per second, smoothed over the last frames (headless: `1 / frame_secs`; smoothed
+    /// with a measured frame time).
     pub fps: f32,
+    /// The shading model frames are drawn with (the same value as [`GameSession::shading`]):
+    /// `config.shading` in `adjust_render_config` is the model that was asked for, this is the
+    /// one in use.
+    pub shading: ShadingModel,
 }
 
 /// Top-level trait implemented by games built on Manifold Engine.

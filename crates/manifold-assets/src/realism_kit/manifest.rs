@@ -108,6 +108,37 @@ pub struct KitSurfaceEntry {
     pub notes: String,
 }
 
+impl KitSurfaceEntry {
+    /// The entry's normal-map convention as the override enum (`"directx"` / `"dx"` in any case is
+    /// DirectX, anything else OpenGL, which is what the kit writes).
+    pub fn override_convention(&self) -> crate::NormalConvention {
+        if self.normal_convention.eq_ignore_ascii_case("directx") || self.normal_convention.eq_ignore_ascii_case("dx") {
+            crate::NormalConvention::DirectX
+        } else {
+            crate::NormalConvention::OpenGl
+        }
+    }
+
+    /// A [`crate::MaterialOverride`] for this surface's decoded maps with the entry's own
+    /// conventions (`normal_convention`, `upright`) and world-UV sampling at the entry's tile
+    /// size (`facts["world_uv_scale_cells"]`, else `tile_m / 2`, clamped to the valid range), so a
+    /// game does not have to copy them by hand.
+    pub fn material_override(
+        &self,
+        albedo: crate::AtlasImage,
+        normal: crate::AtlasImage,
+        orm: crate::AtlasImage,
+    ) -> crate::MaterialOverride {
+        let cells = self.facts.get("world_uv_scale_cells").copied().unwrap_or(self.tile_m / 2.0) as f32;
+        let cells = if cells.is_finite() { cells } else { 1.0 };
+        crate::MaterialOverride::new(albedo)
+            .with_normal(normal)
+            .with_orm(orm)
+            .with_conventions(self.override_convention(), self.upright)
+            .with_world_uv(cells.clamp(crate::starter::MIN_OVERRIDE_SCALE, crate::starter::MAX_WORLD_UV_SCALE))
+    }
+}
+
 /// Manifest entry describing one generated TOML placement layout.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KitLayoutEntry {

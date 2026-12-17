@@ -451,7 +451,13 @@ fn build_courtyard_sun() -> Fixture {
     b.open_boundary(&patch);
     b.pillar(patch.at(3, 2), 0);
 
-    let sky = SkySettings { enabled: true, sun_dir: normalize3([0.45, -0.35, 0.82]), ..SkySettings::default() };
+    // The fixture keeps the 2.6 sun it was tuned with (the default has been 2.0 since issue 102).
+    let sky = SkySettings {
+        enabled: true,
+        sun_dir: normalize3([0.45, -0.35, 0.82]),
+        sun_intensity: 2.6,
+        ..SkySettings::default()
+    };
     let world = b.finish(LevelMeta {
         name: "fixture courtyard_sun".into(),
         geometry_mode: GeometryMode::Euclidean,
