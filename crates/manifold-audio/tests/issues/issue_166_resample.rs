@@ -171,6 +171,33 @@ fn pitching_up_far_past_nyquist_leaves_almost_no_alias() {
     }
 }
 
+/// Pitch 4 with the most pitch variation (a rate of 1.35) reads a clip at the device's rate at a
+/// step of 5.4; a clip rate above the device's gets there at a lower pitch. The low-pass keeps
+/// its shape there (it used to be squeezed into 32 clip frames above a step of 4, which let a
+/// tone just above the Nyquist frequency through at -2.7 dB): a tone that would land just above
+/// the Nyquist frequency comes out within 1 dB of its level at a step of 4 (about -13 dB), and
+/// one that would land far above it is still at least 45 dB down.
+#[test]
+fn a_step_above_4_filters_like_a_step_of_4() {
+    // 1.35 x 44.1 kHz: at pitch 4 on a 44.1 kHz device, the step a jittered pitch-4 voice of a
+    // 44.1 kHz clip reaches.
+    let fast_rate = 59_535u32;
+    for lands_at in [23_152.5, 30_000.0, 40_000.0] {
+        let (_, _, db_4) = tone_at(lands_at / 4.0, 44_100, 44_100, 4.0);
+        let (_, _, db_5_4) = tone_at(lands_at / 4.0, fast_rate, 44_100, 4.0);
+        println!("would land at {lands_at} Hz: {db_4:.1} dB at step 4, {db_5_4:.1} dB at step 5.4");
+        if lands_at < 30_000.0 {
+            assert!((db_5_4 - db_4).abs() < 1.0, "{lands_at} Hz: {db_5_4} dB at step 5.4, {db_4} dB at step 4");
+        } else {
+            assert!(db_5_4 < -45.0, "{lands_at} Hz: alias only {db_5_4} dB down");
+        }
+    }
+    // A 44.1 kHz clip on an 8 kHz device (step 5.5) too.
+    let (_, _, db) = tone_at(4_000.0 * 1.36, 44_100, 8_000, 1.0);
+    println!("44.1 kHz clip on 8 kHz, would land at 1.36x Nyquist: {db:.1} dB");
+    assert!(db < -45.0, "alias only {db} dB down");
+}
+
 /// A pitch sweep through 1 changes the tone smoothly: just above 1 the read is still almost the
 /// plain interpolated one, so noise played at pitch 1 - 1e-5 and 1 + 1e-5 renders nearly the same
 /// samples (a switch straight to the low-pass would change them by about 16 % of their

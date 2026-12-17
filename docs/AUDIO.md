@@ -395,8 +395,8 @@ moves on: `pitch x clip rate / output rate`.
   device's rate played at pitch 1 is passed through sample for sample.
 - **Step above 1** (a pitch above 1, or a clip rate above the device's): a Kaiser-windowed sinc
   low-pass, 8 output frames long and stretched by the step (about `8 x step` clip frames per
-  read, at most 32), so the clip is band-limited to what the output can carry before frames are
-  skipped. At any step from 1.05 to 4 the pass band is flat within 0.11 dB up to half the
+  read, at most 48), so the clip is band-limited to what the output can carry before frames are
+  skipped. At any step from 1.05 to 6 the pass band is flat within 0.11 dB up to half the
   output's Nyquist frequency (11 kHz on a 44.1 kHz device), then rolls off: -0.4 dB at 13 kHz,
   -1.2 dB at 15 kHz, -2.6 dB at 17 kHz, -4.8 dB at 19 kHz. A tone that would land above the
   Nyquist frequency comes out as a weakened alias: -12 dB if it would land at 23 kHz, -23 dB at
@@ -414,11 +414,14 @@ interpolation read the clip's own frames, so it lost nothing in the pass band bu
 alias through; the low-pass trades the roll-off above for that. What it is not: nothing is
 converted when a clip is loaded, so a 22.05 kHz clip has no content above 11 kHz however it is
 played; the Hermite read softens the top octave of a clip it plays at a step below 1; and above
-a step of 4 (a clip rate above the device's, played pitched up) the kernel is squeezed into 32
-clip frames, so its cutoff rises with the step and aliases come back. Cost, 32 one-shot voices
+a step of 6 the kernel is squeezed into 48 clip frames, so its cutoff rises with the step and
+aliases come back. A clip at the device's rate never gets there (pitch 4 with the most pitch
+variation, a rate of 1.35, is a step of 5.4); a clip whose rate is well above the device's can
+(a 96 kHz clip at pitch 3 on a 44.1 kHz device is at 6.5). Cost, 32 one-shot voices
 at once on one core of the development machine in a `dev` build (a shared machine, so give or
 take a third): 3 to 5 % of real time at a step of 1 or less, 6 to 9 % pitched up 1.2 to 2, 11 to
-15 % all at pitch 4.
+15 % all at pitch 4 (a read above a step of 4 sums up to half as many frames again, so budget
+about 1.5 times that for voices pitched further up).
 
 Blueprint rules (TOML):
 
