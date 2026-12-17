@@ -7,14 +7,12 @@
 
 use crate::bvh::{BuiltBvh, GpuMeshTri, MESH_TEX_SIZE, NO_MESH_TEX, build_bvh};
 use crate::math::{
-    MAT4_IDENTITY, Mat4, QUAT_IDENTITY, Quat, cross3, dot3, lerp3, mat4_from_trs, mat4_mul, mat4_transform_dir,
-    mat4_transform_point, normalize3, oct_decode_snorm16, oct_encode_snorm16, pack_rgba_f32, pack_rough_emit,
-    pack_tri_material, quat_normalize, quat_slerp, sub3,
+    MAT4_IDENTITY, Mat4, QUAT_IDENTITY, Quat, lerp3, mat4_from_trs, mat4_mul, mat4_transform_point, normalize3,
+    pack_rgba_f32, pack_rough_emit, quat_normalize, quat_slerp,
 };
 use crate::mesh_texture::{HUGE_MESH_TEX_BYTES, LARGE_MESH_TEX_BYTES, MeshTexClass, mesh_tex_class, mesh_tex_index};
 use crate::opacity_micromap::pack_opacity_micromap;
-use crate::tangents::pack_tri_tangents;
-use crate::tri_material_bits::pack_material_bits;
+use crate::pose_eval::{NodeScratch, PoseScratch, with_pose_scratch};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
@@ -1040,13 +1038,16 @@ impl MeshAsset {
                 });
             }
         };
+        let mut scratch = PoseScratch::default();
+        let mut tris = Vec::new();
         if self.is_animated() {
             for (ci, clip) in self.animations.iter().enumerate() {
                 if !clip.is_playable() {
                     continue;
                 }
                 for t in clip_sample_times(clip) {
-                    add(&self.evaluate_raw_tris(Some(ci), t));
+                    self.evaluate_posed_into(Some(ci), t, false, &mut scratch, &mut tris);
+                    add(&tris);
                 }
             }
         } else {
@@ -1103,33 +1104,6 @@ impl MeshAsset {
         build_bvh(&posed)
     }
 
-    /// Frame builder posing: rigid animated meshes are rebuilt with the SAH (as
-    /// [`MeshAsset::pose_bvh_clip`]); a skinned mesh refits `topology` (or its rest BVH when
-    /// `None`) unless `rebuild` is set or the refit root grows past [`crate::REFIT_MAX_AREA_GROWTH`]
-    /// times the topology's own half area, in which case it is rebuilt with the SAH.
-    pub(crate) fn pose_for_frame(
-        &self,
-        clip: usize,
-        time_secs: f32,
-        topology: Option<&BuiltBvh>,
-        rebuild: bool,
-    ) -> (BuiltBvh, PoseKind) {
-        let posed = self.posed_triangles(clip, time_secs);
-        if !self.is_skinned() {
-            return (build_bvh(&posed), PoseKind::Rigid);
-        }
-        if !rebuild
-            && let Some(refit) = crate::bvh::refit_bvh_from(
-                topology.unwrap_or(&self.rest_bvh),
-                &posed,
-                crate::bvh::REFIT_MAX_AREA_GROWTH,
-            )
-        {
-            return (refit, PoseKind::Refit);
-        }
-        (build_bvh(&posed), PoseKind::Rebuilt)
-    }
-
     /// The cached rest-pose BVH when this mesh has no playable animation (what
     /// [`MeshAsset::pose_bvh_clip`] clones in that case); `None` for animated meshes and for a
     /// mesh whose rest BVH is empty.
@@ -1158,8 +1132,15 @@ impl MeshAsset {
     /// Normalised posed triangles of clip `clip` at `time_secs`, in the mesh's own order (before
     /// BVH reordering). An unknown clip gives the rest pose.
     pub fn posed_triangles(&self, clip: usize, time_secs: f32) -> Vec<GpuMeshTri> {
-        let clip = self.animations.get(clip).filter(|c| c.is_playable()).map(|_| clip);
-        self.normalized(self.evaluate_raw_tris(clip, time_secs))
+        let clip = self.playable_clip(clip);
+        let mut tris = Vec::new();
+        with_pose_scratch(|scratch| self.evaluate_posed_into(clip, time_secs, true, scratch, &mut tris));
+        tris
+    }
+
+    /// `Some(clip)` when the mesh has that clip and can play it (otherwise the rest pose is used).
+    pub(crate) fn playable_clip(&self, clip: usize) -> Option<usize> {
+        self.animations.get(clip).filter(|c| c.is_playable()).map(|_| clip)
     }
 
     fn normalized(&self, mut tris: Vec<GpuMeshTri>) -> Vec<GpuMeshTri> {
@@ -1175,10 +1156,28 @@ impl MeshAsset {
 
     /// World matrix of every node for clip `clip` at `time_secs` (`None` = rest pose).
     pub fn node_world_matrices(&self, clip: Option<usize>, time_secs: f32) -> Vec<Mat4> {
-        let mut local_t: Vec<[f32; 3]> = self.nodes.iter().map(|n| n.translation).collect();
-        let mut local_r: Vec<Quat> = self.nodes.iter().map(|n| n.rotation).collect();
-        let mut local_s: Vec<[f32; 3]> = self.nodes.iter().map(|n| n.scale).collect();
-        let mut animated_flag = vec![false; self.nodes.len()];
+        let mut world = Vec::new();
+        self.node_world_matrices_into(clip, time_secs, &mut NodeScratch::default(), &mut world);
+        world
+    }
+
+    /// [`MeshAsset::node_world_matrices`] written over `world`, reusing `scratch`'s buffers.
+    pub(crate) fn node_world_matrices_into(
+        &self,
+        clip: Option<usize>,
+        time_secs: f32,
+        scratch: &mut NodeScratch,
+        world: &mut Vec<Mat4>,
+    ) {
+        let NodeScratch { local_t, local_r, local_s, animated: animated_flag, visited, stack } = scratch;
+        local_t.clear();
+        local_t.extend(self.nodes.iter().map(|n| n.translation));
+        local_r.clear();
+        local_r.extend(self.nodes.iter().map(|n| n.rotation));
+        local_s.clear();
+        local_s.extend(self.nodes.iter().map(|n| n.scale));
+        animated_flag.clear();
+        animated_flag.resize(self.nodes.len(), false);
 
         if let Some(clip) = clip.and_then(|c| self.animations.get(c))
             && clip.is_playable()
@@ -1204,10 +1203,13 @@ impl MeshAsset {
             }
         }
 
-        let mut world = vec![MAT4_IDENTITY; self.nodes.len()];
+        world.clear();
+        world.resize(self.nodes.len(), MAT4_IDENTITY);
         // Iterative depth-first walk (hostile files can nest nodes very deeply).
-        let mut stack: Vec<(usize, Mat4)> = self.roots.iter().rev().map(|&r| (r, MAT4_IDENTITY)).collect();
-        let mut visited = vec![false; self.nodes.len()];
+        stack.clear();
+        stack.extend(self.roots.iter().rev().map(|&r| (r, MAT4_IDENTITY)));
+        visited.clear();
+        visited.resize(self.nodes.len(), false);
         while let Some((idx, parent)) = stack.pop() {
             if idx >= self.nodes.len() || visited[idx] {
                 continue;
@@ -1224,206 +1226,14 @@ impl MeshAsset {
                 stack.push((ch, w));
             }
         }
-        world
     }
 
-    /// Raw (un-normalised) posed triangles in Manifold Z-up space.
+    /// Raw (un-normalised) posed triangles in Manifold Z-up space (see
+    /// [`MeshAsset::evaluate_posed_into`] in `pose_eval`).
     fn evaluate_raw_tris(&self, clip: Option<usize>, time_secs: f32) -> Vec<GpuMeshTri> {
-        let world_mats = self.node_world_matrices(clip, time_secs);
-        let map_p = |p: [f32; 3]| -> [f32; 3] {
-            match self.coord_space {
-                CoordSpace::GltfYUp => [p[2], p[0], p[1]],
-                CoordSpace::ManifoldZUp => p,
-            }
-        };
-
-        let joint_mats: Vec<Vec<Mat4>> = match &self.skin {
-            Some(mesh_skin) => mesh_skin
-                .skins
-                .iter()
-                .map(|s| {
-                    s.joints
-                        .iter()
-                        .zip(&s.inverse_bind)
-                        .map(|(&jn, ibm)| {
-                            let gw = world_mats.get(jn).copied().unwrap_or(MAT4_IDENTITY);
-                            mat4_mul(&gw, ibm)
-                        })
-                        .collect()
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-
-        let pack_uv2_w = |n_enc: [u32; 3], t0: [f32; 4], t1: [f32; 4], t2: [f32; 4]| -> f32 {
-            let n0 = oct_decode_snorm16(n_enc[0]);
-            let n1 = oct_decode_snorm16(n_enc[1]);
-            let n2 = oct_decode_snorm16(n_enc[2]);
-            let valid = |n: [f32; 3], t: [f32; 4]| -> bool {
-                if !t.iter().all(|v| v.is_finite()) {
-                    return false;
-                }
-                let tv = [t[0], t[1], t[2]];
-                let nt = dot3(n, tv);
-                let ox = tv[0] - n[0] * nt;
-                let oy = tv[1] - n[1] * nt;
-                let oz = tv[2] - n[2] * nt;
-                (ox * ox + oy * oy + oz * oz) > 1.0e-12
-            };
-            if valid(n0, t0) && valid(n1, t1) && valid(n2, t2) {
-                let sign = if t0[3] + t1[3] + t2[3] >= 0.0 { 1.0_f32 } else { -1.0_f32 };
-                let packed = pack_tri_tangents(
-                    [n0, n1, n2],
-                    [[t0[0], t0[1], t0[2]], [t1[0], t1[1], t1[2]], [t2[0], t2[1], t2[2]]],
-                    sign,
-                );
-                f32::from_bits(packed)
-            } else {
-                0.0
-            }
-        };
-
-        let mut out = Vec::with_capacity(self.parts.iter().map(|p| p.tris.len()).sum());
-        for (part_idx, part) in self.parts.iter().enumerate() {
-            let has_tangents = !part.surface.tangents.is_empty() && part.surface.tangents.len() == part.vertices.len();
-            let part_skin = self.skin.as_ref().and_then(|s| s.parts.get(part_idx)).and_then(Option::as_ref);
-            if let Some(ps) = part_skin
-                && let Some(jm) = joint_mats.get(ps.skin)
-            {
-                let mut posed_pos: Vec<[f32; 3]> = Vec::with_capacity(part.vertices.len());
-                let mut posed_nrm: Vec<[f32; 3]> = Vec::with_capacity(part.vertices.len());
-                let mut posed_tan: Vec<[f32; 4]> =
-                    if has_tangents { Vec::with_capacity(part.vertices.len()) } else { Vec::new() };
-                for (vi, v) in part.vertices.iter().enumerate() {
-                    let js = ps.joints[vi];
-                    let ws = ps.weights[vi];
-                    let mut m: Mat4 = [[0.0; 4]; 4];
-                    let mut w_sum = 0.0f32;
-                    for k in 0..MAX_SKIN_INFLUENCES {
-                        let w = ws[k];
-                        if !w.is_finite() || w <= 0.0 {
-                            continue;
-                        }
-                        w_sum += w;
-                        let g = &jm[js[k] as usize];
-                        for c in 0..4 {
-                            for r in 0..4 {
-                                m[c][r] += w * g[c][r];
-                            }
-                        }
-                    }
-                    if w_sum <= 1.0e-6 {
-                        m = MAT4_IDENTITY;
-                    }
-                    let nmat = normal_matrix(&m);
-                    posed_pos.push(map_p(mat4_transform_point(&m, v.pos)));
-                    posed_nrm.push(map_p(mat3_mul_vec(&nmat, v.normal)));
-                    if has_tangents {
-                        let t = part.surface.tangents[vi];
-                        let td = map_p(mat4_transform_dir(&m, [t[0], t[1], t[2]]));
-                        posed_tan.push([td[0], td[1], td[2], t[3]]);
-                    }
-                }
-                for (tri_idx, st) in part.tris.iter().enumerate() {
-                    let [i0, i1, i2] = st.indices.map(|i| i as usize);
-                    let (Some(va), Some(vb), Some(vc)) =
-                        (part.vertices.get(i0), part.vertices.get(i1), part.vertices.get(i2))
-                    else {
-                        continue;
-                    };
-                    let p0 = posed_pos[i0];
-                    let p1 = posed_pos[i1];
-                    let p2 = posed_pos[i2];
-                    let e1 = sub3(p1, p0);
-                    let e2 = sub3(p2, p0);
-                    let face_n = normalize3(cross3(e1, e2));
-                    let vn = |n_raw: [f32; 3]| {
-                        if (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]) > 1e-12 {
-                            oct_encode_snorm16(normalize3(n_raw))
-                        } else {
-                            oct_encode_snorm16(face_n)
-                        }
-                    };
-                    let normals = [vn(posed_nrm[i0]), vn(posed_nrm[i1]), vn(posed_nrm[i2])];
-                    let uv2_w = if has_tangents {
-                        pack_uv2_w(normals, posed_tan[i0], posed_tan[i1], posed_tan[i2])
-                    } else {
-                        0.0
-                    };
-                    let tex_layer = self.absolute_layer(st.tex_layer);
-                    out.push(GpuMeshTri {
-                        v0: p0,
-                        tex_layer,
-                        e1,
-                        rgba: st.rgba,
-                        e2,
-                        rough_emit: st.rough_emit,
-                        normals,
-                        material: pack_tri_material(st.metallic, st.alpha_cutoff)
-                            | pack_material_bits(self, part_idx, tri_idx),
-                        uv01: [va.uv[0], va.uv[1], vb.uv[0], vb.uv[1]],
-                        uv2: [vc.uv[0], vc.uv[1], 0.0, uv2_w],
-                    });
-                }
-                continue;
-            }
-            let m = world_mats.get(part.node_idx).copied().unwrap_or(MAT4_IDENTITY);
-            let nmat = normal_matrix(&m);
-            let posed_tan: Vec<[f32; 4]> = if has_tangents {
-                part.surface
-                    .tangents
-                    .iter()
-                    .map(|t| {
-                        let td = map_p(mat4_transform_dir(&m, [t[0], t[1], t[2]]));
-                        [td[0], td[1], td[2], t[3]]
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            for (tri_idx, st) in part.tris.iter().enumerate() {
-                let [i0, i1, i2] = st.indices.map(|i| i as usize);
-                let (Some(va), Some(vb), Some(vc)) =
-                    (part.vertices.get(i0), part.vertices.get(i1), part.vertices.get(i2))
-                else {
-                    continue;
-                };
-                let p0 = map_p(mat4_transform_point(&m, va.pos));
-                let p1 = map_p(mat4_transform_point(&m, vb.pos));
-                let p2 = map_p(mat4_transform_point(&m, vc.pos));
-                let e1 = sub3(p1, p0);
-                let e2 = sub3(p2, p0);
-                let face_n = normalize3(cross3(e1, e2));
-                // Per-vertex normals; a vertex without one uses the face normal. Equal vertex
-                // normals (the usual case for procedural meshes) keep the triangle flat-shaded.
-                let vn = |v: &MeshVertex| {
-                    let n_raw = map_p(mat3_mul_vec(&nmat, v.normal));
-                    if (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]) > 1e-12 {
-                        oct_encode_snorm16(normalize3(n_raw))
-                    } else {
-                        oct_encode_snorm16(face_n)
-                    }
-                };
-                let normals = [vn(va), vn(vb), vn(vc)];
-                let uv2_w =
-                    if has_tangents { pack_uv2_w(normals, posed_tan[i0], posed_tan[i1], posed_tan[i2]) } else { 0.0 };
-                let tex_layer = self.absolute_layer(st.tex_layer);
-                out.push(GpuMeshTri {
-                    v0: p0,
-                    tex_layer,
-                    e1,
-                    rgba: st.rgba,
-                    e2,
-                    rough_emit: st.rough_emit,
-                    normals,
-                    material: pack_tri_material(st.metallic, st.alpha_cutoff)
-                        | pack_material_bits(self, part_idx, tri_idx),
-                    uv01: [va.uv[0], va.uv[1], vb.uv[0], vb.uv[1]],
-                    uv2: [vc.uv[0], vc.uv[1], 0.0, uv2_w],
-                });
-            }
-        }
-        out
+        let mut tris = Vec::new();
+        self.evaluate_posed_into(clip, time_secs, false, &mut PoseScratch::default(), &mut tris);
+        tris
     }
 
     /// Binary glTF 2.0 (`.glb`) of this mesh; see [`crate::gltf_export::export_glb`].
@@ -1590,7 +1400,7 @@ fn clip_sample_times(clip: &AnimationClip) -> Vec<f32> {
 
 /// Cofactor (adjugate-transpose) 3x3 of the upper-left of `m`: transforms normals correctly
 /// under non-uniform scale.
-fn normal_matrix(m: &Mat4) -> [[f32; 3]; 3] {
+pub(crate) fn normal_matrix(m: &Mat4) -> [[f32; 3]; 3] {
     // a[r][c] = element at row r, column c.
     let a = |r: usize, c: usize| m[c][r];
     let mut out = [[0.0f32; 3]; 3];
@@ -1604,7 +1414,7 @@ fn normal_matrix(m: &Mat4) -> [[f32; 3]; 3] {
     out
 }
 
-fn mat3_mul_vec(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn mat3_mul_vec(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     [
         m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
         m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],

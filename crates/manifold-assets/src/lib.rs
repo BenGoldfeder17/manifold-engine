@@ -37,6 +37,7 @@ pub mod mesh_catalog_mega;
 pub mod mesh_material;
 pub mod mesh_texture;
 pub mod opacity_micromap;
+mod pose_eval;
 pub mod realism_kit;
 pub mod starter;
 pub mod starter_ext;

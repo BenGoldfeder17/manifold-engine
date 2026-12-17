@@ -161,10 +161,21 @@ pub fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
+/// `v.round() as i32` (halves away from zero, `0` for `NaN`) for `|v| < 2^23`, without the call
+/// into the C runtime that `f32::round` is on targets without a rounding instruction. Posing packs
+/// two of these per vertex and two per triangle.
+#[inline]
+pub fn round_to_i32(v: f32) -> i32 {
+    let i = v as i32;
+    // Exact: `v` and `i` are less than `2^23` apart from zero, so their difference has no rounding.
+    let f = v - i as f32;
+    i + i32::from(f >= 0.5) - i32::from(f <= -0.5)
+}
+
 /// Per-triangle material word of a GPU mesh triangle: metallic (`0..1`, 8 bits) in bits 0..8 and
 /// the alpha-cutout threshold (`0..1`, 8 bits, `0` = opaque) in bits 8..16.
 pub fn pack_tri_material(metallic: f32, alpha_cutoff: f32) -> u32 {
-    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let q = |v: f32| round_to_i32(v.clamp(0.0, 1.0) * 255.0) as u32;
     q(metallic) | (q(alpha_cutoff) << 8)
 }
 
@@ -193,8 +204,8 @@ pub fn oct_encode_snorm16(n: [f32; 3]) -> u32 {
         ox = nx;
         oy = ny;
     }
-    let sx = (ox.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16 as u32;
-    let sy = (oy.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16 as u32;
+    let sx = round_to_i32(ox.clamp(-1.0, 1.0) * 32767.0) as i16 as u16 as u32;
+    let sy = round_to_i32(oy.clamp(-1.0, 1.0) * 32767.0) as i16 as u16 as u32;
     sx | (sy << 16)
 }
 

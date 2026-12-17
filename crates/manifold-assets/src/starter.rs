@@ -2803,7 +2803,11 @@ impl AssetRegistry {
                             (rest.clone(), crate::gltf_mesh::PoseKind::Rigid)
                         } else {
                             let top = topologies.get(&job.tkey).map(|t| &t.bvh);
-                            asset.pose_for_frame(job.clip, job.time, top, job.rebuild)
+                            let mut bvh = crate::BuiltBvh::empty();
+                            let kind = crate::pose_eval::with_pose_scratch(|scratch| {
+                                asset.pose_for_frame_into(job.clip, job.time, top, job.rebuild, scratch, &mut bvh)
+                            });
+                            (bvh, kind)
                         }
                     })
                     .collect()

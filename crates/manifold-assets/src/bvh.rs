@@ -938,30 +938,35 @@ pub fn refit_bvh(bvh: &mut BuiltBvh, posed: &[GpuMeshTri]) -> bool {
 /// counts as too large; a zero source area allows only a zero result). Clones `nodes` and `order`
 /// only.
 pub fn refit_bvh_from(topology: &BuiltBvh, posed: &[GpuMeshTri], max_area_growth: f32) -> Option<BuiltBvh> {
+    let mut out = BuiltBvh::empty();
+    refit_bvh_into(topology, posed, max_area_growth, &mut out).then_some(out)
+}
+
+/// [`refit_bvh_from`] written over `out`, reusing its allocations. Returns `false` where
+/// [`refit_bvh_from`] gives `None`; `out` is then unspecified (but a valid value to overwrite).
+pub(crate) fn refit_bvh_into(
+    topology: &BuiltBvh,
+    posed: &[GpuMeshTri],
+    max_area_growth: f32,
+    out: &mut BuiltBvh,
+) -> bool {
     if topology.nodes.is_empty() || posed.len() != topology.order.len() {
-        return None;
+        return false;
     }
-    let mut out = BuiltBvh {
-        nodes: topology.nodes.clone(),
-        tris: Vec::with_capacity(topology.order.len()),
-        aabb_min: topology.aabb_min,
-        aabb_max: topology.aabb_max,
-        order: topology.order.clone(),
-    };
-    if !refit_bvh(&mut out, posed) {
-        return None;
+    out.nodes.clone_from(&topology.nodes);
+    out.order.clone_from(&topology.order);
+    out.aabb_min = topology.aabb_min;
+    out.aabb_max = topology.aabb_max;
+    if !refit_bvh(out, posed) {
+        return false;
     }
     let src_area = topology.root_half_area();
     let dst_area = out.root_half_area();
     let limit = if src_area == 0.0 { 0.0 } else { max_area_growth * src_area };
-    if !dst_area.is_finite()
-        || limit.is_nan()
-        || dst_area > limit
-        || !out.aabb_min.iter().chain(&out.aabb_max).all(|v| v.is_finite())
-    {
-        return None;
-    }
-    Some(out)
+    dst_area.is_finite()
+        && !limit.is_nan()
+        && dst_area <= limit
+        && out.aabb_min.iter().chain(&out.aabb_max).all(|v| v.is_finite())
 }
 
 /// Append `bvh` onto `nodes` / `tris`, rebasing node skip pointers by `node_base` and leaf triangle
