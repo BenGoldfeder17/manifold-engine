@@ -353,8 +353,10 @@ struct FloorLayers {
   w: vec3<f32>,
 }
 
-const SPLAT_SEED_A: u32 = 0x53504Cu;
-const SPLAT_SEED_B: u32 = 0x53504Du;
+// The border noise of a splat layer of material m uses seed SPLAT_SEED + 2 m (^ 0x9E37 for its
+// second octave): the noise belongs to the material, not the layer slot, so a material that sits
+// in layer 0 of one cell and layer 1 of its neighbour meets itself across their shared edge.
+const SPLAT_SEED: u32 = 0x535000u;
 // Material m's height uses seeds SPLAT_HEIGHT_SEED + 2 m and the next one.
 const SPLAT_HEIGHT_SEED: u32 = 0x484700u;
 
@@ -420,13 +422,13 @@ fn cell_floor_layers(c: Cell, p: vec2<f32>) -> FloorLayers {
       h_a = floor_mat_height(o.mats.y, wuv);
       dha = hs * (h_a - h_base);
     }
-    let ta = splat_layer_t(c, c.floor_blend.y, p, SPLAT_SEED_A, dha);
+    let ta = splat_layer_t(c, c.floor_blend.y, p, SPLAT_SEED + 2u * o.mats.y, dha);
     // Bit 8 of x: layer 1 is corner weights (set) or a line layer (clear).
     var tb: f32;
     if ((c.floor_blend.x & 0x100u) != 0u) {
       var dhb = 0.0;
       if (hs > 0.0) { dhb = hs * (floor_mat_height(o.mats.z, wuv) - (h_base * (1.0 - ta) + h_a * ta)); }
-      tb = splat_layer_t(c, c.floor_blend.z, p, SPLAT_SEED_B, dhb);
+      tb = splat_layer_t(c, c.floor_blend.z, p, SPLAT_SEED + 2u * o.mats.z, dhb);
     } else {
       tb = splat_line_t(c.floor_blend.z, p);
     }
