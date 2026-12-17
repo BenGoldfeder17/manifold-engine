@@ -167,11 +167,19 @@ fn a_cliff_continues_the_riser_below_it() {
     }
 }
 
-/// Per column that crosses the line where the cliff meets the riser: the change of red across
-/// the line (two rows below it against two rows above it) and, as controls, the change over the
-/// same five rows inside the riser and inside the cliff. Returns the means `(columns, line,
-/// riser, cliff)` and the cliff and riser pixels away from the walls (`(x, y)`).
-fn line_jumps(world: &World, img: &[u8]) -> ((u32, f32, f32, f32), Vec<(u32, u32)>) {
+/// Means over the columns that cross the line where the cliff meets the riser (`cols`): the
+/// change of red across the line (two rows below it against two rows above it, `line`) and, as
+/// controls, the change over the same five rows inside the riser and inside the cliff. `pixels`
+/// are the cliff and riser pixels away from the walls (`(x, y)`).
+struct LineJumps {
+    cols: u32,
+    line: f32,
+    in_riser: f32,
+    in_cliff: f32,
+    pixels: Vec<(u32, u32)>,
+}
+
+fn line_jumps(world: &World, img: &[u8]) -> LineJumps {
     let (mut cols, mut line, mut in_riser, mut in_cliff) = (0u32, 0.0f32, 0.0f32, 0.0f32);
     let mut pixels = Vec::new();
     for x in 0..W {
@@ -196,7 +204,7 @@ fn line_jumps(world: &World, img: &[u8]) -> ((u32, f32, f32, f32), Vec<(u32, u32
         cols += 1;
     }
     let n = cols.max(1) as f32;
-    ((cols, line / n, in_riser / n, in_cliff / n), pixels)
+    LineJumps { cols, line: line / n, in_riser: in_riser / n, in_cliff: in_cliff / n, pixels }
 }
 
 #[test]
@@ -211,7 +219,7 @@ fn a_tiled_drifting_cliff_continues_the_riser_below_it() {
         for (name, reg, time) in [("tiled", &tiled, 0.0), ("drifting", &drifting, 1.7)] {
             let img = albedo_at(&ctx, &world, reg, shading, time);
             save(&format!("issue129_riser_{name}_{shading:?}"), &img);
-            let ((cols, line, in_riser, in_cliff), pixels) = line_jumps(&world, &img);
+            let LineJumps { cols, line, in_riser, in_cliff, pixels } = line_jumps(&world, &img);
             // The tiling (and the drift) do change the riser and the cliff.
             let changed = pixels.iter().map(|&(x, y)| (red(&img, x, y) - red(&base, x, y)).abs()).sum::<f32>()
                 / pixels.len().max(1) as f32;
