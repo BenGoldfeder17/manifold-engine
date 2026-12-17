@@ -969,6 +969,16 @@ pub(crate) fn refit_bvh_into(
         && out.aabb_min.iter().chain(&out.aabb_max).all(|v| v.is_finite())
 }
 
+/// `n` with its skip pointer rebased by `node_base` and its leaf triangle index by `tri_base`.
+#[inline]
+fn rebased_node(n: &GpuBvhNode, node_base: u32, tri_base: u32) -> GpuBvhNode {
+    let count = n.leaf_info >> 24;
+    let leaf_info =
+        if count > 0 { (count << 24) | (((n.leaf_info & 0x00FF_FFFF) + tri_base) & 0x00FF_FFFF) } else { 0 };
+    let miss_skip = if n.miss_skip == BVH_SENTINEL { BVH_SENTINEL } else { n.miss_skip + node_base };
+    GpuBvhNode { aabb_min: n.aabb_min, leaf_info, aabb_max: n.aabb_max, miss_skip }
+}
+
 /// Append `bvh` onto `nodes` / `tris`, rebasing node skip pointers by `node_base` and leaf triangle
 /// indices by `tri_base`.
 fn append_rebased(
@@ -979,12 +989,21 @@ fn append_rebased(
     bvh: &BuiltBvh,
 ) {
     tris.extend_from_slice(&bvh.tris);
-    for n in &bvh.nodes {
-        let count = n.leaf_info >> 24;
-        let leaf_info =
-            if count > 0 { (count << 24) | (((n.leaf_info & 0x00FF_FFFF) + tri_base) & 0x00FF_FFFF) } else { 0 };
-        let miss_skip = if n.miss_skip == BVH_SENTINEL { BVH_SENTINEL } else { n.miss_skip + node_base };
-        nodes.push(GpuBvhNode { aabb_min: n.aabb_min, leaf_info, aabb_max: n.aabb_max, miss_skip });
+    nodes.extend(bvh.nodes.iter().map(|n| rebased_node(n, node_base, tri_base)));
+}
+
+/// [`append_rebased`] over slices that already have `bvh`'s node and triangle counts (so several
+/// BVHs can be written into one frame at once).
+pub(crate) fn write_rebased(
+    nodes: &mut [GpuBvhNode],
+    tris: &mut [GpuMeshTri],
+    node_base: u32,
+    tri_base: u32,
+    bvh: &BuiltBvh,
+) {
+    tris.copy_from_slice(&bvh.tris);
+    for (dst, n) in nodes.iter_mut().zip(&bvh.nodes) {
+        *dst = rebased_node(n, node_base, tri_base);
     }
 }
 

@@ -554,8 +554,10 @@ fn first_job_of_a_clip_adopts() {
     assert_eq!(s1.poses_rebuilt, 1);
     assert_eq!(s1.poses_refit, 1);
 
-    // Build 2: both refit the topology adopted in build 1.
-    let _f2 = reg.build_gpu_frame(&world, &placements);
+    // Build 2 (later in the clip, so neither pose is taken from the pose cache): both refit the
+    // topology adopted in build 1.
+    let later = placements.clone().map(|p| MeshPlacement { anim_time: p.anim_time + 0.01, ..p });
+    let _f2 = reg.build_gpu_frame(&world, &later);
     let s2 = reg.frame_build_stats();
     assert_eq!(s2.poses, 2);
     assert_eq!(s2.poses_rebuilt, 0);

@@ -1227,7 +1227,8 @@ where
         stats.tick_secs.push(t0.elapsed().as_secs_f32());
 
         let t1 = Instant::now();
-        let _ = game.session().build_visual_entities();
+        let (meshes, _) = game.session().build_visual_entities();
+        game.session().recycle_visual_entities(meshes);
         stats.visual_build_secs.push(t1.elapsed().as_secs_f32());
 
         stats.frames += 1;
@@ -2965,6 +2966,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                             rect.as_array(),
                             &scene,
                         );
+                        sess.recycle_visual_entities(meshes);
                     }
                 } else {
                     let sess = self.game.session();
@@ -2988,6 +2990,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                         scene.hud_overlay_dirty = self.ui.overlay_dirty_rects();
                     }
                     gpu.renderer.render_frame(&gpu.device, &gpu.queue, &mut enc, &view, &scene);
+                    sess.recycle_visual_entities(meshes);
                 }
 
                 gpu.queue.submit([enc.finish()]);

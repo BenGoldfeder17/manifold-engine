@@ -12,6 +12,7 @@ bytemuck = { workspace = true }
 gltf = { workspace = true, features = ["KHR_materials_emissive_strength", "KHR_texture_transform", "extensions"] }
 image = { workspace = true }
 png = { workspace = true }
+rayon-core = "1.12"
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }

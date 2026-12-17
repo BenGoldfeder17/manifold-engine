@@ -4488,6 +4488,13 @@ impl GameSession {
         self.build_visual_entities_for_view(0)
     }
 
+    /// Hand a mesh frame from [`GameSession::build_visual_entities`] back once it has been
+    /// rendered, so the next one is written into its allocations
+    /// (`AssetRegistry::recycle_gpu_frame`). Optional; the engine's own run loop does it.
+    pub fn recycle_visual_entities(&self, meshes: MeshGpuFrame) {
+        self.assets.recycle_gpu_frame(meshes);
+    }
+
     /// [`GameSession::build_visual_entities`] for player `view`'s view (split-screen): actors
     /// whose [`Actor::view_visibility`] hides them in this view are left out. Every player's
     /// body is a sprite owned by its player index, so the renderer skips a body right in front

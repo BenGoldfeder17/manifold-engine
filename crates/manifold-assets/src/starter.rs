@@ -14,9 +14,7 @@ use crate::atlas::{
     CustomDecal, CustomSpriteKind, DecalAtlas, DecalLook, SpriteAtlas, decal_atlas_with, decal_tile_from_image,
     sprite_atlas_with, sprite_sheet_from_image,
 };
-use crate::bvh::{
-    MeshGpuFrame, MeshTilt, append_bvh_to_frame, place_bvh_instance_in_world_tilted, place_view_model_instance,
-};
+use crate::bvh::{MeshGpuFrame, MeshTilt, place_bvh_instance_in_world_tilted, place_view_model_instance};
 use crate::gltf_mesh::{
     ImportReport, MeshAsset, MeshImportOptions, MeshOrigin, MeshSizing, TextureSize, TextureSizeKey,
     load_gltf_bytes_split_with_report, load_gltf_path_split_with_report,
@@ -1390,6 +1388,7 @@ impl AssetRegistry {
             std::sync::Arc::make_mut(&mut state.pool).invalidate(mesh);
         }
         state.topologies.retain(|&(m, _), _| m != mesh);
+        state.pose_cache.invalidate_mesh(mesh);
     }
 
     /// Counted work performed by the most recent [`AssetRegistry::build_gpu_frame`] /
@@ -1414,10 +1413,11 @@ impl AssetRegistry {
         self.frame_state.lock().pool_budget_tris
     }
 
-    /// Worker threads for posing animated meshes in [`AssetRegistry::build_gpu_frame`] /
-    /// [`AssetRegistry::build_gpu_frame_with_clips`] (`0` = automatic:
-    /// `std::thread::available_parallelism()`, capped at [`crate::MAX_POSE_THREADS`]). Frame
-    /// contents are byte-identical regardless of thread count.
+    /// Threads for posing animated meshes in [`AssetRegistry::build_gpu_frame`] /
+    /// [`AssetRegistry::build_gpu_frame_with_clips`]: the calling thread and workers of one
+    /// persistent pool shared by the process. `0` = automatic: one per
+    /// [`crate::POSE_MIN_TRIS_PER_THREAD`] triangles to pose, capped at the core count and
+    /// [`crate::MAX_POSE_THREADS`]. Frame contents are byte-identical regardless of thread count.
     pub fn set_pose_threads(&mut self, threads: usize) {
         self.frame_state.get_mut().pose_threads = threads;
     }
@@ -1425,6 +1425,30 @@ impl AssetRegistry {
     /// Configured worker thread count for animated posing (`0` = automatic).
     pub fn pose_threads(&self) -> usize {
         self.frame_state.lock().pose_threads
+    }
+
+    /// Hand back a frame this registry built, once nothing reads it any more, so that the next
+    /// [`AssetRegistry::build_gpu_frame`] / [`AssetRegistry::build_gpu_frame_with_clips`] writes
+    /// into its allocations instead of making new ones. Optional: a frame that is simply dropped
+    /// costs the next build a fresh allocation the size of its posed triangles (which the system
+    /// has to page in again, about a millisecond per 50,000 posed triangles). Up to four frames
+    /// are kept (one per split-screen view); a frame larger than
+    /// [`AssetRegistry::mesh_pool_budget`] triangles is dropped.
+    pub fn recycle_gpu_frame(&self, frame: MeshGpuFrame) {
+        let mut state = self.frame_state.lock();
+        if state.spare_frames.len() < crate::pose_pool::MAX_SPARE_FRAMES
+            && frame.tris.capacity() <= state.pool_budget_tris
+        {
+            state.spare_frames.push(crate::pose_pool::emptied_for_reuse(frame));
+        }
+    }
+
+    /// Triangles the frame builder holds between builds for animated meshes: the posed BVHs of
+    /// the last [`crate::POSE_KEEP_BUILDS`] builds (a placement whose mesh, clip and wrapped time
+    /// are unchanged reuses its pose instead of posing again) and spare buffers the next poses
+    /// are written into. Kept at or below [`AssetRegistry::mesh_pool_budget`].
+    pub fn pose_cache_tris(&self) -> usize {
+        self.frame_state.lock().pose_cache.held_tris()
     }
 
     /// Current persistent static geometry pool shared by frames built from this registry.
@@ -2725,11 +2749,21 @@ impl AssetRegistry {
             );
         }
 
-        let mut frame = MeshGpuFrame { pool: Some(state.pool.clone()), ..MeshGpuFrame::new() };
+        let mut frame = MeshGpuFrame { pool: Some(state.pool.clone()), ..state.spare_frames.pop().unwrap_or_default() };
 
-        // 2. Dynamic posing: plan distinct poses in first-appearance order, pose in parallel on
-        //    worker threads balanced by triangle count, then append to the dynamic tail in job
-        //    order so output bytes are independent of thread count.
+        // 2. Dynamic posing: plan distinct poses in first-appearance order, take the ones an
+        //    earlier build already posed from the pose cache, pose the rest on the posing pool
+        //    (costliest first, each thread claiming the next), then append everything to the
+        //    dynamic tail in job order so output bytes are independent of thread count.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PoseSource {
+            /// A mesh without animation that the pool refused: its rest BVH.
+            Rest,
+            /// Posed by an earlier build.
+            Cached,
+            /// Posed by this build (index into `work`).
+            Posed(usize),
+        }
         struct PoseJob {
             mesh: usize,
             clip: usize,
@@ -2737,6 +2771,7 @@ impl AssetRegistry {
             key: (usize, u32, u32),
             tkey: (usize, u32),
             rebuild: bool,
+            source: PoseSource,
         }
         let mut jobs: Vec<PoseJob> = Vec::new();
         let mut planned: std::collections::HashSet<(usize, u32, u32)> = std::collections::HashSet::new();
@@ -2762,15 +2797,43 @@ impl AssetRegistry {
                 tracked_pose_keys.insert(key);
             }
             if planned.insert(key) {
-                jobs.push(PoseJob { mesh: idx, clip, time: p.anim_time, key, tkey: (idx, key_clip), rebuild: false });
+                jobs.push(PoseJob {
+                    mesh: idx,
+                    clip,
+                    time: p.anim_time,
+                    key,
+                    tkey: (idx, key_clip),
+                    rebuild: false,
+                    source: PoseSource::Rest,
+                });
+            }
+        }
+
+        let meshes = &self.meshes;
+        let st = &mut *state;
+        st.pose_cache.begin(build_num);
+        // Jobs this build has to pose, with the signature their pose is cached under.
+        let mut work: Vec<(usize, u64)> = Vec::new();
+        for (ji, job) in jobs.iter_mut().enumerate() {
+            let asset = &meshes[job.mesh];
+            if asset.rest_bvh_ref().is_some() {
+                continue;
+            }
+            let signature = crate::pose_pool::pose_signature(asset);
+            if st.pose_cache.reuse(job.key, signature, build_num) {
+                job.source = PoseSource::Cached;
+            } else {
+                job.source = PoseSource::Posed(work.len());
+                work.push((ji, signature));
             }
         }
         let mut rebuild_marked: std::collections::HashSet<(usize, u32)> = std::collections::HashSet::new();
-        for job in &mut jobs {
-            if !self.meshes[job.mesh].is_skinned() {
+        for &(ji, _) in &work {
+            let job = &mut jobs[ji];
+            if !meshes[job.mesh].is_skinned() {
                 continue;
             }
-            let is_current = state
+            let is_current = st
                 .topologies
                 .get(&job.tkey)
                 .is_some_and(|top| build_num.saturating_sub(top.built_at) < crate::TOPOLOGY_MAX_AGE_BUILDS);
@@ -2779,91 +2842,101 @@ impl AssetRegistry {
             }
         }
 
-        let total_pose_tris: usize = jobs.iter().map(|j| self.meshes[j.mesh].rest_bvh.tris.len()).sum();
-        let threads = if jobs.len() < 2 || total_pose_tris < crate::POSE_PARALLEL_MIN_TRIS {
+        let work_tris = |ji: usize| meshes[jobs[ji].mesh].rest_bvh.tris.len();
+        let total_pose_tris: usize = work.iter().map(|&(ji, _)| work_tris(ji)).sum();
+        let threads = if work.len() < 2 || total_pose_tris < crate::POSE_PARALLEL_MIN_TRIS {
             1
+        } else if st.pose_threads == 0 {
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            crate::pose_pool::auto_pose_threads(work.len(), total_pose_tris, cores)
         } else {
-            let resolved = if state.pose_threads == 0 {
-                std::thread::available_parallelism().map_or(1, |n| n.get()).min(crate::MAX_POSE_THREADS)
-            } else {
-                state.pose_threads
-            };
-            resolved.max(1).min(jobs.len())
+            st.pose_threads.min(work.len())
         };
 
-        let meshes = &self.meshes;
-        let results: Vec<(crate::BuiltBvh, crate::gltf_mesh::PoseKind)> = {
-            let topologies = &state.topologies;
-            let run_chunk = |slice: &[PoseJob]| -> Vec<(crate::BuiltBvh, crate::gltf_mesh::PoseKind)> {
-                slice
-                    .iter()
-                    .map(|job| {
-                        let asset = &meshes[job.mesh];
-                        if let Some(rest) = asset.rest_bvh_ref() {
-                            (rest.clone(), crate::gltf_mesh::PoseKind::Rigid)
-                        } else {
-                            let top = topologies.get(&job.tkey).map(|t| &t.bvh);
-                            let mut bvh = crate::BuiltBvh::empty();
-                            let kind = crate::pose_eval::with_pose_scratch(|scratch| {
-                                asset.pose_for_frame_into(job.clip, job.time, top, job.rebuild, scratch, &mut bvh)
-                            });
-                            (bvh, kind)
-                        }
-                    })
-                    .collect()
-            };
-            if threads <= 1 {
-                run_chunk(&jobs)
-            } else {
-                let n = jobs.len();
-                let target = (total_pose_tris / threads).max(1);
-                let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(threads);
-                let mut start = 0usize;
-                for chunk_idx in 0..threads {
-                    if chunk_idx + 1 == threads {
-                        ranges.push(start..n);
-                        break;
-                    }
-                    let remaining_chunks = threads - chunk_idx - 1;
-                    let max_end = n - remaining_chunks;
-                    let mut acc = 0usize;
-                    let mut end = start;
-                    while end < max_end {
-                        acc += meshes[jobs[end].mesh].rest_bvh.tris.len();
-                        end += 1;
-                        if acc >= target {
-                            break;
-                        }
-                    }
-                    ranges.push(start..end);
-                    start = end;
-                }
-                std::thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(ranges.len().saturating_sub(1));
-                    for range in &ranges[1..] {
-                        let slice = &jobs[range.clone()];
-                        handles.push(s.spawn(move || run_chunk(slice)));
-                    }
-                    let mut out = Vec::with_capacity(jobs.len());
-                    out.extend(run_chunk(&jobs[ranges[0].clone()]));
-                    for h in handles {
-                        match h.join() {
-                            Ok(chunk_res) => out.extend(chunk_res),
-                            Err(payload) => std::panic::resume_unwind(payload),
-                        }
-                    }
-                    out
+        // A SAH build costs several refits: hand those out first.
+        let mut claim_order: Vec<usize> = (0..work.len()).collect();
+        let cost = |wi: usize| {
+            let job = &jobs[work[wi].0];
+            let heavy = job.rebuild || !meshes[job.mesh].is_skinned();
+            work_tris(work[wi].0) * if heavy { 8 } else { 1 }
+        };
+        claim_order.sort_by_key(|&wi| std::cmp::Reverse(cost(wi)));
+        let outputs: Vec<std::sync::Mutex<crate::pose_pool::PoseOutput>> = work
+            .iter()
+            .map(|&(ji, _)| {
+                std::sync::Mutex::new(crate::pose_pool::PoseOutput {
+                    bvh: st.pose_cache.take_buffer(work_tris(ji)),
+                    kind: crate::gltf_mesh::PoseKind::Rigid,
                 })
+            })
+            .collect();
+        {
+            let topologies = &st.topologies;
+            crate::pose_pool::run_claimed(threads, work.len(), &|n| {
+                let wi = claim_order[n];
+                let job = &jobs[work[wi].0];
+                let top = topologies.get(&job.tkey).map(|t| &t.bvh);
+                let mut out = outputs[wi].lock().unwrap_or_else(|e| e.into_inner());
+                let out = &mut *out;
+                out.kind = crate::pose_eval::with_pose_scratch(|scratch| {
+                    meshes[job.mesh].pose_for_frame_into(job.clip, job.time, top, job.rebuild, scratch, &mut out.bvh)
+                });
+            });
+        }
+
+        // Keep this build's poses for the next one and update per-clip skinned topologies (in job
+        // order: the first rebuilt pose of a clip becomes its topology).
+        let mut kinds: Vec<crate::gltf_mesh::PoseKind> = Vec::with_capacity(work.len());
+        for (&(ji, signature), output) in work.iter().zip(outputs) {
+            let output = output.into_inner().unwrap_or_else(|e| e.into_inner());
+            kinds.push(output.kind);
+            st.pose_cache.insert(jobs[ji].key, output.bvh, signature, build_num);
+        }
+        let mut adopted: std::collections::HashSet<(usize, u32)> = std::collections::HashSet::new();
+        for job in &jobs {
+            match job.source {
+                PoseSource::Rest => stats.poses_rigid += 1,
+                PoseSource::Cached => stats.poses_reused += 1,
+                PoseSource::Posed(wi) => match kinds[wi] {
+                    crate::gltf_mesh::PoseKind::Rigid => stats.poses_rigid += 1,
+                    crate::gltf_mesh::PoseKind::Refit => stats.poses_refit += 1,
+                    crate::gltf_mesh::PoseKind::Rebuilt => stats.poses_rebuilt += 1,
+                },
             }
-        };
+            if !meshes[job.mesh].is_skinned() {
+                continue;
+            }
+            let rebuilt =
+                matches!(job.source, PoseSource::Posed(wi) if kinds[wi] == crate::gltf_mesh::PoseKind::Rebuilt);
+            if rebuilt
+                && adopted.insert(job.tkey)
+                && let Some(bvh) = st.pose_cache.get(&job.key)
+            {
+                match st.topologies.get_mut(&job.tkey) {
+                    Some(top) => {
+                        top.bvh.clone_from(bvh);
+                        top.built_at = build_num;
+                        top.last_used = build_num;
+                    }
+                    None => {
+                        st.topologies.insert(
+                            job.tkey,
+                            crate::frame_cache::PoseTopology {
+                                bvh: bvh.clone(),
+                                built_at: build_num,
+                                last_used: build_num,
+                            },
+                        );
+                    }
+                }
+            } else if let Some(top) = st.topologies.get_mut(&job.tkey) {
+                top.last_used = build_num;
+            }
+        }
+        st.topologies.retain(|_, t| build_num.saturating_sub(t.last_used) < crate::CACHE_KEEP_BUILDS);
 
-        let total_nodes: usize = results.iter().map(|(bvh, _)| bvh.nodes.len()).sum();
-        let total_tris: usize = results.iter().map(|(bvh, _)| bvh.tris.len()).sum();
-        frame.nodes.reserve(total_nodes);
-        frame.tris.reserve(total_tris);
-
-        // Append posed BVHs in job (first-appearance) order and update per-clip skinned topologies.
-        // Only looked up, never iterated.
+        // Append posed BVHs in job (first-appearance) order. `posed` is only looked up, never
+        // iterated.
         #[derive(Clone, Copy)]
         struct PosedSpan {
             root: u32,
@@ -2874,41 +2947,46 @@ impl AssetRegistry {
             aabb_max: [f32; 3],
         }
         let mut posed: HashMap<(usize, u32, u32), PosedSpan> = HashMap::with_capacity(jobs.len());
-        let mut adopted: std::collections::HashSet<(usize, u32)> = std::collections::HashSet::new();
-        for (job, (bvh, kind)) in jobs.iter().zip(results) {
-            let first_tri = frame.tri_count() as u32;
-            let tri_count = bvh.tris.len();
-            let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
-            stats.tail_bvhs += 1;
-            stats.tail_tris += tri_count;
-            match kind {
-                crate::gltf_mesh::PoseKind::Rigid => stats.poses_rigid += 1,
-                crate::gltf_mesh::PoseKind::Refit => stats.poses_refit += 1,
-                crate::gltf_mesh::PoseKind::Rebuilt => stats.poses_rebuilt += 1,
-            }
-            posed.insert(
-                job.key,
-                PosedSpan { root, count, first_tri, tri_count, aabb_min: bvh.aabb_min, aabb_max: bvh.aabb_max },
-            );
-            if tracked_pose_keys.contains(&job.key) && !bvh.tris.is_empty() && bvh.order.len() == bvh.tris.len() {
-                frame.deform_bvhs.push(crate::DeformBvhMeta {
-                    first_tri,
-                    tri_count: bvh.tris.len() as u32,
-                    order: bvh.order.clone(),
-                });
-            }
-            if self.meshes[job.mesh].is_skinned() {
-                if kind == crate::gltf_mesh::PoseKind::Rebuilt && adopted.insert(job.tkey) {
-                    state.topologies.insert(
-                        job.tkey,
-                        crate::frame_cache::PoseTopology { bvh, built_at: build_num, last_used: build_num },
-                    );
-                } else if let Some(top) = state.topologies.get_mut(&job.tkey) {
-                    top.last_used = build_num;
+        {
+            let empty = crate::BuiltBvh::empty();
+            let sources: Vec<&crate::BuiltBvh> = jobs
+                .iter()
+                .map(|job| match job.source {
+                    PoseSource::Rest => meshes[job.mesh].rest_bvh_ref().unwrap_or(&empty),
+                    PoseSource::Cached | PoseSource::Posed(_) => st.pose_cache.get(&job.key).unwrap_or(&empty),
+                })
+                .collect();
+            let append_threads = if st.pose_threads == 0 {
+                std::thread::available_parallelism().map_or(1, |n| n.get()).min(crate::MAX_POSE_THREADS)
+            } else {
+                st.pose_threads
+            };
+            let spans = crate::pose_pool::fill_frame_tail(&mut frame, &sources, append_threads);
+            for ((job, bvh), (root, first_tri)) in jobs.iter().zip(&sources).zip(spans) {
+                let tri_count = bvh.tris.len();
+                stats.tail_bvhs += 1;
+                stats.tail_tris += tri_count;
+                posed.insert(
+                    job.key,
+                    PosedSpan {
+                        root,
+                        count: bvh.nodes.len() as u32,
+                        first_tri,
+                        tri_count,
+                        aabb_min: bvh.aabb_min,
+                        aabb_max: bvh.aabb_max,
+                    },
+                );
+                if tracked_pose_keys.contains(&job.key) && !bvh.tris.is_empty() && bvh.order.len() == bvh.tris.len() {
+                    frame.deform_bvhs.push(crate::DeformBvhMeta {
+                        first_tri,
+                        tri_count: bvh.tris.len() as u32,
+                        order: bvh.order.clone(),
+                    });
                 }
             }
         }
-        state.topologies.retain(|_, t| build_num.saturating_sub(t.last_used) < crate::CACHE_KEEP_BUILDS);
+        st.pose_cache.end(build_num, st.pool_budget_tris);
         stats.poses = jobs.len();
         stats.pose_threads = threads;
 
