@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod avatar;
+pub mod flashlight;
 pub mod level_manager;
 pub mod npc;
 mod players;
@@ -21,6 +22,7 @@ pub mod third_person;
 pub mod weapon;
 
 pub use avatar::{AvatarClips, AvatarState, PlayerAvatar};
+pub use flashlight::FlashlightMode;
 pub use level_manager::{
     CheckpointSnapshot, LevelDescriptor, LevelManager, LevelPlaylistEntry, LevelPlaylistManifest, LevelSource,
     ManagedGame, PersistentProgress, builtin_level_playlist_entries,
@@ -38,7 +40,6 @@ pub use weapon::{
 pub use manifold_assets::MeshTilt;
 use manifold_assets::{AssetRegistry, MeshGpuFrame, MeshPlacement};
 use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R, EYE, EYE_CROUCH, decal, flag};
-use manifold_core::follow::walk_segment;
 use manifold_core::gpu::{GpuCell, LightBake, pack_cell, pack_cells};
 use manifold_core::march::{Surf, clear_line, march};
 use manifold_core::motion::{Body, try_move};
@@ -1464,6 +1465,15 @@ pub struct GameSession {
     /// Mesh ids of `extra_meshes` already reported as unknown.
     warned_extra_meshes: BTreeSet<String>,
     pub dynamic_lights: Vec<DynamicLightDef>,
+    /// Every local player's flashlight: colour (linear RGB), cone (`spot_cos`), reach (`range`,
+    /// cells) and strength (`candela` in physical shading, `intensity` in stylised shading).
+    /// `enabled` is ignored: a player's own `flashlight_on` switches it. Default
+    /// `FlashlightState::default()` (2,000 cd, a 31-degree half-angle, 12 cells); a session
+    /// setting, so set it again in `on_level_loaded`.
+    pub flashlight: FlashlightState,
+    /// Where the first-person flashlight sits: the camera headlamp (default) or a shadow-casting
+    /// spot held away from the eye. See [`FlashlightMode`].
+    pub flashlight_mode: FlashlightMode,
     transient_lights: Vec<TransientLight>,
     rules: Vec<RuleState>,
     rules_started: bool,
@@ -1652,6 +1662,8 @@ impl GameSession {
             extra_meshes: Vec::new(),
             warned_extra_meshes: BTreeSet::new(),
             dynamic_lights,
+            flashlight: FlashlightState::default(),
+            flashlight_mode: FlashlightMode::Headlamp,
             transient_lights: Vec::new(),
             rules,
             rules_started: false,
@@ -4925,29 +4937,8 @@ impl GameSession {
                 ..DynamicLightInput::default()
             });
         }
-        // The headlamp's linear colour (1.0, 0.94, 0.82) to the power 1/2.2: dynamic-light colours
-        // are sRGB-like, raised to 2.2 by the lighting pass.
-        const CHARACTER_FLASHLIGHT_COLOR: [f32; 3] = [1.0, 0.972, 0.914];
-        let lamp = FlashlightState::default();
-        for i in 0..self.player_count() {
-            if !self.player(i).flashlight_on || !self.third_person_active(i) {
-                continue;
-            }
-            let aim = self.aim_camera(i);
-            let Some(end) = walk_segment(&self.world, aim.cell, aim.pos, aim.basis().0, 0.15, 0.02) else {
-                continue;
-            };
-            out.push(DynamicLightInput {
-                cell: end.cell,
-                pos: end.pos,
-                color: CHARACTER_FLASHLIGHT_COLOR,
-                intensity: lamp.intensity,
-                radius: lamp.range,
-                spot_dir: end.dir,
-                spot_cos: lamp.spot_cos,
-                ..DynamicLightInput::default()
-            });
-        }
+        // Flashlights that are spot lights this frame (third-person views, handheld mode).
+        out.extend((0..self.player_count()).filter_map(|i| self.flashlight_spot(i)));
         for proj in &self.physics.projectiles {
             out.push(DynamicLightInput {
                 cell: proj.pose.cell,
@@ -5136,10 +5127,7 @@ impl GameSession {
 
     /// [`GameSession::flashlight_state_for`] of player 0's view.
     pub fn flashlight_state(&self) -> FlashlightState {
-        FlashlightState {
-            enabled: self.player.flashlight_on && !self.third_person_active(0),
-            ..FlashlightState::default()
-        }
+        self.flashlight_state_for(0)
     }
 }
 

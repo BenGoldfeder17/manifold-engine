@@ -175,7 +175,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     if (cone > 0.0) {
       let atten = cone / (1.0 + 0.18 * hit_t * hit_t) * clamp(1.0 - hit_t / max(u.sky_horizon.w, 1.0), 0.0, 1.0);
       let ndl = max(dot(shade_n, view_dir), 0.0);
-      let fl_col = vec3<f32>(1.0, 0.94, 0.82) * (u.sun_color.w * atten);
+      let fl_col = u.flash_color_cd.rgb * (u.sun_color.w * atten);
       diff_irrad = diff_irrad + fl_col * (ndl * diff_energy);
       spec_accum = spec_accum + fl_col * ggx_specular(shade_n, view_dir, view_dir, f0, rough);
     }

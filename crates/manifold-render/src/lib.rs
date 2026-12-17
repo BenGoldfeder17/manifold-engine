@@ -315,17 +315,39 @@ impl RenderConfig {
     }
 }
 
+/// The camera headlamp of a frame ([`FrameScene::flashlight`]): a spot light at the eye along
+/// the view, analytic and unshadowed. Build it with `..FlashlightState::default()`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FlashlightState {
     pub enabled: bool,
+    /// Strength in stylised shading (stylised units, default 2.2). Physical shading ignores it
+    /// and uses `candela`.
     pub intensity: f32,
+    /// Reach in cells (default 12): the beam is windowed to nothing at this distance.
     pub range: f32,
+    /// Cosine of the cone's half-angle where the beam starts (default 0.86, about 31 degrees);
+    /// it reaches full strength 0.10 above that.
     pub spot_cos: f32,
+    /// Beam colour, linear RGB (default a warm white, `[1.0, 0.94, 0.82]`), in both shading models.
+    pub color: [f32; 3],
+    /// Axial luminous intensity in candela used by physical shading (default
+    /// [`DEFAULT_FLASHLIGHT_CANDELA`], a handheld LED torch). Stylised shading ignores it.
+    pub candela: f32,
 }
+
+/// Default [`FlashlightState::candela`]: 2,000 cd, a handheld LED torch (about 220 lux at 3 m).
+pub const DEFAULT_FLASHLIGHT_CANDELA: f32 = 2_000.0;
 
 impl Default for FlashlightState {
     fn default() -> Self {
-        Self { enabled: false, intensity: 2.2, range: 12.0, spot_cos: 0.86 }
+        Self {
+            enabled: false,
+            intensity: 2.2,
+            range: 12.0,
+            spot_cos: 0.86,
+            color: [1.0, 0.94, 0.82],
+            candela: DEFAULT_FLASHLIGHT_CANDELA,
+        }
     }
 }
 
@@ -382,6 +404,11 @@ pub struct DynamicLightInput {
     pub sampled_emitter: bool,
     /// Photometric profile index into `LightProfiles` (`0` = none / uniform).
     pub profile_id: u16,
+    /// For a [`LightUnits::Candela`] / [`LightUnits::Lumens`] light: its strength in stylised
+    /// units in a stylised frame, instead of the converted `intensity` (`<= 0`, the default,
+    /// converts; see [`stylised_dynamic_light`]). For lights authored with one strength per
+    /// shading model, such as the players' flashlight.
+    pub stylised_intensity: f32,
 }
 
 impl Default for DynamicLightInput {
@@ -403,6 +430,7 @@ impl Default for DynamicLightInput {
             casts_shadow: true,
             sampled_emitter: false,
             profile_id: 0,
+            stylised_intensity: 0.0,
         }
     }
 }
@@ -506,6 +534,8 @@ struct RenderUniforms {
     vfx_counts: [u32; 4],
     /// x = [`FrameScene::view_player`].
     view_player: [u32; 4],
+    /// rgb = [`FlashlightState::color`] (linear), w = [`FlashlightState::candela`].
+    flash_color_cd: [f32; 4],
 }
 
 /// Cell-override region stored inside one of the three shared mesh texture array classes
@@ -4123,6 +4153,7 @@ fn pack_dynamic_lights_in_order(
 /// colour raised to 1/2.2, and a derived reach (`radius <= 0`) fixed at the physical light's own
 /// reach. A light that is already stylised is returned unchanged. Shape, size and the shadow
 /// switch are kept, although stylised shading lights from the centre and casts no shadows.
+/// A positive [`DynamicLightInput::stylised_intensity`] is used as the strength instead.
 pub fn stylised_dynamic_light(dl: &DynamicLightInput) -> DynamicLightInput {
     if dl.units == LightUnits::Stylised {
         return *dl;
@@ -4134,7 +4165,11 @@ pub fn stylised_dynamic_light(dl: &DynamicLightInput) -> DynamicLightInput {
     let to_srgb_like = |c: f32| if c.is_finite() { c.max(0.0).powf(1.0 / 2.2) } else { c };
     DynamicLightInput {
         color: dl.color.map(to_srgb_like),
-        intensity: cd / DYN_CD_PER_UNIT,
+        intensity: if dl.stylised_intensity.is_finite() && dl.stylised_intensity > 0.0 {
+            dl.stylised_intensity
+        } else {
+            cd / DYN_CD_PER_UNIT
+        },
         radius: if dl.radius.is_finite() && dl.radius <= 0.0 { derived_light_reach(dl) } else { dl.radius },
         units: LightUnits::Stylised,
         ..*dl
@@ -4167,6 +4202,7 @@ pub fn dynamic_light_from_emissive(e: &manifold_assets::EmissiveMeshLight) -> Dy
         casts_shadow: true,
         sampled_emitter: true,
         profile_id: 0,
+        stylised_intensity: 0.0,
     }
 }
 

@@ -135,6 +135,7 @@ fn intensity_derived_reach_unfolds_five_hops_and_transforms_portal_axes() {
         casts_shadow: true,
         sampled_emitter: false,
         profile_id: 3,
+        stylised_intensity: 0.0,
     };
     let reach = derived_light_reach(&rect);
     assert!(reach > 10.0, "expected auto-derived reach > 10 cells for 8000 cd light, got {reach}");

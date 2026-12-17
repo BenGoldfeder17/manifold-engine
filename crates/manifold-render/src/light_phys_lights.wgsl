@@ -6,7 +6,6 @@
 const PANEL_SIZE: vec2<f32> = vec2<f32>(0.52, 0.32);             // default CEIL_TILE panel (uv 0.24..0.76 x 0.34..0.66)
 const PANEL_RADIANCE: vec3<f32> = vec3<f32>(3.8, 3.648, 3.268);  // (1.0, 0.96, 0.86) * 3.8, stylised units
 const DYN_CD_PER_UNIT: f32 = 13659.84;                           // PI * STYL_TO_NITS * (1.15 / 0.65) * 4
-const FLASH_CD_PER_UNIT: f32 = 42893.21;                         // PI * STYL_TO_NITS * 4 / 0.18
 const MIN_LIGHT_DIST_M: f32 = 0.1;
 
 fn light_profile_get(prof_id: u32) -> GpuLightProfile {
@@ -416,7 +415,7 @@ fn phys_dynamic_lights(
     if (cone > 0.0) {
       let d_m = t * METRES_PER_CELL;
       let win = point_window(t, max(u.sky_horizon.w, 1.0));
-      let intensity = vec3<f32>(1.0, 0.94, 0.82) * (max(u.sun_color.w, 0.0) * FLASH_CD_PER_UNIT);
+      let intensity = u.flash_color_cd.rgb * max(u.flash_color_cd.w, 0.0);
       let irr = intensity * (cone * win / max(d_m * d_m, min_d2));
       let ndl = max(dot(shade_n, view_dir), 0.0);
       acc.diff = acc.diff + irr * (ndl / PI);

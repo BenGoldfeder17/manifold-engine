@@ -598,6 +598,11 @@ impl Renderer {
                 0,
             ],
             view_player: [scene.view_player as u32, 0, 0, 0],
+            flash_color_cd: {
+                let fin = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+                let c = scene.flashlight.color;
+                [fin(c[0]), fin(c[1]), fin(c[2]), fin(scene.flashlight.candela)]
+            },
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 

@@ -567,11 +567,15 @@ impl GameSession {
 
     /// The camera headlamp of player `i`'s view: on with the player's flashlight, except in a
     /// built-in third-person view ([`GameSession::third_person_active`]), where the flashlight is
-    /// a spot light at the character instead ([`GameSession::build_dynamic_lights`]).
+    /// a spot light at the character instead ([`GameSession::build_dynamic_lights`]), and with
+    /// [`crate::FlashlightMode::Handheld`], where it is a spot light held away from the eye.
+    /// Colour, cone, reach and strength are [`GameSession::flashlight`]'s.
     pub fn flashlight_state_for(&self, i: usize) -> FlashlightState {
         FlashlightState {
-            enabled: self.player(i).flashlight_on && !self.third_person_active(i),
-            ..FlashlightState::default()
+            enabled: self.player(i).flashlight_on
+                && !self.third_person_active(i)
+                && self.flashlight_mode == crate::FlashlightMode::Headlamp,
+            ..self.flashlight
         }
     }
 
