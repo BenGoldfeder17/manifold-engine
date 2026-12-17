@@ -3423,13 +3423,19 @@ impl Renderer {
         let mut physical_naga_ms = physical_naga_ms;
         let mut physical_pipeline_ms = (t_pipe_end - t_naga_end).as_secs_f64() * 1000.0;
 
-        for (naga_ms, pipe_ms) in [
+        let mut module_times = vec![
             self.probes.create_pipelines(device),
             self.denoise.create_pipelines(device),
             self.environment.create_pipelines(device),
             self.exposure.create_pipelines(device),
             self.bloom.create_pipelines(device),
-        ] {
+        ];
+        // The fog-shafts pipeline compiles the whole physical light shader a second time: build it
+        // here, not in the middle of the first frame with fog, whenever the settings will use it.
+        if fog_shafts::config_wants(&self.config) {
+            module_times.push(self.fog_shafts.create_pipelines(device));
+        }
+        for (naga_ms, pipe_ms) in module_times {
             physical_naga_ms += naga_ms;
             physical_pipeline_ms += pipe_ms;
         }
