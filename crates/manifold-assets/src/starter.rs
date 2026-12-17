@@ -1354,6 +1354,11 @@ impl AssetRegistry {
 
         if replace && let Some(old_idx) = self.mesh_lookup.remove(&group_id) {
             self.invalidate_mesh_geometry(old_idx);
+            // The single mesh the group replaces leaves the registry: give its table entries back.
+            if !indices.contains(&(old_idx as u16)) {
+                let ids = std::mem::take(&mut self.meshes[old_idx].material_ids);
+                self.release_mesh_materials(&ids);
+            }
         }
         self.mesh_groups.insert(group_id, chunk_ids);
         Ok(indices)
@@ -1410,14 +1415,18 @@ impl AssetRegistry {
     }
 
     /// Mark registry mesh `mesh`'s static pool entry dead so the next frame build appends its
-    /// updated rest BVH. Must be called whenever a registered mesh's triangles or rest BVH change
-    /// outside [`AssetRegistry::add_mesh`].
+    /// updated rest BVH, and drop the emissive lights fitted to its old triangles. Must be called
+    /// whenever a registered mesh's triangles or rest BVH change outside
+    /// [`AssetRegistry::add_mesh`].
     pub(crate) fn invalidate_mesh_geometry(&self, mesh: usize) {
         let mut state = self.frame_state.lock();
         if state.pool.entry(mesh).is_some() {
             std::sync::Arc::make_mut(&mut state.pool).invalidate(mesh);
         }
         state.topologies.retain(|&(m, _), _| m != mesh);
+        // A replace that only shares or keeps table entries changes no revision, so the fitted
+        // lights of the mesh index must go here.
+        state.emissive_cache.remove(&mesh);
     }
 
     /// Counted work performed by the most recent [`AssetRegistry::build_gpu_frame`] /
@@ -1493,7 +1502,8 @@ impl AssetRegistry {
     /// [`AssetRegistry::mesh_materials`] (1,023 usable). Materials with identical records
     /// (same factors, flags and absolute layer words, so untextured materials and materials on
     /// shared layers) share one entry across meshes, and a replaced mesh gives its entries back
-    /// for reuse; [`AssetRegistry::mesh_material_slots_used`] reports the count. A material that
+    /// for reuse (at a full table, in time for its replacement's new materials);
+    /// [`AssetRegistry::mesh_material_slots_used`] reports the count. A material that
     /// finds the table full renders without its maps, with a warning.
     pub fn add_mesh(&mut self, mut mesh: MeshAsset, replace: bool) -> Result<u16, String> {
         let existing = self.mesh_lookup.get(&mesh.id).copied();
@@ -1701,10 +1711,26 @@ impl AssetRegistry {
         let mut pushed_materials = false;
         let mut mat_ids = Vec::with_capacity(mesh.materials.len());
         let mut overflow_warnings: Vec<String> = Vec::new();
-        for mat in &mesh.materials {
-            if mat.needs_table_entry() {
-                let gpu = mat.to_gpu(|w| mesh.absolute_layer(w));
-                if let Some((id, changed)) = self.mesh_material_slots.acquire(&mut self.mesh_materials, gpu) {
+        let records: Vec<Option<crate::GpuMeshMaterial>> = mesh
+            .materials
+            .iter()
+            .map(|m| m.needs_table_entry().then(|| m.to_gpu(|w| mesh.absolute_layer(w))))
+            .collect();
+        let mut made_room = false;
+        for (mat, record) in mesh.materials.iter().zip(&records) {
+            if let Some(gpu) = *record {
+                let mut got = self.mesh_material_slots.acquire(&mut self.mesh_materials, gpu);
+                if got.is_none()
+                    && !made_room
+                    && let Some(i) = existing
+                {
+                    // Full table: the mesh being replaced gives back first what its replacement
+                    // does not use, so its new materials can take those entries.
+                    made_room = true;
+                    self.release_replaced_mesh_materials(i, &records);
+                    got = self.mesh_material_slots.acquire(&mut self.mesh_materials, gpu);
+                }
+                if let Some((id, changed)) = got {
                     mat_ids.push(id);
                     assigned_ids = true;
                     pushed_materials |= changed;
@@ -1768,6 +1794,20 @@ impl AssetRegistry {
         if freed {
             self.mesh_materials_revision += 1;
         }
+    }
+
+    /// Before registered mesh `i` is replaced, give back its entries whose records are not among
+    /// `kept` (its replacement's records); the rest stay with it until the replace, so the
+    /// replacement finds them where they are.
+    fn release_replaced_mesh_materials(&mut self, i: usize, kept: &[Option<crate::GpuMeshMaterial>]) {
+        let old = std::mem::take(&mut self.meshes[i].material_ids);
+        let (release, keep): (Vec<u16>, Vec<u16>) = old.into_iter().partition(|&id| {
+            // Compared byte for byte, as the table's lookup compares records.
+            let record = self.mesh_materials.get(id as usize).map(bytemuck::bytes_of);
+            !kept.iter().flatten().any(|r| Some(bytemuck::bytes_of(r)) == record)
+        });
+        self.meshes[i].material_ids = keep;
+        self.release_mesh_materials(&release);
     }
 
     /// Number of [`AssetRegistry::mesh_materials`] entries in use, out of
