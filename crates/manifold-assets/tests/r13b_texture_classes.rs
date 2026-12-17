@@ -143,6 +143,7 @@ fn quad_with_huge_four(id: &str, mat_name: &str) -> MeshAsset {
         orm_layer: MeshTexClass::Huge.word(2),
         emissive_layer: MeshTexClass::Huge.word(3),
         emissive: [1.0, 0.5, 0.2],
+        metallic: 1.0,
         ..MeshMaterial::default()
     };
     MeshAsset::finish_full_with_options(

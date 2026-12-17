@@ -9,7 +9,8 @@
 //! - Case 2: `TRIANGLE_STRIP` and `TRIANGLE_FAN` with `POSITION` and `TEXCOORD_0` only (no
 //!   normals, no indices, no colours, no material), keeping an empty `PartSurface`.
 //! - Case 3: a `POINTS` primitive beside a `TRIANGLES` primitive with varying per-vertex `COLOR_0`
-//!   and no `TEXCOORD_*` (stays averaged without UVs), plus a `LINES`-only file that errors.
+//!   and no `TEXCOORD_*` (not baked without UVs: since issue #154 its colours are packed per
+//!   vertex, which changed this case's digest), plus a `LINES`-only file that errors.
 //! - Case 4: `OPAQUE` base-colour textures — a 4x4 embedded PNG on `TEXCOORD_1`, and a 300x300
 //!   embedded PNG imported with `texture_size = 1024` (large layer). Neither has a cut-off.
 //! - Case 5: untextured `BLEND` and `OPAQUE` materials, an ignored mesh in a second non-default
@@ -550,7 +551,7 @@ fn case7_procedural() -> Result<MeshAsset, String> {
 
 const EXPECT_CASE1: u64 = 0xc15b_5f39_9637_d4e2;
 const EXPECT_CASE2: u64 = 0xe098_8419_55b2_e263;
-const EXPECT_CASE3_MIXED: u64 = 0x136c_c436_0860_9018;
+const EXPECT_CASE3_MIXED: u64 = 0xa1b6_c619_3fc0_a6e7;
 const EXPECT_CASE3_LINES: u64 = 0xfeaa_b0ec_e9ef_eeba;
 const EXPECT_CASE4_TC1: u64 = 0x9133_67f8_1db9_83d9;
 const EXPECT_CASE4_LARGE: u64 = 0xcc79_f0a9_c33b_4e28;

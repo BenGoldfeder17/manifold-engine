@@ -123,6 +123,11 @@ pub struct NpcEntity {
     /// Pitch and roll of the mesh after `pose.yaw` (a body that fell over, a banking flyer).
     /// Visual only: the hitbox stays an upright cylinder.
     pub tilt: manifold_assets::MeshTilt,
+    /// Colour multiplied into the mesh's base colour (default `[1.0; 3]`; see
+    /// `MeshPlacement::tint`). Gives NPCs of one mesh different looks without extra meshes.
+    pub tint: [f32; 3],
+    /// Opacity of the mesh in `0.0..=1.0` (default `1.0`; see `MeshPlacement::opacity`).
+    pub opacity: f32,
     /// Local multiplayer: the player a non-hostile `FollowPlayer` NPC follows (default 0; a
     /// player who is down or missing falls back to the nearest standing one).
     pub follow_player: usize,
@@ -194,6 +199,8 @@ impl NpcEntity {
             detour_angle: 0.0,
             detour_side: 1.0,
             tilt: manifold_assets::MeshTilt::NONE,
+            tint: [1.0; 3],
+            opacity: 1.0,
             follow_player: 0,
             blocked_by: None,
             blocked_secs: 0.0,

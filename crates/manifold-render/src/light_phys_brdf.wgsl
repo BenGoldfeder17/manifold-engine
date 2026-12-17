@@ -184,6 +184,58 @@ fn diffuse_factor(f0: vec3<f32>, metallic: f32) -> vec3<f32> {
   return (vec3<f32>(1.0) - fresnel_avg(f0)) * (1.0 - clamp(metallic, 0.0, 1.0));
 }
 
+// Subsurface classes (`manifold_assets::SubsurfaceClass`, `GpuMeshMaterial.flags.x` bits 8-10:
+// 1 skin, 2 wax, 3 marble) and their per-channel wraps (`manifold_assets::SUBSURFACE_WRAP_*`).
+const SUBSURFACE_WRAP_SKIN: vec3<f32> = vec3<f32>(0.35, 1.0, 1.6);
+const SUBSURFACE_WRAP_WAX: vec3<f32> = vec3<f32>(0.2, 0.3, 0.45);
+const SUBSURFACE_WRAP_MARBLE: vec3<f32> = vec3<f32>(0.5, 0.55, 0.6);
+
+fn subsurface_wrap(sss: u32) -> vec3<f32> {
+  if (sss == 1u) { return SUBSURFACE_WRAP_SKIN; }
+  if (sss == 2u) { return SUBSURFACE_WRAP_WAX; }
+  return SUBSURFACE_WRAP_MARBLE;
+}
+
+// `N(w) = 2 (1 + w) (1 - w ln((1 + w) / w))`, the energy of `x (1 + w) / (x + w)` over Lambert's.
+fn subsurface_norm(w: vec3<f32>) -> vec3<f32> {
+  return 2.0 * (vec3<f32>(1.0) + w) * (vec3<f32>(1.0) - w * log((vec3<f32>(1.0) + w) / w));
+}
+
+// Diffuse response to light at cosine `ndl`: what replaces Lambert's `ndl` (per channel). Class 0
+// (none) is the cosine itself. CPU twin: `SubsurfaceClass::diffuse_response`.
+fn subsurface_response(ndl: f32, sss: u32) -> vec3<f32> {
+  let x = clamp(ndl, 0.0, 1.0);
+  if (sss == 0u || sss > 3u) {
+    return vec3<f32>(x);
+  }
+  let w = subsurface_wrap(sss);
+  return x * (vec3<f32>(1.0) + w) / ((vec3<f32>(x) + w) * subsurface_norm(w));
+}
+
+// `subsurface_response / ndl` (finite at 0): the weight of a cosine-distributed diffuse sample.
+// CPU twin: `SubsurfaceClass::diffuse_ratio`.
+fn subsurface_ratio(ndl: f32, sss: u32) -> vec3<f32> {
+  if (sss == 0u || sss > 3u) {
+    return vec3<f32>(1.0);
+  }
+  let x = clamp(ndl, 0.0, 1.0);
+  let w = subsurface_wrap(sss);
+  return (vec3<f32>(1.0) + w) / ((vec3<f32>(x) + w) * subsurface_norm(w));
+}
+
+// Irradiance of an L1 field softened by the class: `e_n` = E(n), `e_back` = E(-n); the directional
+// half is scaled by the response's band-1 factor (`SubsurfaceClass::irradiance_band1`).
+fn subsurface_irradiance(e_n: vec3<f32>, e_back: vec3<f32>, sss: u32) -> vec3<f32> {
+  if (sss == 0u || sss > 3u) {
+    return e_n;
+  }
+  let w = subsurface_wrap(sss);
+  let lg = log((vec3<f32>(1.0) + w) / w);
+  let band1 = 3.0 * (vec3<f32>(1.0) + w) * (vec3<f32>(0.5) - w + w * w * lg) / subsurface_norm(w);
+  let avg = 0.5 * (e_n + e_back);
+  return max(avg + band1 * (e_n - avg), vec3<f32>(0.0));
+}
+
 fn phys_mat_from(albedo_srgb: vec3<f32>, rough: f32, metallic: f32, gloss: f32) -> PhysMat {
   // Exact sRGB EOTF inline so `light_phys_brdf.wgsl` stays standalone with `prelude()` alone.
   let x = max(albedo_srgb, vec3<f32>(0.0));

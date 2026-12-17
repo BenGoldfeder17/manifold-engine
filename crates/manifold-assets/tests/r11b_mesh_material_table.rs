@@ -274,7 +274,7 @@ authored = true
     assert_ne!(g_glass.flags[0] & MESH_MAT_TRANSMISSIVE, 0);
     assert_eq!((g_glass.flags[1] >> MESH_MAT_TRANSMISSION_SHIFT) & 0xFF, 128);
 
-    // Part 1 (Glass) triangles carry bit 28 (TRI_FLAG_TRANSMISSIVE) and glass_id in bits 16-27.
+    // Part 1 (Glass) triangles carry bit 28 (TRI_FLAG_TRANSMISSIVE) and glass_id in bits 16-25.
     let posed = m.posed_triangles(0, 0.0);
     assert_eq!(posed[0].material & TRI_FLAG_TRANSMISSIVE, 0);
     assert_eq!((posed[0].material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK, u32::from(body_id));
@@ -319,6 +319,7 @@ fn the_table_overflows_to_none_with_a_warning() {
         .with_materials(vec![MeshMaterial {
             name: mat_name.into(),
             emissive: [glow, 0.5, 0.2],
+            metallic: 1.0,
             ..MeshMaterial::default()
         }])
     };
@@ -361,7 +362,8 @@ fn reimport_keeps_material_keys() {
         subsurface: None,
         normal_convention: Some(MeshNormalConvention::DirectX),
         sampled_emitter: None,
-        unknown: Default::default(),
+        emits_light: None,
+        ..Default::default()
     });
     catalog_io::write_manifest(&assets_dir, manifest).unwrap();
 

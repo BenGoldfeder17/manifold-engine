@@ -536,10 +536,16 @@ fn flashlight_is_the_characters_in_third_person() {
     let f = s.aim_camera(0).basis().0;
     near3(l.spot_dir, f, 1.0e-3, "the spot points along the aim");
     near(dist(l.pos, s.player.eye_pos()), 0.15, 1.0e-3, "0.15 ahead of the eye");
-    assert_eq!((l.intensity, l.radius, l.spot_cos), (defaults.intensity, defaults.range, defaults.spot_cos));
+    // A candela spot with the headlamp's colour, cone and reach; a stylised frame draws it at
+    // the headlamp's stylised strength (`manifold_render::stylised_dynamic_light`).
+    assert_eq!((l.intensity, l.radius, l.spot_cos), (defaults.candela, defaults.range, defaults.spot_cos));
+    assert_eq!((l.units, l.stylised_intensity), (manifold_render::LightUnits::Candela, defaults.intensity));
+    assert_eq!(l.color, [1.0, 0.94, 0.82]);
+    let styl = manifold_render::stylised_dynamic_light(&l);
+    assert_eq!((styl.intensity, styl.radius), (defaults.intensity, defaults.range));
     // The headlamp's linear (1.0, 0.94, 0.82) through the dynamic lights' pow(c, 2.2).
     for (k, lin) in [1.0f32, 0.94, 0.82].into_iter().enumerate() {
-        near(l.color[k].powf(2.2), lin, 2.0e-3, "colour");
+        near(styl.color[k].powf(2.2), lin, 2.0e-3, "colour");
     }
     s.player.flashlight_on = false;
     assert!(spots_near(&s, 0).is_empty(), "flashlight off: no spot");

@@ -1,6 +1,6 @@
 use manifold_core::SkySettings;
 use manifold_render::atmosphere::{
-    Atmosphere, AtmosphereParams, DEFAULT_TURBIDITY, MIE_AOD_PER_TURBIDITY, MIE_SCALE_HEIGHT_KM, OZONE_ABSORPTION,
+    Atmosphere, AtmosphereParams, DEFAULT_TURBIDITY, MIE_AOD_PER_TURBIDITY, MIE_SCALE_HEIGHT_KM, OZONE_BANDS,
     RAYLEIGH_SCALE_HEIGHT_KM, RAYLEIGH_SCATTERING, VIEW_ALTITUDE_KM,
 };
 use manifold_render::env_map::{dir_to_uv, texel_solid_angle, uv_to_dir};
@@ -27,9 +27,10 @@ fn zenith_transmittance_is_analytic() {
         let int_r = hr * ((-h / hr).exp() - (-100.0 / hr).exp());
         let int_m = hm * ((-h / hm).exp() - (-100.0 / hm).exp());
         for ch in 0..3 {
-            let tau =
-                f64::from(RAYLEIGH_SCATTERING[ch]) * int_r + beta_me * int_m + f64::from(OZONE_ABSORPTION[ch]) * 15.0;
-            let expected = (-tau).exp();
+            let tau = f64::from(RAYLEIGH_SCATTERING[ch]) * int_r + beta_me * int_m;
+            // Ozone: the mean transmittance of the channel's three bands over the 15 km column.
+            let ozone = OZONE_BANDS[ch].iter().map(|k| (-f64::from(*k) * 15.0).exp()).sum::<f64>() / 3.0;
+            let expected = (-tau).exp() * ozone;
             let rel = (f64::from(got[ch]) - expected).abs() / expected;
             assert!(rel < 0.005, "T={turbidity} ch {ch}: got {} analytic {expected} (rel={rel:.5})", got[ch]);
         }

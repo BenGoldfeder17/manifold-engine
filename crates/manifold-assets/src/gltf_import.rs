@@ -741,7 +741,8 @@ fn parse_json_vec3(val: &serde_json::Value) -> Option<[f32; 3]> {
 }
 
 /// Extract each glTF material's raw `"extensions"` JSON object directly from `.glb` or `.gltf`
-/// bytes so `KHR_materials_transmission`, `KHR_materials_ior`, and `KHR_materials_volume` are
+/// bytes so `KHR_materials_transmission`, `KHR_materials_diffuse_transmission`, `KHR_materials_ior`,
+/// and `KHR_materials_volume` are
 /// read without enabling extra `gltf-json` crate features.
 fn raw_material_extensions(bytes: &[u8]) -> Vec<Option<serde_json::Value>> {
     let json_slice = if bytes.len() >= 20 && &bytes[0..4] == b"glTF" && &bytes[16..20] == b"JSON" {
@@ -813,6 +814,8 @@ struct ImportedMaterial {
     emissive_rgb: [f32; 3],
     double_sided: bool,
     transmission: f32,
+    /// `KHR_materials_diffuse_transmission.diffuseTransmissionFactor` in `0..=1` (0 when absent).
+    translucency: f32,
     ior: f32,
     thickness: f32,
     attenuation_distance: f32,
@@ -828,6 +831,13 @@ impl ImportedMaterial {
         let ext_val = |name: &str| raw_exts.and_then(|e| e.get(name)).or_else(|| material.extension_value(name));
         let transmission = ext_val("KHR_materials_transmission")
             .and_then(|v| v.get("transmissionFactor"))
+            .and_then(serde_json::Value::as_f64)
+            .map(|f| f as f32)
+            .filter(|f| f.is_finite())
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        let translucency = ext_val("KHR_materials_diffuse_transmission")
+            .and_then(|v| v.get("diffuseTransmissionFactor"))
             .and_then(serde_json::Value::as_f64)
             .map(|f| f as f32)
             .filter(|f| f.is_finite())
@@ -924,6 +934,7 @@ impl ImportedMaterial {
             emissive_rgb,
             double_sided: material.double_sided(),
             transmission,
+            translucency,
             ior,
             thickness,
             attenuation_distance,
@@ -954,6 +965,7 @@ impl ImportedMaterial {
             emissive_rgb: [0.0; 3],
             double_sided: false,
             transmission: 0.0,
+            translucency: 0.0,
             ior: 1.5,
             thickness: 0.0,
             attenuation_distance: f32::INFINITY,
@@ -1178,6 +1190,7 @@ fn read_materials(cx: &mut ImportCx<'_>, raw_mat_exts: &[Option<serde_json::Valu
             "KHR_materials_emissive_strength"
                 | "KHR_texture_transform"
                 | "KHR_materials_transmission"
+                | "KHR_materials_diffuse_transmission"
                 | "KHR_materials_ior"
                 | "KHR_materials_volume"
         ) {
@@ -1617,6 +1630,7 @@ fn read_material_maps(
             alpha_cutoff: mat.alpha_cutoff,
             double_sided: mat.double_sided,
             transmission: mat.transmission,
+            translucency: mat.translucency,
             ior: mat.ior,
             thickness: mat.thickness,
             attenuation_distance: mat.attenuation_distance,
@@ -2129,34 +2143,47 @@ fn finish_materials(cx: &mut ImportCx<'_>, materials: &ImportedMaterials, asset:
     let asset_id = asset.id.clone();
 
     for (part_idx, part) in asset.parts.iter_mut().enumerate() {
-        let varies = part.tris.iter().any(|st| {
-            let [i0, i1, i2] = st.indices.map(|i| i as usize);
-            let (Some(v0), Some(v1), Some(v2)) = (part.vertices.get(i0), part.vertices.get(i1), part.vertices.get(i2))
-            else {
-                return false;
-            };
-            (0..4).any(|c| {
-                (v0.color[c] - v1.color[c]).abs() > VARY_EPS
-                    || (v0.color[c] - v2.color[c]).abs() > VARY_EPS
-                    || (v1.color[c] - v2.color[c]).abs() > VARY_EPS
+        let varies_in = |channels: std::ops::Range<usize>| {
+            part.tris.iter().any(|st| {
+                let [i0, i1, i2] = st.indices.map(|i| i as usize);
+                let (Some(v0), Some(v1), Some(v2)) =
+                    (part.vertices.get(i0), part.vertices.get(i1), part.vertices.get(i2))
+                else {
+                    return false;
+                };
+                channels.clone().any(|c| {
+                    (v0.color[c] - v1.color[c]).abs() > VARY_EPS
+                        || (v0.color[c] - v2.color[c]).abs() > VARY_EPS
+                        || (v1.color[c] - v2.color[c]).abs() > VARY_EPS
+                })
             })
-        });
-        if !varies {
+        };
+        let (rgb_varies, alpha_varies) = (varies_in(0..3), varies_in(3..4));
+        if !rgb_varies && !alpha_varies {
             continue;
         }
         let node_name = asset.nodes.get(part.node_idx).map(|n| n.name.as_str()).unwrap_or("?");
+        // A part that cannot be baked keeps its colours per vertex on the GPU where its triangles
+        // have room for them, and only otherwise falls back to one colour per triangle. Per-vertex
+        // drawing carries the colour only: alpha stays per triangle (averaged), and a part whose
+        // colours vary in alpha alone gains nothing from it.
+        let mut not_baked = |part: &mut MeshPart, reason: String| {
+            let head = format!("mesh '{asset_id}' part {part_idx} (node '{node_name}')");
+            if !rgb_varies {
+                cx.report.dropped.push(format!("{head}: vertex alpha averaged per triangle ({reason})"));
+            } else if use_gpu_vertex_colours(part) {
+                let alpha = if alpha_varies { "; vertex alpha averaged per triangle" } else { "" };
+                cx.report.kept.push(format!("{head}: vertex colours drawn per vertex, not baked ({reason}){alpha}"));
+            } else {
+                cx.report.dropped.push(format!("{head}: vertex colours averaged per triangle ({reason})"));
+            }
+        };
         if part.surface.uvs_missing {
-            cx.report.dropped.push(format!(
-                "mesh '{asset_id}' part {part_idx} (node '{node_name}'): vertex colours averaged per triangle ({})",
-                BakeRefusal::NoUvs.reason()
-            ));
+            not_baked(part, BakeRefusal::NoUvs.reason().to_string());
             continue;
         }
         if baked_layers >= cx.limits.max_images {
-            cx.report.dropped.push(format!(
-                "mesh '{asset_id}' part {part_idx} (node '{node_name}'): vertex colours averaged per triangle (the model already has {} baked layers)",
-                cx.limits.max_images
-            ));
+            not_baked(part, format!("the model already has {} baked layers", cx.limits.max_images));
             continue;
         }
 
@@ -2214,17 +2241,30 @@ fn finish_materials(cx: &mut ImportCx<'_>, materials: &ImportedMaterials, asset:
                     "mesh '{asset_id}' part {part_idx} (node '{node_name}'): vertex colours baked into a {side}x{side} layer"
                 ));
             }
-            Err(refusal) => {
-                cx.report.dropped.push(format!(
-                    "mesh '{asset_id}' part {part_idx} (node '{node_name}'): vertex colours averaged per triangle ({})",
-                    refusal.reason()
-                ));
-            }
+            Err(refusal) => not_baked(part, refusal.reason().to_string()),
         }
     }
 
     let _ = any_baked;
     Ok(())
+}
+
+/// Switch an imported part to per-vertex colours on the GPU ([`PartSurface::vertex_colors`]):
+/// its vertex colours, linear as glTF stores them, become sRGB-encoded like `StaticTri::rgba`.
+/// Returns `false` and changes nothing when the part's triangles have no room for them (vertex
+/// tangents, or a textured cut-out; see [`crate::vertex_color`]).
+fn use_gpu_vertex_colours(part: &mut MeshPart) -> bool {
+    let has_tangents = !part.surface.tangents.is_empty();
+    if has_tangents || part.tris.iter().any(|t| t.alpha_cutoff > 0.0 && t.tex_layer != NO_MESH_TEX) {
+        return false;
+    }
+    for v in &mut part.vertices {
+        for c in v.color.iter_mut().take(3) {
+            *c = linear_to_srgb(if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
+        }
+    }
+    part.surface.vertex_colors = true;
+    true
 }
 
 /// Attaches the skins and per-part skin data to the assembled mesh, copying any skin notes into
@@ -2471,7 +2511,14 @@ fn compact_part_subset(
         node_idx: part.node_idx,
         vertices,
         tris,
-        surface: PartSurface { material: part.surface.material, tangents, uvs_missing: part.surface.uvs_missing },
+        surface: PartSurface {
+            material: part.surface.material,
+            tangents,
+            uvs_missing: part.surface.uvs_missing,
+            double_sided: part.surface.double_sided,
+            vertex_colors: part.surface.vertex_colors,
+            line: part.surface.line,
+        },
     };
     let out_skin = part_skin.map(|ps| PartSkin { skin: ps.skin, joints: skin_joints, weights: skin_weights });
     (out_part, out_skin)

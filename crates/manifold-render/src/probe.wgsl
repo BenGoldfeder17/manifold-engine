@@ -90,12 +90,16 @@ fn probe_job_cap(job: u32) -> u32 {
 }
 
 // True when a probe ray hit the back of a closed mesh surface (inside-geometry signal).
-// Alpha-cut triangles and double-sided materials are never back faces.
+// Alpha-cut triangles, two-sided sheets (`TRI_FLAG_DOUBLE_SIDED`, set from the part or its
+// material) and double-sided materials are never back faces.
 fn probe_mesh_back_face(inst_idx: u32, tri_idx: u32, d: vec3<f32>) -> bool {
   let tri = mesh_tris[tri_idx];
   if (mesh_tri_cutoff(tri) > 0.0) { return false; }
+  if ((tri.material & TRI_FLAG_DOUBLE_SIDED) != 0u) { return false; }
   let mid = (tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
-  if (mid != 0u && mid < MESH_MATERIAL_COUNT && (mesh_materials.m[mid].flags.x & MESH_MAT_DOUBLE_SIDED) != 0u) { return false; }
+  // A double-sided or translucent material is a thin sheet too.
+  if (mid != 0u && mid < MESH_MATERIAL_COUNT
+      && (mesh_materials.m[mid].flags.x & (MESH_MAT_DOUBLE_SIDED | MESH_MAT_TRANSLUCENT_FOLIAGE)) != 0u) { return false; }
   let nf = oct_decode_snorm16(tri.normals.x) + oct_decode_snorm16(tri.normals.y) + oct_decode_snorm16(tri.normals.z);
   if (dot(nf, nf) < 1.0e-12) { return false; }
   return dot(mesh_local_to_cell_n(mesh_insts[inst_idx], nf), d) > 0.0;
@@ -164,6 +168,10 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
   var w_state = WALK_CELL;
   var cur_step: CellStepOut;
   var inst_cursor = 0u;
+  // End of the instance range being scanned, and the next node of the cell's instance BVH
+  // (`cell_tlas_step`; 0 = none, the range is the whole run).
+  var scan_end = 0u;
+  var tlas_next = 0u;
   var active_inst = 0u;
   var bvh_node = BVH_SENTINEL;
   var local_o = vec3<f32>(0.0);
@@ -196,13 +204,20 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
       } else if (job == PROBE_JOB_SUN) {
         let s = sun_root();
         let s_h = vec3<f32>(r_mx * s.x + r_my * s.y, s.z);
-        if ((env.flags.y & 4u) == 0u || s.z <= 0.01 || dot(hit.n, s_h) <= 0.0) {
+        // A hit that faces away from the sun is unlit, unless it is a translucent sheet: its sun
+        // ray then starts on the far side (`shade_secondary` adds the light that comes through).
+        var sun_side = 1.0;
+        if ((env.flags.y & 4u) != 0u && s.z > 0.01 && dot(hit.n, s_h) <= 0.0
+            && hit.surf == SURF_MESH && mesh_tri_translucency(hit.extra) > 0.0) {
+          sun_side = -1.0;
+        }
+        if ((env.flags.y & 4u) == 0u || s.z <= 0.01 || dot(hit.n, s_h) * sun_side <= 0.0) {
           sun_vis = 0.0;
           job = PROBE_JOB_LIGHT;
           continue;
         }
         r_cell = hit.cell;
-        r_o = hit.pos + hit.n * 0.005;
+        r_o = hit.pos + hit.n * (0.005 * sun_side);
         r_d = s_h;
         r_tmax = select(96.0, env.ranges.z, (env.ranges.z > 0.0));
         r_t = 0.0;
@@ -317,6 +332,13 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
           && (r_t + cur_step.best_t) < r_tmax;
         if (run.y > 0u && !blocked && !ray_above_run(r_o, r_d, min(cur_step.best_t, max(r_tmax - r_t, 0.0)), run.z)) {
           inst_cursor = run.x;
+          scan_end = run.x + run.y;
+          tlas_next = 0u;
+          if (run.w != 0u) {
+            // The run has an instance BVH: its leaves hand out the ranges to scan.
+            scan_end = inst_cursor;
+            tlas_next = run.w;
+          }
           w_state = WALK_SCAN_INST;
           continue;
         }
@@ -325,6 +347,14 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
       var found_inst = false;
       var scan_done = false;
       for (var sc: u32 = 0u; sc < 16u; sc = sc + 1u) {
+        if (inst_cursor >= scan_end) {
+          if (tlas_next == 0u) { scan_done = true; break; }
+          let ts = cell_tlas_step(tlas_next, r_o, r_d, min(cur_step.best_t, max(r_tmax - r_t, 0.0)));
+          inst_cursor = ts.cursor;
+          scan_end = ts.end;
+          tlas_next = ts.next;
+          continue;
+        }
         if (inst_cursor >= inst_count) { scan_done = true; break; }
         let idx = inst_cursor;
         let inst = mesh_insts[idx];
@@ -334,7 +364,6 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
         if (inst_passes_filter(inst, job_kind)
             && ray_aabb_overlap(r_o, r_d, inst.cell_aabb_min, inst.cell_aabb_max, limit_t)) {
           active_inst = idx;
-          bvh_node = inst.bvh_root;
           local_o = vec3<f32>(
             dot(inst.c2l_row0.xyz, r_o) + inst.c2l_row0.w,
             dot(inst.c2l_row1.xyz, r_o) + inst.c2l_row1.w,
@@ -345,6 +374,7 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
             dot(inst.c2l_row1.xyz, r_d),
             dot(inst.c2l_row2.xyz, r_d),
           );
+          bvh_node = mesh_bvh_entry(inst, local_d);
           w_state = WALK_MESH_BVH;
           found_inst = true;
           break;
@@ -374,14 +404,14 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
           if (ti >= tri_cnt) { break; }
           let tri_idx = first_tri + ti;
           let tri = mesh_tris[tri_idx];
-          let th = ray_tri_hit(local_o, local_d, tri.v0, tri.e1, tri.e2, min(cur_step.best_t, limit_t));
-          if (th.x > 0.0 && leaf_accept(tri, th.yz, job_kind)) {
+          let th = mesh_leaf_hit(tri, local_o, local_d, min(cur_step.best_t, limit_t), job_kind, 0.0, 0.0);
+          if (th.x > 0.0) {
             cur_step.best_t = th.x;
             cur_step.hit_inside = true;
             cur_step.surf = SURF_MESH;
             cur_step.index = active_inst;
             cur_step.extra = tri_idx;
-            cur_step.n = mesh_shading_normal(inst, tri, th.y, th.z, r_d);
+            cur_step.n = mesh_hit_normal(inst, tri, th, local_o, local_d, r_d);
           }
         }
         bvh_node = node.miss_skip;

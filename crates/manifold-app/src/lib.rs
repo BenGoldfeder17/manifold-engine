@@ -19,14 +19,17 @@
 mod export_audio;
 pub use export_audio::{EXPORT_AUDIO_FRAMES, export_game_audio};
 
+mod dynres;
+pub use dynres::{DynamicResolution, DynamicResolutionController};
+
 use manifold_assets::AtlasImage;
 use manifold_audio::{AudioBus, AudioEngine};
 use manifold_core::view::{GameStatus, MAX_PLAYERS, PostProfile};
 use manifold_gameplay::{FrameStats, LevelManager, ManifoldGame, PlayerInput, PlayerView, SessionStepOut, ViewMode};
 use manifold_input::{GamepadFrame, GamepadPoller, GamepadSnapshot, InputAction, InputMap, InputState};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer, ShadingModel,
-    UpscaleMode, create_headless_context,
+    BackendPreference, DebugView, FrameScene, QualityPreset, RenderConfig, Renderer, ShadingModel, UpscaleMode,
+    create_headless_context,
 };
 use manifold_ui::{UiCommand, UiController, UiLevelItem, UiNav, UiRenderContext, UiSettingsSnapshot};
 use std::path::{Path, PathBuf};
@@ -90,10 +93,12 @@ pub struct AppOptions {
     /// (default) leaves the game's choice.
     pub start_view: Option<ViewMode>,
     /// Dynamic resolution (`--target-fps N`, N > 0; default `None`, off): in a window, every
-    /// 0.5 s of play the traced height ([`RenderConfig::max_render_height`]) is lowered by 10 %
-    /// when the smoothed frame rate is more than 10 % below `N` and raised by 10 % when it
-    /// reaches `N`, between 360 px and the preset's height (or `--max-render-height`, when
-    /// lower); see [`dynamic_render_height`]. It waits while a menu is open or the game is not
+    /// 1.5 s of play the traced height ([`RenderConfig::max_render_height`]) is lowered by 15 %
+    /// when the smoothed frame rate is more than 10 % below `N`, and raised by 10 % once it has
+    /// met `N` for 4 s, between 360 px and the preset's height (or `--max-render-height`, when
+    /// lower). A height that proved too slow is not tried again for 15 s (longer each time it
+    /// fails again), so the height settles instead of hunting; [`AppOptions::dynamic_resolution`]
+    /// holds every one of these numbers. It waits while a menu is open or the game is not
     /// playing, and does nothing where the cap cannot act ([`Renderer::render_cap_applies`]:
     /// debug views, `Bilinear`, DLSS). The window presents with vsync, so a target above the
     /// monitor's refresh rate is lowered to that rate (`--target-fps 144` on a 60 Hz display aims
@@ -101,6 +106,10 @@ pub struct AppOptions {
     /// step resizes the render targets and restarts the temporal history. Headless shots ignore
     /// it, so they stay deterministic.
     pub target_fps: Option<f32>,
+    /// How dynamic resolution behaves when `target_fps` is set: its interval, thresholds, step
+    /// sizes, floor and how long it avoids a height that was too slow. Set it in `main` before
+    /// running the game; the default is tuned to change the height rarely.
+    pub dynamic_resolution: DynamicResolution,
     /// Headless zero-GPU simulation (`--simulate <secs>`, secs > 0; default `None`): run the
     /// game loop and `build_visual_entities` for `<secs>` of simulated game time without opening
     /// a window or touching a GPU, print median/p90 tick & visual-build timings plus player state,
@@ -112,6 +121,82 @@ pub struct AppOptions {
     /// --dir <engine assets> --dir <dir>` and the other CLI audio tools (it prints that command
     /// with the game's assets search path).
     pub export_audio: Option<PathBuf>,
+    /// Frames a `--headless-shot` simulates and renders before it saves the last one
+    /// (`--shot-frames N`, 1..=4096; default [`DEFAULT_SHOT_FRAMES`] = 4). The temporal upscaler
+    /// adds one jittered sample per frame, so a still of thin geometry (wires, railings, text)
+    /// needs more frames than the default to settle: 16 to 32 with `--preset native`.
+    pub shot_frames: u32,
+    /// Supersampling of headless and scripted shots (`--shot-supersample N`, 1..=4; default 1 =
+    /// off): the shot is rendered at `N` times `initial_size` in each direction (HUD included,
+    /// which scales with the height) and box-filtered down in linear light to `initial_size`
+    /// before it is saved. This is what anti-aliases geometry thinner than a traced pixel (wires,
+    /// strings, stitching), which the temporal upscaler cannot: use it with `--preset native`. It
+    /// costs `N * N` times the pixels, and `N` is lowered (with a note on stderr) where the
+    /// larger picture would pass [`MAX_SHOT_SIDE`] pixels. The window is not affected.
+    pub shot_supersample: u32,
+}
+
+/// Frames a `--headless-shot` renders unless `--shot-frames` says otherwise.
+pub const DEFAULT_SHOT_FRAMES: u32 = 4;
+/// Largest `--shot-frames` value.
+pub const MAX_SHOT_FRAMES: u32 = 4096;
+/// Largest `--shot-supersample` factor.
+pub const MAX_SHOT_SUPERSAMPLE: u32 = 4;
+/// Longest side, in pixels, a supersampled shot is rendered at.
+pub const MAX_SHOT_SIDE: u32 = 8192;
+
+/// The supersampling factor a shot of `opts` uses: [`AppOptions::shot_supersample`] within
+/// `1..=MAX_SHOT_SUPERSAMPLE`, lowered until the rendered picture's longer side fits
+/// [`MAX_SHOT_SIDE`].
+pub fn shot_supersample_factor(opts: &AppOptions) -> u32 {
+    let longest = opts.initial_size.0.max(opts.initial_size.1).max(1);
+    let mut n = opts.shot_supersample.clamp(1, MAX_SHOT_SUPERSAMPLE);
+    while n > 1 && longest.saturating_mul(n) > MAX_SHOT_SIDE {
+        n -= 1;
+    }
+    n
+}
+
+/// `opts` with its picture `factor` times as large in each direction (for a supersampled shot).
+fn supersampled_options(opts: &AppOptions, factor: u32) -> AppOptions {
+    let size = (opts.initial_size.0.max(1) * factor, opts.initial_size.1.max(1) * factor);
+    let mut big = opts.clone();
+    big.initial_size = size;
+    big.render_config.output_size = size;
+    big
+}
+
+/// Box-filters an RGBA8 picture down by `factor` in each direction, averaging colour in linear
+/// light (alpha as stored). `width` and `height` are the size of `rgba` and must be multiples of
+/// `factor`. Returns the smaller picture's `(width, height, rgba)`.
+pub fn downsample_shot(width: u32, height: u32, rgba: &[u8], factor: u32) -> (u32, u32, Vec<u8>) {
+    let n = factor.max(1);
+    if n == 1 || rgba.len() != (width as usize) * (height as usize) * 4 {
+        return (width, height, rgba.to_vec());
+    }
+    let to_linear: Vec<f32> = (0..256).map(|v| manifold_assets::math::srgb_to_linear(v as f32 / 255.0)).collect();
+    let (w, h) = (width / n, height / n);
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    let inv = 1.0 / (n * n) as f32;
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0.0f32; 4];
+            for sy in 0..n {
+                for sx in 0..n {
+                    let o = (((y * n + sy) * width + x * n + sx) * 4) as usize;
+                    for c in 0..3 {
+                        sum[c] += to_linear[rgba[o + c] as usize];
+                    }
+                    sum[3] += rgba[o + 3] as f32;
+                }
+            }
+            for s in &sum[..3] {
+                out.push((manifold_assets::math::linear_to_srgb(s * inv).clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+            out.push((sum[3] * inv).round() as u8);
+        }
+    }
+    (w, h, out)
 }
 
 impl Default for AppOptions {
@@ -129,8 +214,11 @@ impl Default for AppOptions {
             split: SplitDirection::Horizontal,
             start_view: None,
             target_fps: None,
+            dynamic_resolution: DynamicResolution::default(),
             simulate_secs: None,
             export_audio: None,
+            shot_frames: DEFAULT_SHOT_FRAMES,
+            shot_supersample: 1,
         }
     }
 }
@@ -196,6 +284,10 @@ pub fn split_screen_rects(players: usize, size: (u32, u32), split: SplitDirectio
 /// positive number, the height is kept. A step always moves at least one pixel. The result
 /// lies in `min_h..=max_h`, except that `max_h` wins when `min_h > max_h` (a view shorter than
 /// the floor), and is never 0.
+///
+/// This is one memoryless step: called every half second it hunts around the height the game
+/// can hold. The window no longer uses it; `--target-fps` runs a [`DynamicResolutionController`],
+/// which a game stepping its own resolution should prefer too.
 pub fn dynamic_render_height(current: u32, frame_secs: f32, target_fps: f32, min_h: u32, max_h: u32) -> u32 {
     let timing_ok = frame_secs.is_finite() && frame_secs > 0.0 && target_fps.is_finite() && target_fps > 0.0;
     let v = if !timing_ok {
@@ -211,59 +303,6 @@ pub fn dynamic_render_height(current: u32, frame_secs: f32, target_fps: f32, min
     v.min(max_h).max(min_h.min(max_h)).max(1)
 }
 
-/// Seconds of play between two dynamic-resolution steps.
-const DYN_RES_INTERVAL: f32 = 0.5;
-/// Lowest traced height dynamic resolution goes to (unless the view is shorter).
-const DYN_RES_MIN_HEIGHT: u32 = 360;
-
-/// One frame of dynamic resolution ([`AppOptions::target_fps`]) in a window. `timer` and
-/// `height` are the controller's state (`WindowRunner::dyn_timer` and `dyn_height`). The target
-/// is lowered to `refresh_hz`, the monitor's refresh rate, when that is known (vsync). When
-/// `target_fps` is `None` or `can_step` is false (a menu is open, the game is not playing, or
-/// the cap cannot change the traced size) the timer restarts, so the first step comes a full
-/// interval after play resumes. Every [`DYN_RES_INTERVAL`] of play it returns the new
-/// `max_render_height`: [`dynamic_render_height`] from `height` (the first time from the traced
-/// height `traced_h`) with the smoothed frame time `1 / fps_smoothed`, between
-/// [`DYN_RES_MIN_HEIGHT`] and the preset's height for player 0's view (`view.output_size.1 *
-/// view.quality_preset.render_scale()`), lowered to `configured_cap` (the options' own
-/// `--max-render-height`) when that is above 0.
-#[allow(clippy::too_many_arguments)]
-fn dynamic_resolution_step(
-    timer: &mut f32,
-    height: &mut Option<u32>,
-    dt: f32,
-    target_fps: Option<f32>,
-    refresh_hz: Option<f32>,
-    can_step: bool,
-    fps_smoothed: f32,
-    traced_h: u32,
-    view: &RenderConfig,
-    configured_cap: u32,
-) -> Option<u32> {
-    let Some(mut target) = target_fps.filter(|_| can_step) else {
-        *timer = 0.0;
-        return None;
-    };
-    // Vsync: frames never come faster than the display refreshes, so a higher target could only
-    // ever read as slow and walk the height down to the floor.
-    if let Some(hz) = refresh_hz.filter(|hz| hz.is_finite() && *hz > 0.0) {
-        target = target.min(hz);
-    }
-    *timer += dt;
-    if *timer < DYN_RES_INTERVAL {
-        return None;
-    }
-    *timer = 0.0;
-    let mut max_h = (view.output_size.1.max(1) as f32 * view.quality_preset.render_scale()).round() as u32;
-    if configured_cap > 0 {
-        max_h = max_h.min(configured_cap);
-    }
-    let current = height.unwrap_or(traced_h);
-    let next = dynamic_render_height(current, 1.0 / fps_smoothed.max(1.0e-3), target, DYN_RES_MIN_HEIGHT, max_h);
-    *height = Some(next);
-    Some(next)
-}
-
 /// Refresh rate in Hz of the monitor `window` is on, when the platform reports it.
 fn monitor_refresh_hz(window: &Window) -> Option<f32> {
     let mhz = window.current_monitor()?.refresh_rate_millihertz()?;
@@ -271,12 +310,24 @@ fn monitor_refresh_hz(window: &Window) -> Option<f32> {
 }
 
 /// `config` after [`ManifoldGame::adjust_render_config`] has run on a copy of it, with
-/// `config`'s `output_size` kept (the window or view decides that, not the game).
+/// `config`'s `output_size` kept (the window or view decides that, not the game). A model the
+/// game switched by assigning `shading` takes its own sharpening default when the game left the
+/// sharpness alone ([`RenderConfig::follow_shading_change`]).
 fn game_render_config<G: ManifoldGame>(game: &mut G, config: RenderConfig, stats: &FrameStats) -> RenderConfig {
     let mut adjusted = config;
     game.adjust_render_config(&mut adjusted, stats);
     adjusted.output_size = config.output_size;
+    adjusted.follow_shading_change(&config);
     adjusted
+}
+
+/// The settings menu's ray-quality label: the tier's `--quality` name (`Medium` included), or the
+/// tier with "(custom)" when the game set its own mix of physical ray features.
+fn ray_quality_label(config: &RenderConfig) -> String {
+    match config.quality_name() {
+        Some(name) => name[..1].to_ascii_uppercase() + &name[1..],
+        None => format!("{:?} (custom)", config.quality),
+    }
 }
 
 /// The flags [`AppOptions::from_args`] understands. Every other `--` flag is reported as unknown
@@ -296,6 +347,10 @@ pub const APP_FLAGS: &[&str] = &[
     "--shading",
     "--preset",
     "--max-render-height",
+    "--upscale",
+    "--sharpness",
+    "--shot-frames",
+    "--shot-supersample",
     "--target-fps",
     "--third-person",
     "--first-person",
@@ -443,21 +498,18 @@ impl AppOptions {
                     i += 1;
                 }
                 ("--quality", Some(v)) => {
-                    opts.render_config.quality = match v.to_ascii_lowercase().as_str() {
-                        "off" => RayQuality::Off,
-                        "low" => RayQuality::Low,
-                        "high" => RayQuality::High,
-                        "ultra" => RayQuality::Ultra,
-                        other => {
-                            eprintln!("manifold-app: unknown --quality '{other}', using high");
-                            RayQuality::High
-                        }
-                    };
+                    if !opts.render_config.set_quality_name(v) {
+                        eprintln!(
+                            "manifold-app: unknown --quality '{}', using high (expected off, low, medium, high or ultra)",
+                            v.to_ascii_lowercase()
+                        );
+                        opts.render_config.set_quality_name("high");
+                    }
                     i += 1;
                 }
                 ("--shading", Some(v)) => {
                     match ShadingModel::from_name(v) {
-                        Some(m) => opts.render_config.shading = m,
+                        Some(m) => opts.render_config.set_shading(m),
                         None => eprintln!("manifold-app: ignoring --shading '{v}' (expected stylised or physical)"),
                     }
                     i += 1;
@@ -476,6 +528,41 @@ impl AppOptions {
                         Ok(h) => opts.render_config.max_render_height = h,
                         Err(_) => eprintln!(
                             "manifold-app: ignoring --max-render-height '{v}' (expected a height in pixels, 0 for no cap)"
+                        ),
+                    }
+                    i += 1;
+                }
+                ("--upscale", Some(v)) => {
+                    match v.to_ascii_lowercase().as_str() {
+                        "auto" => opts.render_config.upscale_mode = UpscaleMode::Auto,
+                        "dlss" => opts.render_config.upscale_mode = UpscaleMode::Dlss,
+                        "tsr" | "fsr" | "tsr_rcas" => opts.render_config.upscale_mode = UpscaleMode::TsrRcas,
+                        "bilinear" | "none" => opts.render_config.upscale_mode = UpscaleMode::Bilinear,
+                        _ => eprintln!("manifold-app: ignoring --upscale '{v}' (expected auto, dlss, tsr or bilinear)"),
+                    }
+                    i += 1;
+                }
+                ("--sharpness", Some(v)) => {
+                    match v.parse::<f32>() {
+                        Ok(s) if s.is_finite() && (0.0..=1.0).contains(&s) => opts.render_config.rcas_sharpness = s,
+                        _ => eprintln!("manifold-app: ignoring --sharpness '{v}' (expected a number from 0 to 1)"),
+                    }
+                    i += 1;
+                }
+                ("--shot-frames", Some(v)) => {
+                    match v.parse::<u32>() {
+                        Ok(n) if (1..=MAX_SHOT_FRAMES).contains(&n) => opts.shot_frames = n,
+                        _ => eprintln!(
+                            "manifold-app: ignoring --shot-frames '{v}' (expected a whole number from 1 to {MAX_SHOT_FRAMES})"
+                        ),
+                    }
+                    i += 1;
+                }
+                ("--shot-supersample", Some(v)) => {
+                    match v.parse::<u32>() {
+                        Ok(n) if (1..=MAX_SHOT_SUPERSAMPLE).contains(&n) => opts.shot_supersample = n,
+                        _ => eprintln!(
+                            "manifold-app: ignoring --shot-supersample '{v}' (expected a whole number from 1 to {MAX_SHOT_SUPERSAMPLE})"
                         ),
                     }
                     i += 1;
@@ -974,6 +1061,7 @@ pub fn verify_world(
             };
             frame = shot_renderer.render_to_rgba8(&ctx.device, &ctx.queue, &scene);
         }
+        session.recycle_visual_entities(meshes);
         let image = manifold_assets::AtlasImage { width: frame.1, height: frame.2, rgba: frame.0 };
         let shot_path = out_dir.join(format!("shot_{i}.png"));
         std::fs::write(&shot_path, image.encode_png()?)
@@ -1017,10 +1105,11 @@ pub fn run_game<G: ManifoldGame + 'static>(mut game: G, opts: AppOptions) -> Res
         return Ok(());
     }
     if let Some(shot_path) = opts.headless_shot.clone() {
+        let frames = opts.shot_frames.clamp(1, MAX_SHOT_FRAMES);
         if opts.local_players > 1 {
-            return run_scripted_shot_players(&mut game, &opts, 4, |_, _| Vec::new(), &shot_path);
+            return run_scripted_shot_players(&mut game, &opts, frames, |_, _| Vec::new(), &shot_path);
         }
-        return run_scripted_shot(&mut game, &opts, 4, |_, _| PlayerInput::default(), &shot_path);
+        return run_scripted_shot(&mut game, &opts, frames, |_, _| PlayerInput::default(), &shot_path);
     }
 
     let event_loop = EventLoop::new().map_err(|e| format!("failed creating event loop: {e}"))?;
@@ -1043,6 +1132,17 @@ pub fn ensure_shading_ready(renderer: &mut Renderer, device: &wgpu::Device, down
     }
 }
 
+/// Tell the game's session which shading model `renderer` draws with
+/// ([`manifold_gameplay::GameSession::shading`]). The runners call it once the renderer exists,
+/// before the first `before_step`, and again every frame (a game may build a new session, or
+/// change `config.shading` in `adjust_render_config`).
+fn sync_session_shading<G: ManifoldGame + ?Sized>(game: &mut G, renderer: &Renderer) {
+    let active = renderer.active_shading();
+    if game.session().shading != active {
+        game.session_mut().shading = active;
+    }
+}
+
 fn upload_session_assets(
     renderer: &mut Renderer,
     device: &wgpu::Device,
@@ -1055,6 +1155,14 @@ fn upload_session_assets(
     renderer.upload_material_overrides(device, queue, &sess.assets);
     renderer.upload_vfx_atlases(device, queue, &sess.assets);
     renderer.upload_placed_decals(device, queue, sess.placed_decals());
+}
+
+/// Hand the session's sky assets ([`manifold_gameplay::GameSession::sky_backdrop`] and
+/// `sky_environment`) to a view's renderer. Called every frame: the renderer does nothing while
+/// they are the `Arc`s it already has.
+fn sync_sky_assets(renderer: &mut Renderer, sess: &manifold_gameplay::GameSession) {
+    renderer.set_backdrop_shared(sess.sky_backdrop.clone());
+    renderer.set_environment_map(sess.sky_environment.clone());
 }
 
 /// Re-upload the mesh texture array when the registry gained layers at runtime
@@ -1119,7 +1227,8 @@ fn frame_scene<'a>(
         fog_density: sess.world.meta.fog_density,
         light_color: sess.world.meta.light_color,
         time_secs: sess.elapsed_secs,
-        post: sess.post,
+        // Physical frames start from physical post defaults (`GameSession::frame_post`).
+        post: sess.frame_post(),
         // The session HUD is player 0's; a guest's view shows only its overlay.
         hud: (view == 0).then_some(&sess.hud),
         hud_overlay_rgba: overlay,
@@ -1248,7 +1357,8 @@ where
         stats.tick_secs.push(t0.elapsed().as_secs_f32());
 
         let t1 = Instant::now();
-        let _ = game.session().build_visual_entities();
+        let (meshes, _) = game.session().build_visual_entities();
+        game.session().recycle_visual_entities(meshes);
         stats.visual_build_secs.push(t1.elapsed().as_secs_f32());
 
         stats.frames += 1;
@@ -1301,6 +1411,20 @@ where
     S: FnMut(&mut G, u32) -> PlayerInput,
 {
     let mut stats = ScriptedShotStats::default();
+    let supersample = shot_supersample_factor(opts);
+    if supersample != opts.shot_supersample.max(1) {
+        eprintln!(
+            "manifold-app: --shot-supersample {} lowered to {supersample} for a {}x{} shot",
+            opts.shot_supersample, opts.initial_size.0, opts.initial_size.1
+        );
+    }
+    let big_opts;
+    let opts = if supersample > 1 {
+        big_opts = supersampled_options(opts, supersample);
+        &big_opts
+    } else {
+        opts
+    };
     let ctx = create_headless_context(opts.backend)?;
     let mut cfg = opts.render_config;
     cfg.output_size = opts.initial_size;
@@ -1308,6 +1432,7 @@ where
     let downlevel = ctx.adapter.get_downlevel_capabilities().flags;
     let mut renderer = Renderer::new(&ctx.device, &ctx.queue, &ctx.info, wgpu::TextureFormat::Rgba8Unorm, cfg);
     ensure_shading_ready(&mut renderer, &ctx.device, downlevel);
+    sync_session_shading(game, &renderer);
     upload_session_assets(&mut renderer, &ctx.device, &ctx.queue, game.session());
     let mut mesh_tex_rev = game.session().assets.mesh_textures_revision();
     let audio = AudioEngine::silent();
@@ -1348,9 +1473,11 @@ where
             render_size: renderer.render_size(),
             frame_secs: HEADLESS_DT,
             fps: 1.0 / HEADLESS_DT,
+            shading: renderer.active_shading(),
         };
         renderer.config = game_render_config(game, renderer.config, &frame_stats);
         ensure_shading_ready(&mut renderer, &ctx.device, downlevel);
+        sync_session_shading(game, &renderer);
         let sess = game.session();
         if level_changed {
             upload_session_assets(&mut renderer, &ctx.device, &ctx.queue, sess);
@@ -1358,6 +1485,7 @@ where
             upload_dirty_cells(&mut renderer, &ctx.queue, sess, &out.dirty_cells);
         }
         sync_mesh_textures(&mut renderer, &ctx.device, &ctx.queue, sess, &mut mesh_tex_rev);
+        sync_sky_assets(&mut renderer, sess);
         let (meshes, sprites) = sess.build_visual_entities();
         let dyn_lights = sess.build_dynamic_lights();
         let reset_history = frame_i == 0 || level_changed;
@@ -1393,6 +1521,7 @@ where
             out_w = res.1;
             out_h = res.2;
         }
+        sess.recycle_visual_entities(meshes);
         stats.last_render_size = renderer.render_size();
         stats.frames += 1;
         stats.frame_secs.push(frame_start.elapsed().as_secs_f32());
@@ -1407,6 +1536,7 @@ where
     {
         std::fs::create_dir_all(parent).map_err(|e| format!("failed creating '{}': {e}", parent.display()))?;
     }
+    let (out_w, out_h, rgba) = downsample_shot(out_w, out_h, &rgba, supersample);
     let img = AtlasImage { width: out_w, height: out_h, rgba };
     std::fs::write(path, img.encode_png()?).map_err(|e| format!("failed writing '{}': {e}", path.display()))?;
     println!(
@@ -1462,6 +1592,20 @@ where
     S: FnMut(&mut G, u32) -> Vec<PlayerInput>,
 {
     let mut stats = ScriptedShotStats::default();
+    let supersample = shot_supersample_factor(opts);
+    if supersample != opts.shot_supersample.max(1) {
+        eprintln!(
+            "manifold-app: --shot-supersample {} lowered to {supersample} for a {}x{} shot",
+            opts.shot_supersample, opts.initial_size.0, opts.initial_size.1
+        );
+    }
+    let big_opts;
+    let opts = if supersample > 1 {
+        big_opts = supersampled_options(opts, supersample);
+        &big_opts
+    } else {
+        opts
+    };
     let players = opts.local_players.clamp(1, MAX_PLAYERS);
     start_local_players(game, opts);
     let ctx = create_headless_context(opts.backend)?;
@@ -1480,6 +1624,7 @@ where
             (r, game.session().assets.mesh_textures_revision())
         })
         .collect();
+    sync_session_shading(game, &views[0].0);
     let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("manifold-split-screen-shot"),
         size: wgpu::Extent3d { width: out_w, height: out_h, depth_or_array_layers: 1 },
@@ -1509,12 +1654,14 @@ where
             render_size: views[0].0.render_size(),
             frame_secs: HEADLESS_DT,
             fps: 1.0 / HEADLESS_DT,
+            shading: views[0].0.active_shading(),
         };
         let adjusted = game_render_config(game, views[0].0.config, &frame_stats);
         for (renderer, _) in &mut views {
             renderer.config = RenderConfig { output_size: renderer.config.output_size, ..adjusted };
             ensure_shading_ready(renderer, &ctx.device, downlevel);
         }
+        sync_session_shading(game, &views[0].0);
         let sess = game.session();
         let mut enc = ctx
             .device
@@ -1527,6 +1674,7 @@ where
                 upload_dirty_cells(renderer, &ctx.queue, sess, &out.dirty_cells);
             }
             sync_mesh_textures(renderer, &ctx.device, &ctx.queue, sess, mesh_tex_rev);
+            sync_sky_assets(renderer, sess);
             if i >= sess.player_count() {
                 continue;
             }
@@ -1546,6 +1694,7 @@ where
                 scene.hud = None;
             }
             renderer.render_frame_in_rect(&ctx.device, &ctx.queue, &mut enc, &target_view, rect.as_array(), &scene);
+            sess.recycle_visual_entities(meshes);
         }
         ctx.queue.submit([enc.finish()]);
         stats.frames += 1;
@@ -1574,6 +1723,7 @@ where
     {
         std::fs::create_dir_all(parent).map_err(|e| format!("failed creating '{}': {e}", parent.display()))?;
     }
+    let (out_w, out_h, rgba) = downsample_shot(out_w, out_h, &rgba, supersample);
     let img = AtlasImage { width: out_w, height: out_h, rgba };
     std::fs::write(path, img.encode_png()?).map_err(|e| format!("failed writing '{}': {e}", path.display()))?;
     println!(
@@ -1778,10 +1928,8 @@ struct WindowRunner<G: ManifoldGame> {
     minimized: bool,
     /// When `about_to_wait` last asked for a redraw.
     last_redraw: Instant,
-    /// Dynamic resolution (`--target-fps`): seconds of play since its last step (restarted
-    /// while it waits; see `dynamic_resolution_step`), and the traced height it last chose.
-    dyn_timer: f32,
-    dyn_height: Option<u32>,
+    /// Dynamic resolution (`--target-fps`): its controller (see `dynres::dynamic_resolution_step`).
+    dynres: DynamicResolutionController,
     /// Refresh rate of the window's monitor in Hz (`None`: not known), read when the window is
     /// created, moved or rescaled: dynamic resolution never aims above it.
     refresh_hz: Option<f32>,
@@ -2021,8 +2169,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
             occluded: false,
             minimized: false,
             last_redraw: Instant::now(),
-            dyn_timer: 0.0,
-            dyn_height: None,
+            dynres: DynamicResolutionController::new(),
             refresh_hz: None,
             guest_inputs: Vec::new(),
             guest_uis: Vec::new(),
@@ -2115,7 +2262,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
         let settings = if let Some(gpu) = &self.gpu {
             UiSettingsSnapshot {
                 bus_volumes,
-                ray_quality_label: format!("{:?}", gpu.renderer.config.quality),
+                ray_quality_label: ray_quality_label(&gpu.renderer.config),
                 upscaler_label: format!(
                     "{:?} ({})",
                     gpu.renderer.config.upscale_mode,
@@ -2208,12 +2355,9 @@ impl<G: ManifoldGame> WindowRunner<G> {
             }
             UiCommand::CycleRayQuality => {
                 if let Some(gpu) = &mut self.gpu {
-                    gpu.renderer.config.quality = match gpu.renderer.config.quality {
-                        RayQuality::Off => RayQuality::Low,
-                        RayQuality::Low => RayQuality::High,
-                        RayQuality::High => RayQuality::Ultra,
-                        RayQuality::Ultra => RayQuality::Off,
-                    };
+                    // Off, Low, Medium, High, Ultra: the named tiers of `--quality`, so the
+                    // middle tier's `near_field_gi` switch is set and cleared with it.
+                    gpu.renderer.config.cycle_quality_name();
                 }
                 self.audio.play_ui("ui_click_confirm", 0.7);
             }
@@ -2586,13 +2730,14 @@ impl<G: ManifoldGame> WindowRunner<G> {
             render_size: gpu.renderer.render_size(),
             frame_secs: dt,
             fps: self.fps_smoothed,
+            shading: gpu.renderer.active_shading(),
         };
         let can_step = !self.ui.is_menu_open()
             && self.game.session().status == GameStatus::Playing
             && gpu.renderer.render_cap_applies();
-        if let Some(h) = dynamic_resolution_step(
-            &mut self.dyn_timer,
-            &mut self.dyn_height,
+        if let Some(h) = dynres::dynamic_resolution_step(
+            &mut self.dynres,
+            &self.opts.dynamic_resolution,
             dt,
             self.opts.target_fps,
             self.refresh_hz,
@@ -2606,6 +2751,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
         }
         gpu.renderer.config = game_render_config(&mut self.game, gpu.renderer.config, &frame_stats);
         ensure_shading_ready(&mut gpu.renderer, &gpu.device, gpu.downlevel);
+        sync_session_shading(&mut self.game, &gpu.renderer);
     }
 
     /// This window's redraw rate now.
@@ -2619,7 +2765,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
         let before = self.current_redraw_policy();
         (self.focused, self.occluded, self.minimized) = (focused, occluded, minimized);
         let after = self.current_redraw_policy();
-        restart_timing_on_policy_change(before, after, Instant::now(), &mut self.last_tick, &mut self.dyn_timer);
+        restart_timing_on_policy_change(before, after, Instant::now(), &mut self.last_tick, &mut self.dynres.timer);
     }
 }
 
@@ -2701,7 +2847,11 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
         let mut rcfg = self.opts.render_config;
         rcfg.output_size = (w, h);
         let mut renderer = Renderer::new(&device, &queue, &info, surface_config.format, rcfg);
+        // A window never waits for the physical sky: a moving sun rebuilds it on a worker thread
+        // (headless shots and playtests keep the blocking, deterministic default).
+        renderer.set_sky_update(manifold_render::SkyUpdate::Background);
         ensure_shading_ready(&mut renderer, &device, downlevel);
+        sync_session_shading(&mut self.game, &renderer);
         upload_session_assets(&mut renderer, &device, &queue, self.game.session());
         self.uploaded_generation = self.game.world_generation();
         self.uploaded_mesh_tex_rev = self.game.session().assets.mesh_textures_revision();
@@ -2710,6 +2860,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
         let guest_views = (1..self.opts.local_players.clamp(1, MAX_PLAYERS))
             .map(|_| {
                 let mut r = Renderer::new(&device, &queue, &info, surface_config.format, rcfg);
+                r.set_sky_update(manifold_render::SkyUpdate::Background);
                 ensure_shading_ready(&mut r, &device, downlevel);
                 upload_session_assets(&mut r, &device, &queue, self.game.session());
                 (r, self.uploaded_mesh_tex_rev)
@@ -2912,8 +3063,10 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                     self.game.session(),
                     &mut self.uploaded_mesh_tex_rev,
                 );
+                sync_sky_assets(&mut gpu.renderer, self.game.session());
                 for (r, rev) in &mut gpu.guest_views {
                     sync_mesh_textures(r, &gpu.device, &gpu.queue, self.game.session(), rev);
+                    sync_sky_assets(r, self.game.session());
                 }
 
                 let frame = match gpu.surface.get_current_texture() {
@@ -2989,6 +3142,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                             rect.as_array(),
                             &scene,
                         );
+                        sess.recycle_visual_entities(meshes);
                     }
                 } else {
                     let sess = self.game.session();
@@ -3012,6 +3166,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                         scene.hud_overlay_dirty = self.ui.overlay_dirty_rects();
                     }
                     gpu.renderer.render_frame(&gpu.device, &gpu.queue, &mut enc, &view, &scene);
+                    sess.recycle_visual_entities(meshes);
                 }
 
                 gpu.queue.submit([enc.finish()]);
@@ -3048,6 +3203,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use manifold_render::RayQuality;
 
     #[test]
     fn menus_do_not_overwrite_game_over_or_victory() {
@@ -3226,132 +3382,6 @@ mod tests {
         assert_eq!(src, AssetsDirSource::Explicit);
         assert!(find_assets_dir(Some(&root.join("nope")), None, &cwd, Some(&exe)).is_none());
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// Issue 72: the window's dynamic-resolution controller (`dynamic_resolution_step`) steps
-    /// every 0.5 s of play only, waits a full interval after a pause, starts from the traced
-    /// height, and stays between the floor and the preset's (or the configured) height.
-    #[test]
-    fn issue_72_dynamic_resolution_controller() {
-        // A 1920x1080 view at the Quality preset traces 720 rows.
-        let view = RenderConfig {
-            output_size: (1920, 1080),
-            quality_preset: QualityPreset::Quality,
-            ..RenderConfig::default()
-        };
-        let dt = 0.125; // exact in binary: four frames are exactly one interval
-        let (slow, fast) = (30.0, 120.0);
-        let step =
-            |t: &mut f32,
-             h: &mut Option<u32>,
-             target: Option<f32>,
-             can: bool,
-             fps: f32,
-             traced: u32,
-             v: &RenderConfig,
-             cap: u32| { dynamic_resolution_step(t, h, dt, target, None, can, fps, traced, v, cap) };
-
-        // Off without a target: no steps, ever.
-        let (mut t, mut h) = (0.0, None);
-        for _ in 0..40 {
-            assert_eq!(step(&mut t, &mut h, None, true, slow, 720, &view, 0), None);
-        }
-        assert_eq!((t, h), (0.0, None));
-
-        // Slow frames: nothing for three frames, then 10 % less than the traced height.
-        for _ in 0..3 {
-            assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 700, &view, 0), None);
-        }
-        assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 700, &view, 0), Some(630));
-        // Later steps start from the controller's own height, not the traced one.
-        for _ in 0..3 {
-            assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 999, &view, 0), None);
-        }
-        assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 999, &view, 0), Some(567));
-
-        // A menu (or a pause, or a view the cap cannot change) restarts the interval: after it,
-        // a full 0.5 s of play passes before the next step.
-        for _ in 0..3 {
-            assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 567, &view, 0), None);
-        }
-        assert_eq!(step(&mut t, &mut h, Some(60.0), false, slow, 567, &view, 0), None);
-        assert_eq!(t, 0.0);
-        for _ in 0..3 {
-            assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 567, &view, 0), None);
-        }
-        assert_eq!(step(&mut t, &mut h, Some(60.0), true, slow, 567, &view, 0), Some(510));
-
-        // Frames at exactly the target (vsync) grow, up to the preset's height and no further.
-        let mut last = 510;
-        for _ in 0..20 {
-            for _ in 0..3 {
-                step(&mut t, &mut h, Some(60.0), true, 60.0, 0, &view, 0);
-            }
-            let next = step(&mut t, &mut h, Some(60.0), true, 60.0, 0, &view, 0).unwrap();
-            assert!(next >= last && next <= 720, "{last} -> {next}");
-            last = next;
-        }
-        assert_eq!(last, 720);
-
-        // The options' own --max-render-height is the top when it is lower.
-        let (mut t, mut h) = (0.0, None);
-        let mut got = None;
-        for _ in 0..4 {
-            got = step(&mut t, &mut h, Some(60.0), true, fast, 590, &view, 600);
-        }
-        assert_eq!(got, Some(600));
-
-        // Slow frames stop at the 360 px floor.
-        let (mut t, mut h) = (0.0, Some(380));
-        for _ in 0..4 {
-            got = step(&mut t, &mut h, Some(60.0), true, slow, 0, &view, 0);
-        }
-        assert_eq!(got, Some(360));
-
-        // A split-screen view shorter than the floor: the view's preset height wins, no panic.
-        let short = RenderConfig { output_size: (640, 240), ..view };
-        let (mut t, mut h) = (0.0, None);
-        for _ in 0..4 {
-            got = step(&mut t, &mut h, Some(60.0), true, slow, 160, &short, 0);
-        }
-        assert_eq!(got, Some(160));
-    }
-
-    /// Issue 72: `--target-fps` above the display's refresh rate. The window presents with vsync,
-    /// so on a 60 Hz display frames never come faster than 60 a second: the controller aims at
-    /// the refresh rate instead, and a game held there by vsync keeps (or regains) its height
-    /// rather than being walked down to the floor.
-    #[test]
-    fn issue_72_target_above_the_refresh_rate() {
-        // A 1920x1080 view at the Quality preset traces 720 rows.
-        let view = RenderConfig {
-            output_size: (1920, 1080),
-            quality_preset: QualityPreset::Quality,
-            ..RenderConfig::default()
-        };
-        let dt = 0.125;
-        let run = |target: f32, refresh: Option<f32>, fps: f32, start: u32| {
-            let (mut t, mut h) = (0.0, Some(start));
-            for _ in 0..80 {
-                dynamic_resolution_step(&mut t, &mut h, dt, Some(target), refresh, true, fps, 0, &view, 0);
-            }
-            h.unwrap()
-        };
-
-        // 120 or 144 fps asked on a 60 Hz display, vsync holding the game at 60: the height
-        // stays, and a lowered one grows back to the preset's height.
-        assert_eq!(run(120.0, Some(60.0), 60.0, 720), 720);
-        assert_eq!(run(144.0, Some(59.94), 59.94, 720), 720);
-        assert_eq!(run(120.0, Some(60.0), 60.0, 400), 720);
-        // Really slower than the refresh rate: the height still goes down.
-        assert_eq!(run(120.0, Some(60.0), 30.0, 720), 360);
-        // A display fast enough for the target: the target is kept as asked.
-        assert_eq!(run(120.0, Some(144.0), 60.0, 720), 360);
-        // An unknown refresh rate (None, 0 or not a number) leaves the target as asked.
-        for refresh in [None, Some(0.0), Some(f32::NAN)] {
-            assert_eq!(run(60.0, refresh, 60.0, 400), 720, "{refresh:?}");
-            assert_eq!(run(120.0, refresh, 60.0, 720), 360, "{refresh:?}");
-        }
     }
 
     /// Issue 66: what the window loop does under each redraw policy (`redraw_schedule` in

@@ -110,6 +110,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   } else {
     ps = shade_cell_primary(h, c);
   }
+  if (hit_surf != SURF_SPRITE) { ps = apply_water_primary(ps, h, c); }
   var albedo = ps.albedo;
   var rough = ps.rough;
   var gloss = ps.gloss;
@@ -175,7 +176,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
     if (cone > 0.0) {
       let atten = cone / (1.0 + 0.18 * hit_t * hit_t) * clamp(1.0 - hit_t / max(u.sky_horizon.w, 1.0), 0.0, 1.0);
       let ndl = max(dot(shade_n, view_dir), 0.0);
-      let fl_col = vec3<f32>(1.0, 0.94, 0.82) * (u.sun_color.w * atten);
+      let fl_col = u.flash_color_cd.rgb * (u.sun_color.w * atten);
       diff_irrad = diff_irrad + fl_col * (ndl * diff_energy);
       spec_accum = spec_accum + fl_col * ggx_specular(shade_n, view_dir, view_dir, f0, rough);
     }
@@ -236,6 +237,10 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   var w_state = WALK_CELL;
   var cur_step: CellStepOut;
   var inst_cursor = 0u;
+  // End of the instance range being scanned, and the next node of the cell's instance BVH
+  // (`cell_tlas_step`; 0 = none, the range is the whole run).
+  var scan_end = 0u;
+  var tlas_next = 0u;
   var active_inst = 0u;
   var bvh_node = BVH_SENTINEL;
   var local_o = vec3<f32>(0.0);
@@ -320,6 +325,13 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           && (r_t + cur_step.best_t) < r_tmax;
         if (run.y > 0u && !blocked && !ray_above_run(r_o, r_d, min(cur_step.best_t, max(r_tmax - r_t, 0.0)), run.z)) {
           inst_cursor = run.x;
+          scan_end = run.x + run.y;
+          tlas_next = 0u;
+          if (run.w != 0u) {
+            // The run has an instance BVH: its leaves hand out the ranges to scan.
+            scan_end = inst_cursor;
+            tlas_next = run.w;
+          }
           w_state = WALK_SCAN_INST;
           continue;
         }
@@ -329,6 +341,14 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
       var found_inst = false;
       var scan_done = false;
       for (var sc: u32 = 0u; sc < 16u; sc = sc + 1u) {
+        if (inst_cursor >= scan_end) {
+          if (tlas_next == 0u) { scan_done = true; break; }
+          let ts = cell_tlas_step(tlas_next, r_o, r_d, min(cur_step.best_t, max(r_tmax - r_t, 0.0)));
+          inst_cursor = ts.cursor;
+          scan_end = ts.end;
+          tlas_next = ts.next;
+          continue;
+        }
         if (inst_cursor >= inst_count) { scan_done = true; break; }
         let idx = inst_cursor;
         let inst = mesh_insts[idx];
@@ -339,7 +359,6 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
         if (inst_passes_filter(inst, select(JOB_KIND_SECONDARY, JOB_KIND_SHADOW, is_shadow))
             && ray_aabb_overlap(r_o, r_d, inst.cell_aabb_min, inst.cell_aabb_max, limit_t)) {
           active_inst = idx;
-          bvh_node = inst.bvh_root;
           local_o = vec3<f32>(
             dot(inst.c2l_row0.xyz, r_o) + inst.c2l_row0.w,
             dot(inst.c2l_row1.xyz, r_o) + inst.c2l_row1.w,
@@ -350,6 +369,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
             dot(inst.c2l_row1.xyz, r_d),
             dot(inst.c2l_row2.xyz, r_d),
           );
+          bvh_node = mesh_bvh_entry(inst, local_d);
           w_state = WALK_MESH_BVH;
           found_inst = true;
           break;
@@ -384,14 +404,16 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           let tri_idx = first_tri + ti;
           let tri = mesh_tris[tri_idx];
           // Test against the nearest hit so far, so a later triangle cannot replace a nearer one.
-          let th = ray_tri_hit(local_o, local_d, tri.v0, tri.e1, tri.e2, min(cur_step.best_t, limit_t));
-          if (th.x > 0.0 && leaf_accept(tri, th.yz, select(JOB_KIND_SECONDARY, JOB_KIND_SHADOW, is_shadow))) {
+          let th = mesh_leaf_hit(
+            tri, local_o, local_d, min(cur_step.best_t, limit_t), select(JOB_KIND_SECONDARY, JOB_KIND_SHADOW, is_shadow), 0.0, 0.0,
+          );
+          if (th.x > 0.0) {
             cur_step.best_t = th.x;
             cur_step.hit_inside = true;
             cur_step.surf = SURF_MESH;
             cur_step.index = active_inst;
             cur_step.extra = tri_idx;
-            cur_step.n = mesh_shading_normal(inst, tri, th.y, th.z, r_d);
+            cur_step.n = mesh_hit_normal(inst, tri, th, local_o, local_d, r_d);
           }
         }
         bvh_node = node.miss_skip;

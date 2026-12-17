@@ -40,6 +40,9 @@ pub(crate) fn check_part_numbers(part: &MeshPartRecipe, shape: &str, at: &str) -
         }
     }
     finite3(part.size, "size", at)?;
+    for (i, p) in part.points.iter().enumerate() {
+        finite3(*p, &format!("points[{i}]"), at)?;
+    }
     positive(part.radius, "radius", at)?;
     positive(part.height, "height", at)?;
     if let Some(r) = part.radius_top {

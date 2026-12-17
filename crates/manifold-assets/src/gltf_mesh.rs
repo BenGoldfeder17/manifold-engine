@@ -7,14 +7,12 @@
 
 use crate::bvh::{BuiltBvh, GpuMeshTri, MESH_TEX_SIZE, NO_MESH_TEX, build_bvh};
 use crate::math::{
-    MAT4_IDENTITY, Mat4, QUAT_IDENTITY, Quat, cross3, dot3, lerp3, mat4_from_trs, mat4_mul, mat4_transform_dir,
-    mat4_transform_point, normalize3, oct_decode_snorm16, oct_encode_snorm16, pack_rgba_f32, pack_rough_emit,
-    pack_tri_material, quat_normalize, quat_slerp, sub3,
+    MAT4_IDENTITY, Mat4, QUAT_IDENTITY, Quat, cross3, dot3, lerp3, mat4_from_trs, mat4_mul, mat4_transform_point,
+    normalize3, pack_rgba_f32, pack_rough_emit, quat_normalize, quat_slerp, sub3,
 };
 use crate::mesh_texture::{HUGE_MESH_TEX_BYTES, LARGE_MESH_TEX_BYTES, MeshTexClass, mesh_tex_class, mesh_tex_index};
 use crate::opacity_micromap::pack_opacity_micromap;
-use crate::tangents::pack_tri_tangents;
-use crate::tri_material_bits::pack_material_bits;
+use crate::pose_eval::{NodeScratch, PoseScratch, with_pose_scratch};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
@@ -388,6 +386,10 @@ pub struct MeshVertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+    /// Vertex colour and alpha. Drawn per vertex only in a part whose
+    /// [`PartSurface::vertex_colors`] is set, where it is sRGB-encoded like [`StaticTri::rgba`];
+    /// otherwise the triangle's `rgba` is the colour drawn and this is only kept as authored
+    /// (linear for an imported glTF part, which the importer bakes into a texture or averages).
     pub color: [f32; 4],
 }
 
@@ -430,13 +432,38 @@ pub struct MeshPart {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PartSurface {
     /// 1-based index into [`MeshAsset::materials`]; `0` = none (procedural parts, or primitives
-    /// with the glTF default material).
+    /// with the glTF default material). When that material is in the GPU material table
+    /// ([`crate::MeshMaterial::needs_table_entry`]), physical shading takes roughness, metallic and
+    /// emission from the material and ignores the triangles' own values ([`StaticTri::rough_emit`]
+    /// and [`StaticTri::metallic`]), on primary hits, reflections, bounce light and probes alike; the
+    /// triangle colour and base texture still apply, and nothing is multiplied together (see
+    /// [`crate::MeshMaterial`]). A material that is not in the table is not used.
     pub material: u16,
     /// Per-vertex `TANGENT` attributes in glTF space before the node transform (`w` = bitangent
     /// sign); empty, or exactly `MeshPart::vertices.len()` entries.
     pub tangents: Vec<[f32; 4]>,
     /// `true` when the imported primitive had no `TEXCOORD` accessor for its material's UV set.
     pub uvs_missing: bool,
+    /// The part is a two-sided sheet (cloth, a leaf card, a sign): its triangles get
+    /// [`crate::TRI_FLAG_DOUBLE_SIDED`]. Every mesh triangle is drawn from both sides whatever this
+    /// says (the shading normal is turned toward the viewer); the flag tells light probes that the
+    /// back of the sheet is a real surface and not the inside of a solid, so a probe next to it is
+    /// not treated as buried. A part whose [`crate::MeshMaterial::double_sided`] is set counts too.
+    /// Set it with [`PartBuilder::set_double_sided`].
+    pub double_sided: bool,
+    /// Draw [`MeshVertex::color`] per vertex, interpolated across each triangle, instead of one
+    /// colour per triangle. The vertex colours are then sRGB-encoded like [`StaticTri::rgba`], which
+    /// stays the triangle's flat colour for the readers that want one (emitters, cut-out alpha).
+    /// Stored at 7 bits per channel (see [`crate::vertex_color`]). A triangle keeps its flat colour
+    /// when the part has vertex tangents or the triangle is a textured cut-out, because those need
+    /// the same storage. Set by [`PartBuilder::add_tri_colors`] / [`PartBuilder::add_quad_colors`].
+    pub vertex_colors: bool,
+    /// The part is a line (wires, strings, stitching): its triangles are the faces of thin proxy
+    /// prisms around the line's segments, each vertex's `uv` holding the line's true radius and the
+    /// prism's circumradius, and rays test each segment's capsule instead of the faces (drawn at
+    /// least one traced pixel wide for camera rays and blended by its coverage in physical
+    /// shading). Built by [`crate::line::LineBuilder`]; see [`crate::line`].
+    pub line: bool,
 }
 
 /// Most joint influences per vertex (glTF `JOINTS_0` / `WEIGHTS_0`).
@@ -1021,33 +1048,6 @@ impl MeshAsset {
         build_bvh(&posed)
     }
 
-    /// Frame builder posing: rigid animated meshes are rebuilt with the SAH (as
-    /// [`MeshAsset::pose_bvh_clip`]); a skinned mesh refits `topology` (or its rest BVH when
-    /// `None`) unless `rebuild` is set or the refit root grows past [`crate::REFIT_MAX_AREA_GROWTH`]
-    /// times the topology's own half area, in which case it is rebuilt with the SAH.
-    pub(crate) fn pose_for_frame(
-        &self,
-        clip: usize,
-        time_secs: f32,
-        topology: Option<&BuiltBvh>,
-        rebuild: bool,
-    ) -> (BuiltBvh, PoseKind) {
-        let posed = self.posed_triangles(clip, time_secs);
-        if !self.is_skinned() {
-            return (build_bvh(&posed), PoseKind::Rigid);
-        }
-        if !rebuild
-            && let Some(refit) = crate::bvh::refit_bvh_from(
-                topology.unwrap_or(&self.rest_bvh),
-                &posed,
-                crate::bvh::REFIT_MAX_AREA_GROWTH,
-            )
-        {
-            return (refit, PoseKind::Refit);
-        }
-        (build_bvh(&posed), PoseKind::Rebuilt)
-    }
-
     /// The cached rest-pose BVH when this mesh has no playable animation (what
     /// [`MeshAsset::pose_bvh_clip`] clones in that case); `None` for animated meshes and for a
     /// mesh whose rest BVH is empty.
@@ -1056,9 +1056,12 @@ impl MeshAsset {
     }
 
     /// Key of the pose [`MeshAsset::pose_bvh_clip`] gives for `clip` at `time_secs`: equal keys
-    /// give the same BVH. `(u32::MAX, 0)` for a mesh without animation; `(u32::MAX - 1, 0)` for a
-    /// clip the mesh does not have or cannot play (the rest pose, whatever the time); otherwise
-    /// the clip and the bits of the wrapped time (exact, so no two different poses share a key).
+    /// give the same posed triangles (not always the same BVH: the frame builder refits animated
+    /// meshes, skinned or node-animated, against a cached topology, while `pose_bvh_clip` builds
+    /// node-animated ones with the SAH). `(u32::MAX, 0)` for a mesh without animation;
+    /// `(u32::MAX - 1, 0)` for a clip the mesh does not have or cannot play (the rest pose,
+    /// whatever the time); otherwise the clip and the bits of the wrapped time (exact, so no two
+    /// different poses share a key).
     pub(crate) fn pose_key(&self, clip: usize, time_secs: f32) -> (u32, u32) {
         if !self.is_animated() {
             return (u32::MAX, 0);
@@ -1077,8 +1080,15 @@ impl MeshAsset {
     /// BVH reordering). An unknown clip gives the rest pose; call [`MeshAsset::rest_triangles`]
     /// to ask for the rest pose outright.
     pub fn posed_triangles(&self, clip: usize, time_secs: f32) -> Vec<GpuMeshTri> {
-        let clip = self.animations.get(clip).filter(|c| c.is_playable()).map(|_| clip);
-        self.normalized(self.evaluate_raw_tris(clip, time_secs))
+        let clip = self.playable_clip(clip);
+        let mut tris = Vec::new();
+        with_pose_scratch(|scratch| self.evaluate_posed_into(clip, time_secs, true, scratch, &mut tris));
+        tris
+    }
+
+    /// `Some(clip)` when the mesh has that clip and can play it (otherwise the rest pose is used).
+    pub(crate) fn playable_clip(&self, clip: usize) -> Option<usize> {
+        self.animations.get(clip).filter(|c| c.is_playable()).map(|_| clip)
     }
 
     /// Normalised triangles of the rest pose, in the mesh's own order: every node at its own
@@ -1121,6 +1131,7 @@ impl MeshAsset {
             t.v0 = [(t.v0[0] + off[0]) * s, (t.v0[1] + off[1]) * s, (t.v0[2] + off[2]) * s];
             t.e1 = [t.e1[0] * s, t.e1[1] * s, t.e1[2] * s];
             t.e2 = [t.e2[0] * s, t.e2[1] * s, t.e2[2] * s];
+            crate::line::scale_line_radii(t, s);
         }
         tris
     }
@@ -1130,10 +1141,28 @@ impl MeshAsset {
     /// added to the node's own value); a node the clip has no channel for keeps its rest
     /// transform.
     pub fn node_world_matrices(&self, clip: Option<usize>, time_secs: f32) -> Vec<Mat4> {
-        let mut local_t: Vec<[f32; 3]> = self.nodes.iter().map(|n| n.translation).collect();
-        let mut local_r: Vec<Quat> = self.nodes.iter().map(|n| n.rotation).collect();
-        let mut local_s: Vec<[f32; 3]> = self.nodes.iter().map(|n| n.scale).collect();
-        let mut animated_flag = vec![false; self.nodes.len()];
+        let mut world = Vec::new();
+        self.node_world_matrices_into(clip, time_secs, &mut NodeScratch::default(), &mut world);
+        world
+    }
+
+    /// [`MeshAsset::node_world_matrices`] written over `world`, reusing `scratch`'s buffers.
+    pub(crate) fn node_world_matrices_into(
+        &self,
+        clip: Option<usize>,
+        time_secs: f32,
+        scratch: &mut NodeScratch,
+        world: &mut Vec<Mat4>,
+    ) {
+        let NodeScratch { local_t, local_r, local_s, animated: animated_flag, visited, stack } = scratch;
+        local_t.clear();
+        local_t.extend(self.nodes.iter().map(|n| n.translation));
+        local_r.clear();
+        local_r.extend(self.nodes.iter().map(|n| n.rotation));
+        local_s.clear();
+        local_s.extend(self.nodes.iter().map(|n| n.scale));
+        animated_flag.clear();
+        animated_flag.resize(self.nodes.len(), false);
 
         if let Some(clip) = clip.and_then(|c| self.animations.get(c))
             && clip.is_playable()
@@ -1159,10 +1188,13 @@ impl MeshAsset {
             }
         }
 
-        let mut world = vec![MAT4_IDENTITY; self.nodes.len()];
+        world.clear();
+        world.resize(self.nodes.len(), MAT4_IDENTITY);
         // Iterative depth-first walk (hostile files can nest nodes very deeply).
-        let mut stack: Vec<(usize, Mat4)> = self.roots.iter().rev().map(|&r| (r, MAT4_IDENTITY)).collect();
-        let mut visited = vec![false; self.nodes.len()];
+        stack.clear();
+        stack.extend(self.roots.iter().rev().map(|&r| (r, MAT4_IDENTITY)));
+        visited.clear();
+        visited.resize(self.nodes.len(), false);
         while let Some((idx, parent)) = stack.pop() {
             if idx >= self.nodes.len() || visited[idx] {
                 continue;
@@ -1179,180 +1211,14 @@ impl MeshAsset {
                 stack.push((ch, w));
             }
         }
-        world
     }
 
-    /// Raw (un-normalised) posed triangles in Manifold Z-up space.
+    /// Raw (un-normalised) posed triangles in Manifold Z-up space (see
+    /// [`MeshAsset::evaluate_posed_into`] in `pose_eval`).
     fn evaluate_raw_tris(&self, clip: Option<usize>, time_secs: f32) -> Vec<GpuMeshTri> {
-        let world_mats = self.node_world_matrices(clip, time_secs);
-        let map_p = |p: [f32; 3]| -> [f32; 3] {
-            match self.coord_space {
-                CoordSpace::GltfYUp => [p[2], p[0], p[1]],
-                CoordSpace::ManifoldZUp => p,
-            }
-        };
-
-        let joint_mats = bounds::skin_joint_matrices(self.skin.as_ref(), &world_mats);
-
-        let pack_uv2_w = |n_enc: [u32; 3], t0: [f32; 4], t1: [f32; 4], t2: [f32; 4]| -> f32 {
-            let n0 = oct_decode_snorm16(n_enc[0]);
-            let n1 = oct_decode_snorm16(n_enc[1]);
-            let n2 = oct_decode_snorm16(n_enc[2]);
-            let valid = |n: [f32; 3], t: [f32; 4]| -> bool {
-                if !t.iter().all(|v| v.is_finite()) {
-                    return false;
-                }
-                let tv = [t[0], t[1], t[2]];
-                let nt = dot3(n, tv);
-                let ox = tv[0] - n[0] * nt;
-                let oy = tv[1] - n[1] * nt;
-                let oz = tv[2] - n[2] * nt;
-                (ox * ox + oy * oy + oz * oz) > 1.0e-12
-            };
-            if valid(n0, t0) && valid(n1, t1) && valid(n2, t2) {
-                let sign = if t0[3] + t1[3] + t2[3] >= 0.0 { 1.0_f32 } else { -1.0_f32 };
-                let packed = pack_tri_tangents(
-                    [n0, n1, n2],
-                    [[t0[0], t0[1], t0[2]], [t1[0], t1[1], t1[2]], [t2[0], t2[1], t2[2]]],
-                    sign,
-                );
-                f32::from_bits(packed)
-            } else {
-                0.0
-            }
-        };
-
-        let mut out = Vec::with_capacity(self.parts.iter().map(|p| p.tris.len()).sum());
-        for (part_idx, part) in self.parts.iter().enumerate() {
-            let has_tangents = !part.surface.tangents.is_empty() && part.surface.tangents.len() == part.vertices.len();
-            let part_skin = self.skin.as_ref().and_then(|s| s.parts.get(part_idx)).and_then(Option::as_ref);
-            if let Some(ps) = part_skin
-                && let Some(jm) = joint_mats.get(ps.skin)
-            {
-                let mut posed_pos: Vec<[f32; 3]> = Vec::with_capacity(part.vertices.len());
-                let mut posed_nrm: Vec<[f32; 3]> = Vec::with_capacity(part.vertices.len());
-                let mut posed_tan: Vec<[f32; 4]> =
-                    if has_tangents { Vec::with_capacity(part.vertices.len()) } else { Vec::new() };
-                for (vi, v) in part.vertices.iter().enumerate() {
-                    let m = bounds::blend_skin_matrix(jm, ps.joints[vi], ps.weights[vi]);
-                    let nmat = normal_matrix(&m);
-                    posed_pos.push(map_p(mat4_transform_point(&m, v.pos)));
-                    posed_nrm.push(map_p(mat3_mul_vec(&nmat, v.normal)));
-                    if has_tangents {
-                        let t = part.surface.tangents[vi];
-                        let td = map_p(mat4_transform_dir(&m, [t[0], t[1], t[2]]));
-                        posed_tan.push([td[0], td[1], td[2], t[3]]);
-                    }
-                }
-                for (tri_idx, st) in part.tris.iter().enumerate() {
-                    let [i0, i1, i2] = st.indices.map(|i| i as usize);
-                    let (Some(va), Some(vb), Some(vc)) =
-                        (part.vertices.get(i0), part.vertices.get(i1), part.vertices.get(i2))
-                    else {
-                        continue;
-                    };
-                    let p0 = posed_pos[i0];
-                    let p1 = posed_pos[i1];
-                    let p2 = posed_pos[i2];
-                    let e1 = sub3(p1, p0);
-                    let e2 = sub3(p2, p0);
-                    let face_n = normalize3(cross3(e1, e2));
-                    let vn = |n_raw: [f32; 3]| {
-                        if (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]) > 1e-12 {
-                            oct_encode_snorm16(normalize3(n_raw))
-                        } else {
-                            oct_encode_snorm16(face_n)
-                        }
-                    };
-                    let normals = [vn(posed_nrm[i0]), vn(posed_nrm[i1]), vn(posed_nrm[i2])];
-                    let uv2_w = if has_tangents {
-                        pack_uv2_w(normals, posed_tan[i0], posed_tan[i1], posed_tan[i2])
-                    } else {
-                        0.0
-                    };
-                    let tex_layer = self.absolute_layer(st.tex_layer);
-                    out.push(GpuMeshTri {
-                        v0: p0,
-                        tex_layer,
-                        e1,
-                        rgba: st.rgba,
-                        e2,
-                        rough_emit: st.rough_emit,
-                        normals,
-                        material: pack_tri_material(st.metallic, st.alpha_cutoff)
-                            | pack_material_bits(self, part_idx, tri_idx),
-                        uv01: [va.uv[0], va.uv[1], vb.uv[0], vb.uv[1]],
-                        uv2: [vc.uv[0], vc.uv[1], 0.0, uv2_w],
-                    });
-                }
-                continue;
-            }
-            let m = world_mats.get(part.node_idx).copied().unwrap_or(MAT4_IDENTITY);
-            let nmat = normal_matrix(&m);
-            // A node that mirrors (negative determinant: an odd number of negative scales) turns
-            // every triangle inside out, and the cofactor matrix then points normals inward.
-            // Reverse the winding and the normals (and the tangent handedness) so the surface
-            // still faces out, as glTF asks of a mirrored node.
-            let mirrored = mat4_linear_det(&m) < 0.0;
-            let n_sign = if mirrored { -1.0f32 } else { 1.0 };
-            let posed_tan: Vec<[f32; 4]> = if has_tangents {
-                part.surface
-                    .tangents
-                    .iter()
-                    .map(|t| {
-                        let td = map_p(mat4_transform_dir(&m, [t[0], t[1], t[2]]));
-                        [td[0], td[1], td[2], t[3] * n_sign]
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            for (tri_idx, st) in part.tris.iter().enumerate() {
-                let [i0, mut i1, mut i2] = st.indices.map(|i| i as usize);
-                if mirrored {
-                    std::mem::swap(&mut i1, &mut i2);
-                }
-                let (Some(va), Some(vb), Some(vc)) =
-                    (part.vertices.get(i0), part.vertices.get(i1), part.vertices.get(i2))
-                else {
-                    continue;
-                };
-                let p0 = map_p(mat4_transform_point(&m, va.pos));
-                let p1 = map_p(mat4_transform_point(&m, vb.pos));
-                let p2 = map_p(mat4_transform_point(&m, vc.pos));
-                let e1 = sub3(p1, p0);
-                let e2 = sub3(p2, p0);
-                let face_n = normalize3(cross3(e1, e2));
-                // Per-vertex normals; a vertex without one uses the face normal. Equal vertex
-                // normals (the usual case for procedural meshes) keep the triangle flat-shaded.
-                let vn = |v: &MeshVertex| {
-                    let n_raw = map_p(mat3_mul_vec(&nmat, v.normal)).map(|c| c * n_sign);
-                    if (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]) > 1e-12 {
-                        oct_encode_snorm16(normalize3(n_raw))
-                    } else {
-                        oct_encode_snorm16(face_n)
-                    }
-                };
-                let normals = [vn(va), vn(vb), vn(vc)];
-                let uv2_w =
-                    if has_tangents { pack_uv2_w(normals, posed_tan[i0], posed_tan[i1], posed_tan[i2]) } else { 0.0 };
-                let tex_layer = self.absolute_layer(st.tex_layer);
-                out.push(GpuMeshTri {
-                    v0: p0,
-                    tex_layer,
-                    e1,
-                    rgba: st.rgba,
-                    e2,
-                    rough_emit: st.rough_emit,
-                    normals,
-                    material: pack_tri_material(st.metallic, st.alpha_cutoff)
-                        | pack_material_bits(self, part_idx, tri_idx),
-                    uv01: [va.uv[0], va.uv[1], vb.uv[0], vb.uv[1]],
-                    uv2: [vc.uv[0], vc.uv[1], 0.0, uv2_w],
-                });
-            }
-        }
-        out
+        let mut tris = Vec::new();
+        self.evaluate_posed_into(clip, time_secs, false, &mut PoseScratch::default(), &mut tris);
+        tris
     }
 
     /// Binary glTF 2.0 (`.glb`) of this mesh; see [`crate::gltf_export::export_glb`].
@@ -1587,7 +1453,7 @@ fn clip_sample_times(clip: &AnimationClip) -> Vec<f32> {
 
 /// Cofactor (adjugate-transpose) 3x3 of the upper-left of `m`: transforms normals correctly
 /// under non-uniform scale.
-fn normal_matrix(m: &Mat4) -> [[f32; 3]; 3] {
+pub(crate) fn normal_matrix(m: &Mat4) -> [[f32; 3]; 3] {
     // a[r][c] = element at row r, column c.
     let a = |r: usize, c: usize| m[c][r];
     let mut out = [[0.0f32; 3]; 3];
@@ -1602,11 +1468,11 @@ fn normal_matrix(m: &Mat4) -> [[f32; 3]; 3] {
 }
 
 /// Determinant of the upper-left 3x3 of `m`: negative when `m` mirrors.
-fn mat4_linear_det(m: &Mat4) -> f32 {
+pub(crate) fn mat4_linear_det(m: &Mat4) -> f32 {
     dot3([m[0][0], m[0][1], m[0][2]], cross3([m[1][0], m[1][1], m[1][2]], [m[2][0], m[2][1], m[2][2]]))
 }
 
-fn mat3_mul_vec(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn mat3_mul_vec(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     [
         m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
         m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
@@ -1686,7 +1552,8 @@ fn sample_quat(times: &[f32], v: &[Quat], interp: Interpolation, t: f32) -> Quat
 /// UV conventions: box faces and quads map `0..1` across each face; cylinders, cones and frusta
 /// map `u` around the circumference (`i / sides`) and `v` up the side (`0` at the bottom), with
 /// caps mapped planar around `(0.5, 0.5)`; spheres map `u` around and `v` from the top pole (`0`)
-/// to the bottom pole (`1`); tori map `u` around the ring and `v` around the tube.
+/// to the bottom pole (`1`); tori map `u` around the ring and `v` around the tube; wires map `u`
+/// along the line and `v` around it.
 ///
 /// Everything is in the space of the builder's node (see [`MeshPart::node_idx`]). By default every
 /// triangle gets three vertices of its own and one normal (flat shading). For shared vertices and
@@ -1695,6 +1562,11 @@ fn sample_quat(times: &[f32], v: &[Quat], interp: Interpolation, t: f32) -> Quat
 /// [`PartBuilder::set_smooth`] (curved primitives) or [`PartBuilder::smooth_normals`] (everything
 /// added so far). [`PartBuilder::set_transform`] turns, moves or scales what is added next, and
 /// the `*_lean` primitives make the same shapes from fewer triangles.
+///
+/// The `rough` and `emit` arguments and [`PartBuilder::set_metallic`] are per-triangle values. If
+/// the finished part is later given a material that is in the material table
+/// ([`PartSurface::material`], see [`crate::MeshMaterial`]), physical shading takes roughness,
+/// metallic and emission from that material and ignores these.
 pub struct PartBuilder {
     node_idx: usize,
     vertices: Vec<MeshVertex>,
@@ -1706,6 +1578,8 @@ pub struct PartBuilder {
     xf: Option<part_ext::PartXf>,
     /// Smooth normals on curved primitives (`set_smooth`).
     smooth: bool,
+    double_sided: bool,
+    vertex_colors: bool,
 }
 
 mod part_ext;
@@ -1721,7 +1595,17 @@ impl PartBuilder {
             alpha_cutoff: 0.0,
             xf: None,
             smooth: false,
+            double_sided: false,
+            vertex_colors: false,
         }
+    }
+
+    /// Mark the whole part as a two-sided sheet ([`PartSurface::double_sided`]): for cloth, flags,
+    /// leaf cards and other surfaces made of single triangles seen from both sides. It does not
+    /// change how the triangles are drawn (both sides always are); it stops light probes near the
+    /// sheet from treating its back as the inside of a solid.
+    pub fn set_double_sided(&mut self, double_sided: bool) {
+        self.double_sided = double_sided;
     }
 
     /// Alpha-cutout threshold used by the triangles added from now on (`0` = opaque).
@@ -1742,7 +1626,8 @@ impl PartBuilder {
         self.tex_layer = crate::mesh_texture::shared_layer(registry_word);
     }
 
-    /// Metallic factor used by the triangles added from now on.
+    /// Metallic factor used by the triangles added from now on (ignored, like `rough` and `emit`,
+    /// when the part gets a material that is in the material table; see the type's documentation).
     pub fn set_metallic(&mut self, metallic: f32) {
         self.metallic = metallic.clamp(0.0, 1.0);
     }
@@ -1761,19 +1646,86 @@ impl PartBuilder {
         rough: f32,
         emit: f32,
     ) {
-        let (pts, uvs, [normal, ..]) = self.xf_corners(pts, uvs, [normal; 3]);
+        self.push_tri_full(pts, uvs, [normal; 3], [color; 3], color, rough, emit);
+    }
+
+    /// One triangle with its own normal and colour per vertex; `flat` is the triangle's
+    /// [`StaticTri::rgba`]. The current transform (`set_transform`) is applied.
+    #[allow(clippy::too_many_arguments)]
+    fn push_tri_full(
+        &mut self,
+        pts: [[f32; 3]; 3],
+        uvs: [[f32; 2]; 3],
+        normals: [[f32; 3]; 3],
+        colors: [[f32; 4]; 3],
+        flat: [f32; 4],
+        rough: f32,
+        emit: f32,
+    ) {
+        let colors = self.xf_colors(colors);
+        let (pts, uvs, normals) = self.xf_corners(pts, uvs, normals);
         let base = self.vertices.len() as u32;
         for i in 0..3 {
-            self.vertices.push(MeshVertex { pos: pts[i], normal, uv: uvs[i], color });
+            self.vertices.push(MeshVertex { pos: pts[i], normal: normals[i], uv: uvs[i], color: colors[i] });
         }
         self.tris.push(StaticTri {
             indices: [base, base + 1, base + 2],
             tex_layer: self.tex_layer,
-            rgba: pack_rgba_f32(color),
+            rgba: pack_rgba_f32(flat),
             rough_emit: pack_rough_emit(rough, emit),
             metallic: self.metallic,
             alpha_cutoff: self.alpha_cutoff,
         });
+    }
+
+    /// Triangle with a colour per corner (sRGB-encoded like every builder colour), interpolated
+    /// across the face: weathering gradients and smooth vertex shading without extra triangles or
+    /// a texture. The finished part gets [`PartSurface::vertex_colors`]; the triangle's flat colour
+    /// (used where one colour per triangle is wanted, and its alpha everywhere) is the mean of the
+    /// three. See [`PartSurface::vertex_colors`] for when a triangle falls back to the flat colour.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_tri_colors(
+        &mut self,
+        pts: [[f32; 3]; 3],
+        uvs: [[f32; 2]; 3],
+        normal: [f32; 3],
+        colors: [[f32; 4]; 3],
+        rough: f32,
+        emit: f32,
+    ) {
+        let flat = [0, 1, 2, 3].map(|k| (colors[0][k] + colors[1][k] + colors[2][k]) / 3.0);
+        self.vertex_colors = true;
+        self.push_tri_full(pts, uvs, [normal; 3], colors, flat, rough, emit);
+    }
+
+    /// Quad with a colour per corner, split into `(0,1,2)` and `(0,2,3)`; see
+    /// [`PartBuilder::add_tri_colors`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_quad_colors(
+        &mut self,
+        quad: [[f32; 3]; 4],
+        uvs: [[f32; 2]; 4],
+        normal: [f32; 3],
+        colors: [[f32; 4]; 4],
+        rough: f32,
+        emit: f32,
+    ) {
+        self.add_tri_colors(
+            [quad[0], quad[1], quad[2]],
+            [uvs[0], uvs[1], uvs[2]],
+            normal,
+            [colors[0], colors[1], colors[2]],
+            rough,
+            emit,
+        );
+        self.add_tri_colors(
+            [quad[0], quad[2], quad[3]],
+            [uvs[0], uvs[2], uvs[3]],
+            normal,
+            [colors[0], colors[2], colors[3]],
+            rough,
+            emit,
+        );
     }
 
     /// Quad with explicit per-corner UVs, split into `(0,1,2)` and `(0,2,3)`.
@@ -2099,8 +2051,173 @@ impl PartBuilder {
         }
     }
 
+    /// A wire, rope or string: a tube of `radius` along the polyline `points`, with 4 sides
+    /// ([`PartBuilder::add_wire_sides`] chooses the count). Returns the number of triangles added.
+    pub fn add_wire(&mut self, points: &[[f32; 3]], radius: f32, color: [f32; 4], rough: f32, emit: f32) -> usize {
+        self.add_wire_sides(points, radius, 4, color, rough, emit)
+    }
+
+    /// A tube of `radius` and `sides` sides (clamped to `3..=32`) along the polyline `points`: one
+    /// ring per point, mitred at the bends (the mitre is limited to 4 radii at a sharp turn), closed
+    /// with a flat cap at each end, smooth-shaded around the tube. `u` runs `0..1` along the line by
+    /// length and `v` around it. Points with a non-finite coordinate and points closer than `1e-6`
+    /// to the one before are skipped; fewer than two points left, or a radius that is not a positive
+    /// number, adds nothing. Returns the number of triangles added:
+    /// `2 * sides * segments + 2 * sides`.
+    ///
+    /// Geometry thinner than about one traced pixel is hit by some camera rays and missed by
+    /// others, so it breaks into dots; keep a wire's radius at or above half of
+    /// `manifold_render::pixel_footprint` at the distance it is seen from.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_wire_sides(
+        &mut self,
+        points: &[[f32; 3]],
+        radius: f32,
+        sides: usize,
+        color: [f32; 4],
+        rough: f32,
+        emit: f32,
+    ) -> usize {
+        if !(radius.is_finite() && radius > 0.0) {
+            return 0;
+        }
+        let mut pts: Vec<[f32; 3]> = Vec::with_capacity(points.len());
+        for p in points {
+            if !p.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            if let Some(last) = pts.last() {
+                let d = sub3(*p, *last);
+                if dot3(d, d) < 1.0e-12 {
+                    continue;
+                }
+            }
+            pts.push(*p);
+        }
+        if pts.len() < 2 {
+            return 0;
+        }
+        let n = sides.clamp(3, 32);
+        let before = self.tris.len();
+        let segs: Vec<[f32; 3]> = pts.windows(2).map(|w| normalize3(sub3(w[1], w[0]))).collect();
+        let lens: Vec<f32> = pts
+            .windows(2)
+            .map(|w| {
+                let d = sub3(w[1], w[0]);
+                dot3(d, d).sqrt()
+            })
+            .collect();
+        let total: f32 = lens.iter().sum();
+
+        // A frame (a, b) across the first segment, carried along the line by projecting it onto
+        // the plane across each next segment, so the tube does not twist.
+        let perp = |d: [f32; 3], hint: [f32; 3]| -> [f32; 3] {
+            let h = sub3(hint, [d[0] * dot3(hint, d), d[1] * dot3(hint, d), d[2] * dot3(hint, d)]);
+            if dot3(h, h) > 1.0e-8 {
+                return normalize3(h);
+            }
+            let axis = if d[0].abs() <= d[1].abs() && d[0].abs() <= d[2].abs() {
+                [1.0, 0.0, 0.0]
+            } else if d[1].abs() <= d[2].abs() {
+                [0.0, 1.0, 0.0]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            normalize3(cross3(d, axis))
+        };
+        let mut a = perp(segs[0], [0.0; 3]);
+        let mut rings: Vec<Vec<([f32; 3], [f32; 3])>> = Vec::with_capacity(pts.len());
+        for (i, p) in pts.iter().enumerate() {
+            // The segment whose frame makes this ring, and the plane the ring lies in (across the
+            // line at an end, the bisector of the two segments at a bend).
+            let d = segs[i.min(segs.len() - 1)];
+            if i > 0 {
+                a = perp(d, a);
+            }
+            let b = cross3(d, a);
+            let plane = if i == 0 || i == segs.len() {
+                d
+            } else {
+                let s = [segs[i - 1][0] + d[0], segs[i - 1][1] + d[1], segs[i - 1][2] + d[2]];
+                if dot3(s, s) > 1.0e-8 { normalize3(s) } else { d }
+            };
+            let along = dot3(d, plane).max(0.25);
+            let ring = (0..n)
+                .map(|j| {
+                    let (s, c) = (j as f32 / n as f32 * TAU).sin_cos();
+                    let o = [0, 1, 2].map(|k| (a[k] * c + b[k] * s) * radius);
+                    // Slide the point along the segment onto the ring's plane (the mitre).
+                    let slide = dot3(o, plane) / along;
+                    let m = [0, 1, 2].map(|k| o[k] - d[k] * slide);
+                    ([p[0] + m[0], p[1] + m[1], p[2] + m[2]], normalize3(m))
+                })
+                .collect();
+            rings.push(ring);
+        }
+
+        let mut run = 0.0f32;
+        for i in 0..segs.len() {
+            let (u0, u1) = (run / total, (run + lens[i]) / total);
+            run += lens[i];
+            for j in 0..n {
+                let k = (j + 1) % n;
+                let (v0, v1) = (j as f32 / n as f32, (j + 1) as f32 / n as f32);
+                let (p00, n00) = rings[i][j];
+                let (p01, n01) = rings[i][k];
+                let (p10, n10) = rings[i + 1][j];
+                let (p11, n11) = rings[i + 1][k];
+                self.push_tri_full(
+                    [p00, p01, p11],
+                    [[u0, v0], [u0, v1], [u1, v1]],
+                    [n00, n01, n11],
+                    [color; 3],
+                    color,
+                    rough,
+                    emit,
+                );
+                self.push_tri_full(
+                    [p00, p11, p10],
+                    [[u0, v0], [u1, v1], [u1, v0]],
+                    [n00, n11, n10],
+                    [color; 3],
+                    color,
+                    rough,
+                    emit,
+                );
+            }
+        }
+        let last = pts.len() - 1;
+        let back = [-segs[0][0], -segs[0][1], -segs[0][2]];
+        for j in 0..n {
+            let k = (j + 1) % n;
+            let uv = |j: usize| {
+                let (s, c) = (j as f32 / n as f32 * TAU).sin_cos();
+                [0.5 + 0.5 * c, 0.5 + 0.5 * s]
+            };
+            self.push_tri([pts[0], rings[0][k].0, rings[0][j].0], [[0.5, 0.5], uv(k), uv(j)], back, color, rough, emit);
+            self.push_tri(
+                [pts[last], rings[last][j].0, rings[last][k].0],
+                [[0.5, 0.5], uv(j), uv(k)],
+                segs[last - 1],
+                color,
+                rough,
+                emit,
+            );
+        }
+        self.tris.len() - before
+    }
+
     pub fn finish(self) -> MeshPart {
-        MeshPart { node_idx: self.node_idx, vertices: self.vertices, tris: self.tris, surface: PartSurface::default() }
+        MeshPart {
+            node_idx: self.node_idx,
+            vertices: self.vertices,
+            tris: self.tris,
+            surface: PartSurface {
+                double_sided: self.double_sided,
+                vertex_colors: self.vertex_colors,
+                ..PartSurface::default()
+            },
+        }
     }
 }
 

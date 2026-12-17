@@ -23,23 +23,32 @@
 
 pub mod atlas;
 pub mod bvh;
+pub mod bvh_clip;
+pub mod bvh_ordered;
 pub mod catalog_io;
 pub mod forge;
 mod frame_cache;
 pub mod gltf_export;
 pub mod gltf_import;
 pub mod gltf_mesh;
+pub mod inst_tint;
+pub mod line;
 pub mod materials;
 pub mod materials_ext;
 pub mod math;
 pub mod mesh_catalog;
 pub mod mesh_catalog_ext;
 pub mod mesh_catalog_mega;
+pub mod mesh_handle;
+pub mod mesh_lod;
 pub mod mesh_material;
 mod mesh_material_slots;
 pub mod mesh_texture;
 pub mod opacity_micromap;
+pub mod override_cache;
 pub mod pbr_set;
+mod pose_eval;
+mod pose_pool;
 pub mod realism_kit;
 mod recipe_anim;
 mod recipe_check;
@@ -47,7 +56,9 @@ pub mod starter;
 pub mod starter_ext;
 pub mod starter_mega;
 pub mod tangents;
+pub mod texture_pools;
 pub mod tri_material_bits;
+pub mod vertex_color;
 mod vertex_colour_bake;
 
 pub use atlas::{
@@ -67,13 +78,14 @@ pub use bvh::{
 };
 pub use bvh::{
     EMISSIVE_MESH_THRESHOLD_NITS, EmissiveLightShape, EmissiveMeshLight, INST_CUTOUT_LEVEL_MASK,
-    INST_CUTOUT_LEVEL_SHIFT, INST_FLAG_NO_SECONDARY, INST_FLAG_NO_SHADOW, INST_FLAG_SAMPLED_EMITTER,
-    INST_FLAG_SHADOW_ONLY, INST_FLAG_VIEWMODEL, MESH_TILT_EPSILON, MeshTilt, TRI_FLAG_HASHED_ALPHA,
-    TRI_FLAG_TRANSMISSIVE, TRI_MATERIAL_MASK, TRI_MATERIAL_SHIFT, VIEW_MODEL_REACH, cpu_ray_view_model,
-    extract_emissive_lights_for_frame, footprint_radius_tilted, invert_c2l, make_gpu_mesh_inst_tilted, mesh_axes,
-    place_bvh_instance_in_world_tilted, place_view_model_instance,
+    INST_CUTOUT_LEVEL_SHIFT, INST_FLAG_CLIPPED_BVH, INST_FLAG_NO_PRIMARY, INST_FLAG_NO_SECONDARY, INST_FLAG_NO_SHADOW,
+    INST_FLAG_ORDERED_BVH, INST_FLAG_SAMPLED_EMITTER, INST_FLAG_SHADOW_ONLY, INST_FLAG_VIEWMODEL, MESH_TILT_EPSILON,
+    MeshTilt, TRI_FLAG_DOUBLE_SIDED, TRI_FLAG_HASHED_ALPHA, TRI_FLAG_NO_SECONDARY, TRI_FLAG_NO_SHADOW,
+    TRI_FLAG_TRANSMISSIVE, TRI_FLAG_VERTEX_COLOR, TRI_MATERIAL_MASK, TRI_MATERIAL_SHIFT, VIEW_MODEL_REACH,
+    cpu_ray_view_model, extract_emissive_lights_for_frame, footprint_radius_tilted, invert_c2l,
+    make_gpu_mesh_inst_tilted, mesh_axes, place_bvh_instance_in_world_tilted, place_view_model_instance,
 };
-pub use bvh::{MAX_INSTANCE_COPY_STEPS, instance_unfold_limits};
+pub use bvh::{MAX_INSTANCE_COPY_STEPS, instance_unfold_limits, tri_passes_filter};
 pub use bvh::{cpu_ray_mesh_in_cell_layers, cpu_ray_view_model_layers, tri_alpha_layers, tri_alpha_layers_stored};
 pub use forge::{
     BuiltinKind, ForgeBuildSummary, ForgedPbrOutput, MaterialRecipe, MeshNodeRecipe, MeshPartRecipe, MeshRecipe,
@@ -105,17 +117,22 @@ pub use gltf_mesh::{
 };
 pub use gltf_mesh::{MAX_SKIN_INFLUENCES, MeshSkin, PartSkin, PartSurface, Skin};
 pub use gltf_mesh::{MeshBounds, MeshBuilder};
+pub use inst_tint::{pack_inst_tint, unpack_inst_tint};
+pub use line::{LINE_DEFAULT_MAX_WIDTH, LINE_PROXY_FIT, LineBuilder, LineSegment, TRI_FLAG_LINE, line_segment};
 pub use materials::{
     MaterialAssetDef, PbrTextureMaps, bake_material_swatch_rgba, bake_pbr_texture_maps, builtin_material_defs,
     cell_proc_metallic_wgsl, materials_wgsl,
 };
+pub use mesh_handle::MeshHandle;
+pub use mesh_lod::{MAX_MESH_LODS, MeshLod};
 pub use mesh_material::{
     GpuMeshMaterial, MESH_MAT_ALPHA_CUTOFF_SHIFT, MESH_MAT_AUTHORED, MESH_MAT_DOUBLE_SIDED, MESH_MAT_GRAIN_OFF,
-    MESH_MAT_GRAIN_ON, MESH_MAT_NORMAL_GREEN_DOWN, MESH_MAT_SAMPLED_EMITTER, MESH_MAT_SUBSURFACE_SHIFT, MESH_MAT_THIN,
-    MESH_MAT_TRANSLUCENCY_SHIFT, MESH_MAT_TRANSLUCENT_FOLIAGE, MESH_MAT_TRANSMISSION_SHIFT, MESH_MAT_TRANSMISSIVE,
-    MESH_MATERIAL_COUNT, MeshMaterial, NO_MESH_MATERIAL,
+    MESH_MAT_GRAIN_ON, MESH_MAT_NO_LIGHT, MESH_MAT_NORMAL_GREEN_DOWN, MESH_MAT_SAMPLED_EMITTER,
+    MESH_MAT_SUBSURFACE_SHIFT, MESH_MAT_THIN, MESH_MAT_TRANSLUCENCY_SHIFT, MESH_MAT_TRANSLUCENT_FOLIAGE,
+    MESH_MAT_TRANSMISSION_SHIFT, MESH_MAT_TRANSMISSIVE, MESH_MATERIAL_COUNT, MeshMaterial, NO_MESH_MATERIAL,
 };
 pub use mesh_material::{GrainMode, MeshNormalConvention, SubsurfaceClass};
+pub use mesh_material::{SUBSURFACE_WRAP_MARBLE, SUBSURFACE_WRAP_SKIN, SUBSURFACE_WRAP_WAX};
 pub use mesh_texture::{
     COVERAGE_REFERENCE_CUTOFF, LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_CLASS_MASK, MESH_TEX_HUGE_BITS,
     MESH_TEX_INDEX_MASK, MESH_TEX_LARGE_BIT, MeshLayerKind, is_large_layer, layer_mip_chain, mip_chain,
@@ -127,7 +144,9 @@ pub use mesh_texture::{
 };
 pub use mesh_texture::{MESH_TEX_SHARED_BIT, is_shared_layer, shared_layer, shared_layer_index};
 pub use opacity_micromap::pack_opacity_micromap;
+pub use override_cache::OverrideCache;
 pub use pbr_set::{HeightMap, PbrSet, decode_image_rgba8, decode_png_gray16, load_image_rgba8};
+pub use pose_pool::{POSE_KEEP_BUILDS, POSE_MIN_TRIS_PER_THREAD};
 pub use starter::LARGE_MESH_TEXTURE_LAYERS;
 pub use starter::{
     AssetManifest, AssetRegistry, BASELINE_TEXTURE_LAYERS, BakedAssetSummary, CustomSlotMeta, EnvironmentPreset,
@@ -137,6 +156,7 @@ pub use starter::{
     starter_medieval_sanctum_blueprint, starter_non_euclidean_blueprint, starter_scifi_reactor_blueprint,
 };
 pub use starter::{DEFAULT_TEXTURE_BUDGET, HUGE_MESH_TEXTURE_LAYERS, MAX_CLASS_ARRAY_BYTES};
+pub use starter::{MAX_OVERRIDE_SCROLL, checked_anti_tiling, checked_macro_hue, checked_scroll};
 pub use starter::{MeshMaterialKeys, apply_material_keys};
 pub use starter::{NormalConvention, SurfaceLayout, checked_macro_strength, checked_slot_scale, scale_seam_warning};
 pub use starter_ext::{
@@ -152,7 +172,11 @@ pub use tangents::{
     encode_tangent_angle, generate_part_tangents, generate_tangents, pack_tri_tangents, tangent_basis,
     unpack_tri_tangents,
 };
+pub use texture_pools::{TextureClassUsage, TextureOverflow, TexturePoolUsage};
 pub use tri_material_bits::pack_material_bits;
+pub use vertex_color::{
+    VERTEX_COLOR_BITS, VERTEX_COLOR_MAX, pack_vertex_colors, unpack_vertex_colors, vertex_color_eligible,
+};
 
 #[cfg(test)]
 mod tests {

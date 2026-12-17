@@ -7,8 +7,8 @@ use manifold_assets::math::{MAT4_IDENTITY, pack_rgba_f32, pack_rough_emit, quat_
 use manifold_assets::{
     AnimChannel, AnimationClip, AssetRegistry, CACHE_KEEP_BUILDS, ChannelValues, CoordSpace, MAX_SKIN_INFLUENCES,
     MeshAsset, MeshGpuFrame, MeshImportOptions, MeshNode, MeshSkin, NO_MESH_TEX, POSE_PARALLEL_MIN_TRIS, PartBuilder,
-    PartSkin, Skin, TOPOLOGY_MAX_AGE_BUILDS, append_bvh_to_frame, build_bvh, load_gltf_bytes_with_options,
-    starter::MeshPlacement,
+    PartSkin, REFIT_MAX_AREA_GROWTH, Skin, TOPOLOGY_MAX_AGE_BUILDS, append_bvh_to_frame, build_bvh,
+    load_gltf_bytes_with_options, refit_bvh_from, starter::MeshPlacement,
 };
 use manifold_core::WorldBuilder;
 use manifold_core::rng::Rng;
@@ -554,8 +554,10 @@ fn first_job_of_a_clip_adopts() {
     assert_eq!(s1.poses_rebuilt, 1);
     assert_eq!(s1.poses_refit, 1);
 
-    // Build 2: both refit the topology adopted in build 1.
-    let _f2 = reg.build_gpu_frame(&world, &placements);
+    // Build 2 (later in the clip, so neither pose is taken from the pose cache): both refit the
+    // topology adopted in build 1.
+    let later = placements.clone().map(|p| MeshPlacement { anim_time: p.anim_time + 0.01, ..p });
+    let _f2 = reg.build_gpu_frame(&world, &later);
     let s2 = reg.frame_build_stats();
     assert_eq!(s2.poses, 2);
     assert_eq!(s2.poses_rebuilt, 0);
@@ -596,16 +598,22 @@ fn unused_topologies_expire() {
 }
 
 #[test]
-fn rigid_animation_is_unchanged() {
+fn rigid_animation_is_refit_like_skinned() {
     let world = open_grid_world(2, 2);
     let rigid = two_clip_rigid("rigid");
     let query = [(0usize, 0.1f32), (1, 0.35), (0, 0.7), (1, 0.9)];
 
-    // Build expected frame tail by appending build_bvh(&posed_triangles(c, t)) in placement order.
+    // Build the expected frame tail in placement order: the first pose of each clip is built with
+    // the SAH (and becomes the clip's topology for later builds), the others refit the rest BVH.
     let mut expected = MeshGpuFrame::new();
     let mut expected_slices = Vec::with_capacity(query.len());
-    for &(clip, t) in &query {
-        let bvh = build_bvh(&rigid.posed_triangles(clip, t));
+    for (i, &(clip, t)) in query.iter().enumerate() {
+        let posed = rigid.posed_triangles(clip, t);
+        let bvh = if query[..i].iter().any(|&(c, _)| c == clip) {
+            refit_bvh_from(&rigid.rest_bvh, &posed, REFIT_MAX_AREA_GROWTH).expect("a slide keeps the root area")
+        } else {
+            build_bvh(&posed)
+        };
         let first_tri = expected.tri_count() as u32;
         let tri_count = bvh.tris.len() as u32;
         let (root, node_count) = append_bvh_to_frame(&mut expected, &bvh);
@@ -633,9 +641,9 @@ fn rigid_animation_is_unchanged() {
         let frame = reg.build_gpu_frame_with_clips(&world, &placements, &clips);
         let stats = reg.frame_build_stats();
         assert_eq!(stats.poses, query.len());
-        assert_eq!(stats.poses_rigid, query.len());
-        assert_eq!(stats.poses_refit, 0);
-        assert_eq!(stats.poses_rebuilt, 0);
+        assert_eq!(stats.poses_rigid, 0);
+        assert_eq!(stats.poses_refit, 2);
+        assert_eq!(stats.poses_rebuilt, 2);
         assert_eq!(frame.nodes, expected.nodes);
         assert_eq!(frame.tris, expected.tris);
 

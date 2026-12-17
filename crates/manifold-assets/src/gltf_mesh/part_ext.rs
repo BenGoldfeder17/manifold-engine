@@ -144,6 +144,14 @@ impl PartBuilder {
         }
     }
 
+    /// One triangle's corner colours in the order [`PartBuilder::xf_corners`] puts its corners.
+    pub(super) fn xf_colors(&self, colors: [[f32; 4]; 3]) -> [[f32; 4]; 3] {
+        match &self.xf {
+            Some(x) if x.flip => [colors[0], colors[2], colors[1]],
+            _ => colors,
+        }
+    }
+
     // ------------------------------------------------------------------
     // Indexed vertices and per-vertex normals
     // ------------------------------------------------------------------

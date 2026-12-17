@@ -40,6 +40,7 @@ fn mapped_256_mesh(id: &str) -> MeshAsset {
         normal_layer: 1,
         orm_layer: 2,
         emissive_layer: 3,
+        metallic: 1.0,
         ..MeshMaterial::default()
     };
     MeshAsset::finish_full_with_options(
@@ -117,6 +118,7 @@ fn demoted_layers_keep_their_kind_and_their_materials_follow() {
         base_layer: MESH_TEX_LARGE_BIT,
         normal_layer: MESH_TEX_LARGE_BIT | 1,
         orm_layer: MESH_TEX_LARGE_BIT | 2,
+        metallic: 1.0,
         ..MeshMaterial::default()
     };
     let mesh = MeshAsset::finish_full_with_options(

@@ -30,7 +30,9 @@ use crate::gltf_mesh::{
     AnimChannel, AnimationClip, ChannelValues, CoordSpace, MeshAsset, MeshImportOptions, MeshNode, PartBuilder,
 };
 use crate::materials::{MaterialAssetDef, builtin_material_defs};
-use crate::math::{QUAT_IDENTITY, mat4_from_trs, mat4_mul, normalize3, quat_from_axis_angle, quat_mul};
+use crate::math::{
+    QUAT_IDENTITY, mat4_from_trs, mat4_mul, mat4_transform_point, normalize3, quat_from_axis_angle, quat_mul,
+};
 pub use crate::recipe_anim::{MESH_INTERPOLATIONS, MeshClipRecipe, MeshTrackRecipe};
 use crate::starter::{
     AssetManifest, AudioManifestEntry, EnvironmentManifestEntry, EnvironmentPreset, LevelManifestEntry,
@@ -497,6 +499,8 @@ pub const MESH_SHAPES: &[&str] = &[
     "capsule",
     "beam",
     "pipe",
+    "wire",
+    "line",
 ];
 
 /// One node (joint) of a mesh recipe: a rest transform relative to its parent, and optionally a
@@ -600,7 +604,7 @@ fn default_custom_cat() -> String {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MeshPartRecipe {
-    /// Primitive shape: `"box"`, `"cylinder"`, `"cone"`, `"frustum"`, `"sphere"`, `"torus"`, `"crystal"`, `"pyramid"`, `"capsule"`.
+    /// Primitive shape: `"box"`, `"cylinder"`, `"cone"`, `"frustum"`, `"sphere"`, `"torus"`, `"crystal"`, `"pyramid"`, `"capsule"`, `"wire"`, `"line"`.
     #[serde(default = "default_shape_box")]
     pub shape: String,
     #[serde(default = "default_root_node")]
@@ -670,8 +674,9 @@ pub struct MeshPartRecipe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation_quat: Option<[f32; 4]>,
     /// The point the rotation turns about, in the node's space. Default: `pos` (the bottom
-    /// centre, the centre of a sphere or torus, a capsule's start point), or the centre of a box
-    /// given by `min`/`max` or `pos` + `pos2`. Used only with a rotation.
+    /// centre, the centre of a sphere or torus, a capsule's start point), the first point of a
+    /// wire or line, or the centre of a box given by `min`/`max` or `pos` + `pos2`. Used only with
+    /// a rotation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pivot: Option<[f32; 3]>,
     #[serde(default = "default_part_color")]
@@ -687,11 +692,24 @@ pub struct MeshPartRecipe {
     /// resampled to `256x256` and multiplied by `color`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture: Option<String>,
+    /// The polyline of a `"wire"` (a tube of `radius` through these points, see
+    /// [`PartBuilder::add_wire_sides`]; `sides` defaults to 4) or a `"line"` (a line of true
+    /// `radius` drawn at least a pixel wide, see [`crate::line::LineBuilder`]). When empty, it runs
+    /// from `pos` to `pos2`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<[f32; 3]>,
+    /// The part is a two-sided sheet (cloth, a flag, a leaf card): see
+    /// [`crate::PartSurface::double_sided`]. Parts of one node with and without the key become
+    /// separate mesh parts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub double_sided: bool,
 }
 
 impl Default for MeshPartRecipe {
     /// A part with the TOML defaults: a box on `root` at the origin with the default colour
-    /// (`#cbd5e1`) and roughness (0.45), no rotation, caps on, flat shading.
+    /// (`#cbd5e1`) and roughness (0.45), no rotation, caps on, flat shading, one-sided. Start
+    /// from it (`MeshPartRecipe { shape: "wire".into(), ..Default::default() }`) so later fields
+    /// do not break the build.
     fn default() -> Self {
         Self {
             shape: default_shape_box(),
@@ -718,6 +736,8 @@ impl Default for MeshPartRecipe {
             metallic: 0.0,
             emissive: 0.0,
             texture: None,
+            points: Vec::new(),
+            double_sided: false,
         }
     }
 }
@@ -978,8 +998,12 @@ impl MeshRecipe {
             .collect();
 
         let mut builders: Vec<PartBuilder> = (0..nodes.len()).map(PartBuilder::new).collect();
-        // Nodes with a smooth part: their vertices are shared before the part is finished.
+        // Builders with a smooth part: their vertices are shared before the part is finished.
         let mut weld = vec![false; nodes.len()];
+        let mut sheet_builders: Vec<Option<PartBuilder>> = (0..nodes.len()).map(|_| None).collect();
+        let mut sheet_weld = vec![false; nodes.len()];
+        // Lines of a node are a mesh part of their own (`PartSurface::line`).
+        let mut line_builders: Vec<Option<crate::line::LineBuilder>> = (0..nodes.len()).map(|_| None).collect();
         let mut textures: Vec<Vec<u8>> = Vec::new();
         let mut large_textures: Vec<Vec<u8>> = Vec::new();
         let mut huge_textures: Vec<Vec<u8>> = Vec::new();
@@ -1035,13 +1059,26 @@ impl MeshRecipe {
                     }
                 }
             };
-            let pb = &mut builders[node_idx];
+            // Two-sided parts of a node get a builder (a mesh part) of their own: the flag is per part.
+            let pb = if part.double_sided {
+                sheet_builders[node_idx].get_or_insert_with(|| {
+                    let mut pb = PartBuilder::new(node_idx);
+                    pb.set_double_sided(true);
+                    pb
+                })
+            } else {
+                &mut builders[node_idx]
+            };
             pb.set_texture(layer);
             pb.set_metallic(part.metallic);
             let sides = |default: usize| part.sides.unwrap_or(default).clamp(3, 256);
             let caps = part.caps.unwrap_or(true);
             pb.set_smooth(part.smooth);
-            weld[node_idx] |= part.smooth;
+            if part.double_sided {
+                sheet_weld[node_idx] |= part.smooth;
+            } else {
+                weld[node_idx] |= part.smooth;
+            }
             // A turn of nothing leaves the part exactly as it is without the key.
             let turn = crate::recipe_anim::recipe_rotation(part.rotation, part.rotation_quat, &format!("part #{pi}"))?
                 .filter(|q| q[0] != 0.0 || q[1] != 0.0 || q[2] != 0.0);
@@ -1254,6 +1291,52 @@ impl MeshRecipe {
                         );
                     }
                 }
+                "wire" => {
+                    let r = part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.01 });
+                    let line: Vec<[f32; 3]> = if part.points.is_empty() {
+                        let p0 = part.pos;
+                        vec![p0, part.pos2.unwrap_or([p0[0], p0[1], p0[2] + part.height.unwrap_or(0.45)])]
+                    } else {
+                        part.points.clone()
+                    };
+                    orient(pb, line[0], None);
+                    if pb.add_wire_sides(&line, r, part.sides.unwrap_or(4), color, rough, emit) == 0 {
+                        return Err(format!(
+                            "part #{pi}: a wire needs at least two distinct finite points and a positive radius"
+                        ));
+                    }
+                }
+                "line" => {
+                    if part.texture.is_some() {
+                        return Err(format!("part #{pi}: a line carries no texture"));
+                    }
+                    let r = part.radius.unwrap_or(0.002);
+                    let points: Vec<[f32; 3]> = if part.points.is_empty() {
+                        let p0 = part.pos;
+                        vec![p0, part.pos2.unwrap_or([p0[0], p0[1], p0[2] + part.height.unwrap_or(0.45)])]
+                    } else {
+                        part.points.clone()
+                    };
+                    // A line builder has no transform: the part's rotation turns its points.
+                    let points: Vec<[f32; 3]> = match turn {
+                        Some(q) => {
+                            let p = part.pivot.unwrap_or(points[0]);
+                            let m = mat4_mul(
+                                &mat4_from_trs(p, q, [1.0; 3]),
+                                &mat4_from_trs([-p[0], -p[1], -p[2]], QUAT_IDENTITY, [1.0; 3]),
+                            );
+                            points.iter().map(|&x| mat4_transform_point(&m, x)).collect()
+                        }
+                        None => points,
+                    };
+                    let lb = line_builders[node_idx].get_or_insert_with(|| crate::line::LineBuilder::new(node_idx));
+                    lb.set_metallic(part.metallic);
+                    if lb.add_line(&points, r, color, rough, emit) == 0 {
+                        return Err(format!(
+                            "part #{pi}: a line needs at least two distinct finite points and a positive radius"
+                        ));
+                    }
+                }
                 _ => {
                     // "capsule" | "beam" | "pipe"
                     let r = part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.05 });
@@ -1274,15 +1357,19 @@ impl MeshRecipe {
             pb.set_smooth(false);
         }
 
+        let finish = |(mut pb, weld): (PartBuilder, bool)| {
+            if weld {
+                pb.weld_vertices();
+            }
+            pb.finish()
+        };
+        let sheets = sheet_builders.into_iter().zip(sheet_weld).filter_map(|(pb, weld)| pb.map(|pb| (pb, weld)));
         let parts = builders
             .into_iter()
             .zip(weld)
-            .map(|(mut pb, weld)| {
-                if weld {
-                    pb.weld_vertices();
-                }
-                pb.finish()
-            })
+            .chain(sheets)
+            .map(finish)
+            .chain(line_builders.into_iter().flatten().map(crate::line::LineBuilder::finish))
             .filter(|p| !p.tris.is_empty())
             .collect::<Vec<_>>();
         if parts.is_empty() {
@@ -2383,6 +2470,8 @@ pub struct MaterialImport {
     pub world_uv: bool,
     /// Two-octave slow albedo/roughness variation in `0..=1` (world-UV slots only).
     pub macro_strength: f32,
+    /// `true` to blend three projections on steep floors and ceilings (needs `world_uv`).
+    pub triplanar: bool,
     /// Replace existing `textures/custom/<slot>_*` files.
     pub force: bool,
 }
@@ -2488,6 +2577,9 @@ pub fn import_material_maps(assets_dir: &Path, req: &MaterialImport) -> Result<M
     }
     let scale = crate::starter::checked_slot_scale(req.scale, req.world_uv)?;
     let macro_strength = crate::starter::checked_macro_strength(req.macro_strength)?;
+    if req.triplanar && !req.world_uv {
+        return Err("triplanar needs world_uv (pass --world-uv)".into());
+    }
 
     let custom_dir = assets_dir.join("textures/custom");
     let dst_albedo = custom_dir.join(format!("{slug}_albedo.png"));
@@ -2666,6 +2758,7 @@ pub fn import_material_maps(assets_dir: &Path, req: &MaterialImport) -> Result<M
     meta.image_upright = req.image_upright;
     meta.world_uv = req.world_uv;
     meta.macro_strength = macro_strength;
+    meta.triplanar = req.triplanar;
     let meta_toml = toml::to_string_pretty(&meta).map_err(|e| e.to_string())?;
 
     // 5. Stage all four files in `custom_dir`, then rename into place once every write succeeds.
@@ -4445,6 +4538,7 @@ pub fn create_level_asset(
             flicker: 0.0,
             spot_dir: [0.0; 3],
             spot_cos: 0.0,
+            ..BlueprintLightDef::default()
         }],
         triggers: vec![],
         doors: vec![],
@@ -4697,6 +4791,7 @@ pub fn studio_preview_blueprint(mesh_id: Option<&str>, material_slug: Option<&st
                 flicker: 0.0,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "rim_cyan".into(),
@@ -4710,6 +4805,7 @@ pub fn studio_preview_blueprint(mesh_id: Option<&str>, material_slug: Option<&st
                 flicker: 0.0,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
         ],
         triggers: vec![],
@@ -4744,7 +4840,7 @@ anim_duration = 3.0
 anim_amplitude = 0.08
 
 [[parts]]
-shape = "frustum"      # box | cylinder | cone | frustum | sphere | torus | crystal | pyramid | capsule
+shape = "frustum"      # box | cylinder | cone | frustum | sphere | torus | crystal | pyramid | capsule | wire | line
 node = "root"          # part coordinates are relative to their node, not to the model
 pos = [0.0, 0.0, 0.0]
 radius = 0.24
@@ -4789,6 +4885,14 @@ color = "steel"
 # caps = false (no end caps on a cylinder or frustum, no base on a cone or pyramid),
 # smooth = true (smooth shading of curved sides), minor_sides (torus tube),
 # axis = "x" | "y" | "z" (cylinders).
+# double_sided = true      # per part: a two-sided sheet (cloth, flag, leaf card), so light probes
+#                          # beside it do not take its back for the inside of a solid.
+# shape = "wire": a tube of `radius` (default 0.01) through `points = [[x, y, z], ...]` (or from
+# `pos` to `pos2`), `sides` around (default 4). Keep wires at least about a pixel thick where they
+# are seen (see "Thin geometry" in AGENTS.md); thinner ones break into dots.
+# shape = "line": a line of true `radius` (default 0.002) through `points` (or `pos` to `pos2`),
+# drawn at least one traced pixel wide and as faint as its real coverage, so it never breaks into
+# dots (wires, strings, stitching). No texture; the .glb gets a plain tube of the true radius.
 
 # Named, keyframed clips, played by name (`anim_clip` of actors and NPCs, `AvatarClips`). A value
 # replaces the node's rest value while the clip plays; relative = true makes values offsets from
@@ -4948,6 +5052,10 @@ fn upsert_mesh_in_manifest_with_group(
     entry.set_import_options(&asset.import);
     if let Some(slot) = m.meshes.iter_mut().find(|e| e.id == entry.id) {
         entry.materials = std::mem::take(&mut slot.materials);
+        entry.lods = std::mem::take(&mut slot.lods);
+        entry.shadow_proxy = std::mem::take(&mut slot.shadow_proxy);
+        entry.secondary_proxy = std::mem::take(&mut slot.secondary_proxy);
+        entry.ordered_bvh = slot.ordered_bvh.take();
         if entry.source.is_none() {
             entry.source = std::mem::take(&mut slot.source);
         }

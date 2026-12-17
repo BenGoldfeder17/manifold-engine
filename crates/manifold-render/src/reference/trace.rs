@@ -11,8 +11,9 @@ use super::scene::{REF_LIGHT_UNFOLD_MAX_CELLS, RefScene, RefTextures};
 use super::textures;
 use manifold_assets::math::{oct_decode_snorm16, sub3, unpack_rgba8};
 use manifold_assets::{
-    BVH_SENTINEL, GpuMeshInst, GpuMeshTri, INST_FLAG_NO_SECONDARY, INST_FLAG_NO_SHADOW, INST_FLAG_SHADOW_ONLY,
-    INST_FLAG_VIEWMODEL, MAX_LEAF_TRIS, VIEW_MODEL_REACH,
+    BVH_SENTINEL, GpuMeshInst, GpuMeshTri, INST_FLAG_NO_PRIMARY, INST_FLAG_NO_SECONDARY, INST_FLAG_NO_SHADOW,
+    INST_FLAG_SHADOW_ONLY, INST_FLAG_VIEWMODEL, MAX_LEAF_TRIS, TRI_FLAG_NO_SECONDARY, TRI_FLAG_NO_SHADOW,
+    VIEW_MODEL_REACH,
 };
 use manifold_core::consts::{EPS, mat};
 use manifold_core::gpu::{GpuCell, LightBake, pack_cell};
@@ -112,7 +113,9 @@ impl<'a> Prepared<'a> {
         let blended_cells = (0..n_cells)
             .map(|id| {
                 let c = scene.world.cell(id as CellId);
-                c.floor_blend.filter(|b| b.check().is_ok()).map(|_| pack_cell(scene.world, &empty_bake, id as CellId))
+                let blended = c.floor_blend.is_some_and(|b| b.check().is_ok());
+                let splatted = c.floor_splat.is_some_and(|s| s.check().is_ok());
+                (blended || splatted).then(|| pack_cell(scene.world, &empty_bake, id as CellId))
             })
             .collect();
 
@@ -170,9 +173,19 @@ fn inst_passes_kind(inst: &GpuMeshInst, kind: RayKind) -> bool {
         return false;
     }
     match kind {
-        RayKind::Camera | RayKind::CameraAov => flags & INST_FLAG_SHADOW_ONLY == 0,
+        RayKind::Camera | RayKind::CameraAov => flags & (INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_PRIMARY) == 0,
         RayKind::Secondary => flags & (INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY) == 0,
         RayKind::Shadow => flags & INST_FLAG_NO_SHADOW == 0,
+    }
+}
+
+/// `GpuMeshTri::material` bits a ray of `kind` passes through (per-material ray masks).
+#[inline]
+fn tri_reject_bits(kind: RayKind) -> u32 {
+    match kind {
+        RayKind::Camera | RayKind::CameraAov => 0,
+        RayKind::Secondary => TRI_FLAG_NO_SECONDARY,
+        RayKind::Shadow => TRI_FLAG_NO_SHADOW,
     }
 }
 
@@ -293,6 +306,7 @@ fn trace_meshes_in_cell(
     ray_o: [f32; 3],
     ray_d: [f32; 3],
     t_max: f32,
+    tri_reject: u32,
     keep: impl Fn(&GpuMeshInst) -> bool,
 ) -> Option<MeshCellHit> {
     let meshes = p.scene.meshes?;
@@ -306,7 +320,7 @@ fn trace_meshes_in_cell(
 
     for &inst_idx in run {
         let inst = &meshes.instances[inst_idx as usize];
-        if !keep(inst) {
+        if !keep(inst) || !manifold_assets::inst_tint::inst_is_solid(inst) {
             continue;
         }
         if !ray_aabb_intersects(ray_o, ray_d, inst.cell_aabb_min, inst.cell_aabb_max, best_t) {
@@ -331,7 +345,7 @@ fn trace_meshes_in_cell(
             ])
         };
 
-        let mut node_idx = inst.bvh_root;
+        let mut node_idx = manifold_assets::bvh_ordered::ordered_bvh_entry(inst, ld);
         while node_idx != BVH_SENTINEL && (node_idx as usize) < meshes.node_count() {
             let Some(node) = meshes.node(node_idx) else {
                 break;
@@ -351,9 +365,36 @@ fn trace_meshes_in_cell(
                 let Some(tri) = meshes.tri(tri_idx) else {
                     continue;
                 };
-                let Some((t_hit, u, v)) = ray_tri_hit_uv(lo, ld, tri.v0, tri.e1, tri.e2, best_t) else {
+                let Some((t_face, u, v)) = ray_tri_hit_uv(lo, ld, tri.v0, tri.e1, tri.e2, best_t) else {
                     continue;
                 };
+                if tri.material & tri_reject != 0 {
+                    continue;
+                }
+                // A line triangle stands for its segment's capsule at the true radius
+                // (`manifold_assets::line`); the hit is on the capsule, its normal points away from
+                // the segment.
+                if let Some(seg) = manifold_assets::line::line_segment(tri) {
+                    let Some((t_hit, n_local)) =
+                        manifold_assets::line::ray_line_hit(&seg, seg.radius, lo, ld, t_face, 1.0e-5, best_t)
+                    else {
+                        continue;
+                    };
+                    best_t = t_hit;
+                    let n = to_cell(n_local);
+                    let ng = if dot3(n, ray_d) < 0.0 { n } else { [-n[0], -n[1], -n[2]] };
+                    best = Some(MeshCellHit {
+                        t: t_hit,
+                        inst: inst_idx,
+                        tri: tri_idx,
+                        bary: [u, v],
+                        ng,
+                        ns: ng,
+                        entering: true,
+                    });
+                    continue;
+                }
+                let t_hit = t_face;
                 let cutoff = tri.alpha_cutoff();
                 if cutoff > 0.0 && alpha_at(tri, &p.scene.textures, u, v) < cutoff {
                     continue;
@@ -397,7 +438,7 @@ fn trace_visible_lights_in_cell(
 
 /// View-model primary-ray test in the camera cell within [`VIEW_MODEL_REACH`].
 pub(crate) fn trace_view_model(p: &Prepared<'_>, cell: CellId, o: [f32; 3], d: [f32; 3]) -> Option<TraceHit> {
-    let m = trace_meshes_in_cell(p, cell, o, d, VIEW_MODEL_REACH, |inst| inst.meta[2] & INST_FLAG_VIEWMODEL != 0)?;
+    let m = trace_meshes_in_cell(p, cell, o, d, VIEW_MODEL_REACH, 0, |inst| inst.meta[2] & INST_FLAG_VIEWMODEL != 0)?;
     Some(TraceHit {
         kind: HitKind::Mesh { inst: m.inst, tri: m.tri, bary: m.bary },
         cell,
@@ -465,7 +506,8 @@ pub(crate) fn trace(
         let surface_t = (in_cell.surf != Surf::Miss).then_some(in_cell.t);
         let limit = surface_t.unwrap_or(t_exit).min(remaining.max(0.0));
 
-        let mesh_hit = trace_meshes_in_cell(p, cell, o, d, limit, |inst| inst_passes_kind(inst, kind));
+        let mesh_hit =
+            trace_meshes_in_cell(p, cell, o, d, limit, tri_reject_bits(kind), |inst| inst_passes_kind(inst, kind));
         let light_limit = mesh_hit.as_ref().map_or(limit, |m| m.t);
         if matches!(kind, RayKind::Camera | RayKind::Secondary)
             && let Some((lt, light, front, image_centre)) = trace_visible_lights_in_cell(p, cell, o, d, light_limit)

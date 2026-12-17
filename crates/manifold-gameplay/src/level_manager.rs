@@ -647,6 +647,7 @@ impl LevelManager {
             self.sync_progress_from_session();
         }
         let mut session = GameSession::new(world, self.assets.clone(), profile);
+        session.carry_render_state(&self.session);
         carry_local_players(&self.session, &mut session);
         session.hud.level = (idx + 1) as u32;
         session.has_level_manager = true;
@@ -721,6 +722,7 @@ impl LevelManager {
         let desc = self.current_level().clone();
         let (world, profile) = desc.source.compile()?;
         let mut session = GameSession::new(world, self.assets.clone(), profile);
+        session.carry_render_state(&self.session);
         session.hud.level = (self.current_index + 1) as u32;
         session.has_level_manager = true;
         session.seed_progress(&self.progress.collected_items, &self.progress.completed_quests);
@@ -812,6 +814,7 @@ impl LevelManager {
             let desc = self.current_level().clone();
             let (world, profile) = desc.source.compile()?;
             let mut session = GameSession::new(world, self.assets.clone(), profile);
+            session.carry_render_state(&self.session);
             carry_local_players(&self.session, &mut session);
             session.hud.level = (self.current_index + 1) as u32;
             session.has_level_manager = true;

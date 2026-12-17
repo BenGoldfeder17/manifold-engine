@@ -25,7 +25,8 @@ struct EnvUniforms {
   // x = atlas width in cells; y = cells with probes; z = first slice cell; w = bit 0 folded.
   probe_grid: vec4<u32>,
   // x = sky model (0 gradient, 1 physical, 2 map); y = bit 0 physical, bit 1 raw, bit 2 sky on;
-  // z = bit 0 physical far-field active; w reserved.
+  // z = bit 0 physical far-field active; w = physical ray features: bit 0 reflection rays,
+  // bit 1 near-field GI rays, bit 2 sky reflection without a ray.
   flags: vec4<u32>,
   // rgb = ground albedo below the horizon; w = env map decode factor (cd/m2 per stored texel unit).
   ground: vec4<f32>,

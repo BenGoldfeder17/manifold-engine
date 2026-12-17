@@ -283,6 +283,7 @@ struct Cell {
   lights: array<vec4<f32>, 4>,
   light_src: vec4<u32>,
   floor_blend: vec4<u32>,
+  water: vec4<u32>,
 }
 
 struct Sprite {
@@ -315,7 +316,9 @@ fn sprite_tint(s: Sprite) -> vec3<f32> {
   return vec3<f32>(f32((s.ids.z >> 8u) & 0xFFu), f32((s.ids.z >> 16u) & 0xFFu), f32(s.ids.z >> 24u)) / 255.0;
 }
 fn plane_at(pl: vec4<f32>, p: vec2<f32>) -> f32 { return pl.x + pl.y * (p.x - 0.5) + pl.z * (p.y - 0.5); }
-fn cell_floor_blend_on(c: Cell) -> bool { return (c.floor_blend.x & 0x100u) != 0u; }
+// A floor splat (bit 9, `FloorSplat`) uses the same words in another layout: no line blend then.
+fn cell_floor_splat_on(c: Cell) -> bool { return (c.floor_blend.x & 0x200u) != 0u; }
+fn cell_floor_blend_on(c: Cell) -> bool { return (c.floor_blend.x & 0x300u) == 0x100u; }
 fn cell_floor_blend_mat(c: Cell) -> u32 { return c.floor_blend.x & 0xFFu; }
 // Blend weight of the second floor material at cell-local p: 0 = floor_mat, 1 = blend mat.
 fn cell_floor_blend_t(c: Cell, p: vec2<f32>) -> f32 {
@@ -326,10 +329,18 @@ fn cell_floor_blend_t(c: Cell, p: vec2<f32>) -> f32 {
   // smoothstep is undefined for a zero-width band: take the hard side there (d > 0, as below).
   return select(select(0.0, 1.0, d > 0.0), smoothstep(-0.5 * w, 0.5 * w, d), w > 0.0);
 }
-// Floor material at p without blending (secondary rays): the side t > 0.5 is on.
+// Floor material at p of a cell without a splat (the side of its blend line p is on); the
+// renderer's floor_mat_at also covers splats.
 fn cell_floor_mat_at(c: Cell, p: vec2<f32>) -> u32 {
   return select(cell_floor_mat(c), cell_floor_blend_mat(c), cell_floor_blend_t(c, p) > 0.5);
 }
+// Water surface of a cell (`WaterSurface`): plane (z, gx, gy) as f32 bits in xyz, look in w.
+fn cell_water_on(c: Cell) -> bool { return (c.water.w & 0x100u) != 0u; }
+fn cell_water_plane(c: Cell) -> vec4<f32> { return vec4<f32>(bitcast<vec3<f32>>(c.water.xyz), 0.0); }
+fn cell_water_mat(c: Cell) -> u32 { return c.water.w & 0xFFu; }
+// Path length under the surface (cells) after which 63 % of what lies below is hidden.
+fn cell_water_clarity(c: Cell) -> f32 { return f32((c.water.w >> 16u) & 0xFFu) / 32.0; }
+fn cell_water_ripple(c: Cell) -> f32 { return f32(c.water.w >> 24u) / 255.0; }
 fn cell_uv_origin(c: Cell) -> vec2<f32> { return vec2<f32>(f32(c.floor_blend.w & 0xFFu), f32((c.floor_blend.w >> 8u) & 0xFFu)); }
 // Bits 0-1 quarter turns counter-clockwise, bit 2 mirror (x mirrored before turning).
 fn cell_uv_code(c: Cell) -> u32 { return (c.floor_blend.w >> 16u) & 7u; }

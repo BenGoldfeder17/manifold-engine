@@ -158,12 +158,11 @@ pub(crate) struct Bloom {
     phys_pipes: Option<PhysicalBloomPipelines>,
     chain: Option<PhysicalBloomChain>,
     ran_physical: bool,
-    warned_stylised: bool,
 }
 
 impl Bloom {
     pub(crate) fn new_legacy(pipe: wgpu::RenderPipeline) -> Self {
-        Self { pipe, phys_pipes: None, chain: None, ran_physical: false, warned_stylised: false }
+        Self { pipe, phys_pipes: None, chain: None, ran_physical: false }
     }
 
     /// The one decision used by both the post-uniform statement and the bloom hook.
@@ -175,19 +174,14 @@ impl Bloom {
         let physical = ctx.shading == ShadingModel::Physical;
         let debug_view = ctx.config.debug_view;
         let post = ctx.env.post_tracker.post();
-        if let Some(p) = post {
-            if p.bloom_mode == BloomMode::Physical && !physical && !self.warned_stylised {
-                self.warned_stylised = true;
-                eprintln!(
-                    "manifold-render: warning: BloomMode::Physical needs physical shading; using Legacy (warned once)"
-                );
-            }
-            if self.will_run_physical(p, physical, debug_view)
-                && self.encode_physical(ctx.device, ctx.encoder, inputs.hdr, ctx.output_size)
-            {
-                self.ran_physical = true;
-                return;
-            }
+        // `BloomMode::Physical` in a stylised frame uses the legacy bloom, silently: a game that
+        // supports both shading models keeps one post state.
+        if let Some(p) = post
+            && self.will_run_physical(p, physical, debug_view)
+            && self.encode_physical(ctx.device, ctx.encoder, inputs.hdr, ctx.output_size)
+        {
+            self.ran_physical = true;
+            return;
         }
         self.ran_physical = false;
         let bloom_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {

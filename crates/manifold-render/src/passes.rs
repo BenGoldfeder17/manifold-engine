@@ -225,6 +225,8 @@ impl Renderer {
                 time_mark(&mut ctx, PassId::Probe, PassSpan::First);
             }
             self.probes.encode(&mut ctx, &shared);
+            // Timed with the probes (`PassId::Probe`): both are physical-only side walks.
+            self.fog_shafts.encode(&mut ctx, &shared);
             if ctx.shading == ShadingModel::Physical {
                 time_mark(&mut ctx, PassId::Probe, PassSpan::Last);
             }
@@ -367,6 +369,9 @@ impl Renderer {
     ) -> (u32, bool) {
         let has_view_model =
             sort_instances_by_cell_with_order(&frame.instances, &mut self.mesh_insts_sorted, &mut self.mesh_inst_order);
+        // Per-cell instance BVHs: reorders the instances of crowded cells into leaf order, so it
+        // runs before anything below records positions in the sorted list.
+        self.cell_runs.build_tlas(&mut self.mesh_insts_sorted, &mut self.mesh_inst_order);
         let targets = self.targets.as_ref().expect("targets allocated before upload_frame_instances");
         let inst_ctx = InstanceCtx {
             camera: scene.camera,
@@ -484,7 +489,19 @@ impl Renderer {
         } else {
             &[]
         };
-        let dropped = if emissive_slice.is_empty() {
+        let stylised_convert = shading != ShadingModel::Physical
+            && scene.dynamic_lights.iter().any(|dl| dl.units != crate::LightUnits::Stylised);
+        let dropped = if stylised_convert {
+            // Stylised shading reads every light on the stylised scale: convert physical ones.
+            self.merged_dyn_lights.clear();
+            self.merged_dyn_lights.extend(scene.dynamic_lights.iter().map(crate::stylised_dynamic_light));
+            pack_dynamic_lights(
+                scene.world,
+                Some(scene.camera.cell),
+                &self.merged_dyn_lights,
+                &mut self.dyn_lights_scratch,
+            )
+        } else if emissive_slice.is_empty() {
             pack_dynamic_lights(
                 scene.world,
                 Some(scene.camera.cell),
@@ -586,6 +603,11 @@ impl Renderer {
                 0,
             ],
             view_player: [scene.view_player as u32, 0, 0, 0],
+            flash_color_cd: {
+                let fin = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+                let c = scene.flashlight.color;
+                [fin(c[0]), fin(c[1]), fin(c[2]), fin(scene.flashlight.candela)]
+            },
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
@@ -862,6 +884,10 @@ impl Renderer {
                         wgpu::BindGroupEntry {
                             binding: 13,
                             resource: wgpu::BindingResource::Sampler(self.environment.sampler()),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 14,
+                            resource: wgpu::BindingResource::TextureView(self.fog_shafts.resolve_view()),
                         },
                     ],
                 });
