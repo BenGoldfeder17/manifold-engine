@@ -202,7 +202,7 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
           continue;
         }
         r_cell = hit.cell;
-        r_o = hit.pos + hit.n * 0.005;
+        r_o = wedge_ray_base(hit.cell, hit.surf, hit.pos) + hit.n * 0.005;
         r_d = s_h;
         r_tmax = select(96.0, env.ranges.z, (env.ranges.z > 0.0));
         r_t = 0.0;
@@ -234,7 +234,7 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
           job = PROBE_JOB_DONE;
           continue;
         }
-        let l_origin = hit.pos + n_f * 0.004;
+        let l_origin = wedge_ray_base(hit.cell, hit.surf, hit.pos) + n_f * 0.004;
         let lv = lsamp.pos - l_origin;
         let ld = length(lv);
         if (ld < 1.0e-3) {

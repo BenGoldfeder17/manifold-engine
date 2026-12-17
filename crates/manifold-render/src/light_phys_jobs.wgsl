@@ -772,8 +772,11 @@ fn phys_start_slot_sun(
     if (is_a) { (*pp).slot_a.sun_vis = 0.0; } else { (*pp).slot_b.sun_vis = 0.0; }
     return false;
   }
-  let spos = select(slot_pos((*pp).slot_b), slot_pos((*pp).slot_a), is_a);
   let scell = select(slot_cell((*pp).slot_b), slot_cell((*pp).slot_a), is_a);
+  // The slot hit's surface (`packed_meta` bits 16-19): a twist-wedge floor hit's sun ray starts
+  // on the floor plane (`wedge_ray_base`).
+  let ssurf = (select((*pp).slot_b.packed_meta, (*pp).slot_a.packed_meta, is_a) >> 16u) & 0xFu;
+  let spos = wedge_ray_base(scell, ssurf, select(slot_pos((*pp).slot_b), slot_pos((*pp).slot_a), is_a));
   if (is_a) { (*pp).slot_a.sun_vis = -1.0; } else { (*pp).slot_b.sun_vis = -1.0; }
   phys_reset_shadow(pp);
   pp_set_job(pp, jid);
@@ -847,7 +850,8 @@ fn phys_start_job(
     }
 
     if (!loaded_geom) {
-      h_pos = textureLoad(t_g_pos_t, ip, 0).xyz;
+      // Secondary rays of a twist-wedge floor hit start on the floor plane (`wedge_ray_base`).
+      h_pos = wedge_ray_base(h_cell, textureLoad(t_g_ids, ip, 0).y & 0xFu, textureLoad(t_g_pos_t, ip, 0).xyz);
       h_geom_n = decode_oct_normal(textureLoad(t_g_norm_mot, ip, 0).xy);
       loaded_geom = true;
     }
@@ -1185,7 +1189,7 @@ fn phys_resolve_step(
           if (u32(uvm2.z) == MAT_MIRROR) {
             pp_set_ray_count(pp, bounces + 1u);
             pp_set_ray_tp(pp, pp_ray_tp(pp) * vec3<f32>(0.93, 0.95, 0.97));
-            *r_o = sec_pos + step.n * 0.005;
+            *r_o = wedge_ray_base(r_cell, step.surf, sec_pos) + step.n * 0.005;
             *r_d = reflect(*r_d, step.n);
             *r_t = sec_t;
             *r_crossed = false;

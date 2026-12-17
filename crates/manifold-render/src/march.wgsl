@@ -583,6 +583,18 @@ fn entry_floor_continues(b_id: u32, b: Cell, e2: u32) -> bool {
   return abs(edge_floor_z(b, e2) + b.e_dz[e2] - edge_floor_z(a, e)) <= FLOOR_CONTINUES_MAX_STEP;
 }
 
+// Where secondary rays (shadow, reflection, GI) leave a hit on `surf` at `p` in cell `cell_idx`,
+// before the offset along the normal. A floor hit on a twist wedge lies on the entry edge up to
+// TWIST_RISER_MAX below the cell's floor plane; a ray started there could leave the cell still
+// under the floor and stop on the next wedge or riser, so it starts on the plane instead. Other
+// hits are unchanged. Twin of `manifold_core::march::secondary_ray_base`.
+fn wedge_ray_base(cell_idx: u32, surf: u32, p: vec3<f32>) -> vec3<f32> {
+  if (surf != SURF_FLOOR || cell_idx >= arrayLength(&cells)) {
+    return p;
+  }
+  return vec3<f32>(p.xy, max(p.z, plane_at(cells[cell_idx].floor, p.xy)));
+}
+
 fn march_cell_step(
   cell_idx: u32,
   o: vec3<f32>,

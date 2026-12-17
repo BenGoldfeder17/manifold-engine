@@ -30,7 +30,7 @@ use manifold_assets::{
     NO_MESH_TEX, TRI_MATERIAL_MASK, TRI_MATERIAL_SHIFT,
 };
 use manifold_core::gpu::unpack_floor_blend_t;
-use manifold_core::march::Surf;
+use manifold_core::march::{Surf, secondary_ray_base};
 use manifold_core::rng::Rng;
 use manifold_core::topo::{EDGE_T, Xf, edge_coords, locate};
 use manifold_core::world::{Cell, CellId};
@@ -973,7 +973,7 @@ pub(crate) fn trace_sample(
         let kind = if is_camera_ray { RayKind::Camera } else { RayKind::Secondary };
 
         stats.rays += 1;
-        let hit = trace(p, cell, o, d, chart, t_max, kind, cfg.max_portal_steps);
+        let mut hit = trace(p, cell, o, d, chart, t_max, kind, cfg.max_portal_steps);
         accum_seg_dist += hit.t;
 
         if let Some(sigma) = medium_sigma {
@@ -1088,6 +1088,10 @@ pub(crate) fn trace_sample(
                 break;
             }
             HitKind::Cell { .. } | HitKind::Mesh { .. } => {}
+        }
+        // Rays leaving a twist-wedge floor hit start on the floor plane, as on the GPU.
+        if let HitKind::Cell { surf, .. } = hit.kind {
+            hit.pos = secondary_ray_base(scene.world.cell(hit.cell), surf, hit.pos);
         }
 
         let v = [-hit.dir[0], -hit.dir[1], -hit.dir[2]];

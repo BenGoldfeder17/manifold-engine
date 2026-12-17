@@ -73,6 +73,22 @@ pub fn entry_below_floor(world: &World, cell: CellId, e2: u8, gap: f32) -> (Surf
     }
 }
 
+/// The point secondary rays (sun and light shadow rays, reflections, bounce light) leave from for
+/// a hit on `surf` at `pos` in `cell`'s chart, before the usual offset along the normal. A
+/// [`Surf::Floor`] hit on a twist wedge ([`entry_below_floor`]) lies on the entry edge, up to
+/// [`TWIST_RISER_MAX`] below the cell's floor plane; a ray started there and heading into the cell
+/// can leave it still under the floor and stop on the next wedge or riser, so the floor would
+/// shadow itself in specks along the wedges under a low sun. Such a hit is lifted onto the floor
+/// plane it is drawn as. Every other hit, a floor hit on its plane included, is returned unchanged.
+/// The GPU light passes do the same (`wedge_ray_base` in `march.wgsl`), as does the reference
+/// path tracer.
+pub fn secondary_ray_base(cell: &Cell, surf: Surf, pos: [f32; 3]) -> [f32; 3] {
+    if surf != Surf::Floor {
+        return pos;
+    }
+    [pos[0], pos[1], pos[2].max(cell.floor.at(pos[0], pos[1]))]
+}
+
 /// Trace a unit-length ray `(o, d)` starting in `cell` for up to `t_max` distance and `max_steps` portals.
 pub fn march(world: &World, cell: CellId, o: [f32; 3], d: [f32; 3], t_max: f32, max_steps: u32) -> Hit {
     march_impl(world, cell, o, d, t_max, max_steps, RunOut::Plain)
