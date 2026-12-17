@@ -347,9 +347,10 @@ count of cell crossings. The range assumes the default rolloff (0.35) and a cata
 and `play_sound_event_at` derives it from its `gain` argument alone: a palette sound with
 `rolloff = 0.1` or a larger catalog gain is still audible past it and would be cut short (the
 palette's own `max_distance` is not consulted), so play such a sound with
-`play_sfx_at_range(cell, pos, slug, gain, max_dist)` and the range you want. A sound registered
-from code with its own gain or rolloff (`register_sound_with`, under *Sounds made in code*) needs
-no explicit range: the session uses its options. Built-in cues
+`play_sfx_at_range(cell, pos, slug, gain, max_dist)` or `play_sound_event_at_range(cell, pos,
+name, gain, max_dist)` and the range you want. A sound registered from code with its own gain or
+rolloff (`register_sound_with`, under *Sounds made in code*) and played by its slug needs no
+explicit range: the session uses its options. Built-in cues
 (footsteps, alerts, impacts), emitters and zone / proximity bindings keep their reach of
 10 portal steps. Where portals make a place appear more than once, the sound is heard from the
 appearance reached first through nearer squares, which can be farther than the nearest
@@ -468,10 +469,14 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
   resulting rate within `0.75..=1.35`. The rolloff is used by every positional play of the sound
   (`play_sfx_at`, `play_sound_event_at`, `AudioCenter::play_sfx` with a distance, palette entries
   that name the clip and set no `rolloff` of their own) and by emitters of it; rolloff 0 does not
-  fade with distance. The session's hearing range follows the options too: a sound registered
-  with rolloff 0.1 at gain 1 is heard about 50 cells away instead of 27
-  (`session.sound_hearing_range(slug, gain)`; `manifold_audio::audible_distance_with(gain,
-  rolloff)` is the formula, still capped at `MAX_SFX_RANGE`). Out-of-range options (a negative,
+  fade with distance. The session's hearing range follows the options when the sound is played
+  by its slug: a sound registered with rolloff 0.1 at gain 1 is heard about 50 cells away instead
+  of 27 (`session.sound_hearing_range(slug, gain)`; `manifold_audio::audible_distance_with(gain,
+  rolloff)` is the formula, still capped at `MAX_SFX_RANGE`). The session does not read the
+  palette, so a palette event of another name that picks the sound is still heard only within
+  the default range for its gain (while the mixer attenuates it with the sound's rolloff) and is
+  cut early: play such an event with `session.play_sound_event_at_range(cell, pos, name, gain,
+  audible_distance_with(gain, 0.1))`. Out-of-range options (a negative,
   NaN or infinite gain or rolloff, a variance outside `0..=0.9`) refuse the sound, naming the
   option. `AudioCenter::register_sound_with(slug, clip, &options) -> Result<u16, String>` is the
   same on the Audio Center (it does not add the reason to `runtime_warnings()`), and

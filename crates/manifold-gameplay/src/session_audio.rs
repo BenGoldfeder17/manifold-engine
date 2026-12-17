@@ -287,6 +287,11 @@ impl GameSession {
     /// [`crate::MAX_SFX_RANGE`]): `manifold_audio::audible_distance(gain)` for a sound this
     /// session did not register, and for one it did, the distance at which its entry gain and
     /// rolloff ([`SoundOptions`]) make it inaudible.
+    ///
+    /// `name` is looked up among the registered slugs only: the session does not read the
+    /// palette, so a palette event of another name gets the default range even when its entry
+    /// picks a clip registered with a smaller rolloff (which the mixer then uses). Give such an
+    /// event its range with [`GameSession::play_sound_event_at_range`].
     pub fn sound_hearing_range(&self, name: &str, gain: f32) -> f32 {
         let range = match self.audio.registration(name) {
             Some(r) => manifold_audio::audible_distance_with(gain * r.options.gain, r.options.effective_rolloff()),
@@ -400,10 +405,30 @@ impl GameSession {
     /// camera, else the player) through portals. Heard as far as it is audible, as for
     /// [`GameSession::play_sfx_at`]: within `manifold_audio::audible_distance(gain)` cells, at
     /// most [`crate::MAX_SFX_RANGE`], in straight-line distance (for a sound registered with its
-    /// own gain or rolloff, as far as those carry it: [`GameSession::sound_hearing_range`]).
-    /// Returns false (and queues nothing) when the listener cannot hear the spot.
+    /// own gain or rolloff and played by its slug, as far as those carry it:
+    /// [`GameSession::sound_hearing_range`]; a palette event that picks such a sound needs
+    /// [`GameSession::play_sound_event_at_range`]). Returns false (and queues nothing) when the
+    /// listener cannot hear the spot.
     pub fn play_sound_event_at(&mut self, cell: CellId, pos: [f32; 3], name: &str, gain: f32) -> bool {
         self.play_sound_event_at_pitched(cell, pos, name, gain, 1.0)
+    }
+
+    /// [`GameSession::play_sound_event_at`] with an explicit hearing range: queued only when the
+    /// listener is within `max_dist` cells of the spot (as [`GameSession::play_sfx_at_range`]).
+    /// Use it for a palette event whose sounds carry farther than its name's range says: a
+    /// palette `rolloff` below 0.35, a larger entry gain, or a clip registered with a smaller
+    /// rolloff ([`SoundOptions::with_rolloff`]), for example
+    /// `manifold_audio::audible_distance_with(gain, 0.1)`. A non-finite or negative `max_dist`
+    /// queues nothing. Returns whether it was queued.
+    pub fn play_sound_event_at_range(
+        &mut self,
+        cell: CellId,
+        pos: [f32; 3],
+        name: &str,
+        gain: f32,
+        max_dist: f32,
+    ) -> bool {
+        self.queue_sound_event_at(cell, pos, name, gain, 1.0, max_dist)
     }
 
     /// [`GameSession::play_sound_event_at`] at playback rate `pitch` (as for
@@ -416,11 +441,24 @@ impl GameSession {
         gain: f32,
         pitch: f32,
     ) -> bool {
+        let range = self.sound_hearing_range(name, gain);
+        self.queue_sound_event_at(cell, pos, name, gain, pitch, range)
+    }
+
+    /// Queue sound `name` at `pos` in `cell` when the listener is within `range` cells of it.
+    fn queue_sound_event_at(
+        &mut self,
+        cell: CellId,
+        pos: [f32; 3],
+        name: &str,
+        gain: f32,
+        pitch: f32,
+        range: f32,
+    ) -> bool {
         if (cell as usize) >= self.world.len() {
             return false;
         }
         let at = SoundAt { kind: SoundKind::ImpactKnock, cell, pos: [pos[0], pos[1]], gain };
-        let range = self.sound_hearing_range(name, gain);
         let Some(cue) = manifold_core::view::hear_within(&self.world, &self.listener_pose(), &at, range) else {
             return false;
         };
@@ -498,9 +536,11 @@ impl GameSession {
     /// [`GameSession::register_sound`] with options (`manifold_audio::SoundOptions`): the
     /// entry's gain (multiplied with the gain of every play), a random pitch variation per
     /// one-shot play, and the distance rolloff of positional plays, which
-    /// [`GameSession::play_sfx_at`], [`GameSession::play_sound_event_at`] and emitters of this
-    /// sound then use for their hearing range and attenuation
-    /// ([`GameSession::sound_hearing_range`]).
+    /// [`GameSession::play_sfx_at`] and [`GameSession::play_sound_event_at`] given this slug, and
+    /// emitters of this sound, then use for their hearing range and attenuation
+    /// ([`GameSession::sound_hearing_range`]; a palette event of another name that picks this
+    /// sound is attenuated with its rolloff but heard within the default range unless played
+    /// with [`GameSession::play_sound_event_at_range`]).
     ///
     /// Returns `Err` with the reason when the sound is refused (what `register_sound` refuses,
     /// or an option out of range); the same text goes to `setup_warnings`. On `Ok` the sound is
