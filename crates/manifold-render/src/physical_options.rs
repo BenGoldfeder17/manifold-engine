@@ -32,10 +32,12 @@ pub struct PhysicalOptions {
     /// turns them on at `Low`; nothing turns them on at `Off`.
     pub near_field_gi: Option<bool>,
     /// Sky reflection for pixels that get no traced reflection ray (`Low`, or `reflections` off):
-    /// smooth surfaces in a cell with a sky ceiling reflect the prefiltered sky map instead of
-    /// only the blurred probe. It costs no ray, so it cannot see what stands between the surface
-    /// and the sky (a tree over water still reflects sky). `None` (default) and `Some(true)` are
-    /// on; `Some(false)` is the probe-only look. No effect at `Off`.
+    /// smooth surfaces in a cell open to the sky (a sky ceiling, or `flag::OPEN_BOUNDARY`)
+    /// reflect the prefiltered sky map instead of only the blurred probe, and glass there
+    /// reflects it weighted by its Fresnel term (glass has no probe reflection, so under a roof
+    /// it still reflects nothing without rays). It costs no ray, so it cannot see what stands
+    /// between the surface and the sky (a tree over water still reflects sky). `None` (default)
+    /// and `Some(true)` are on; `Some(false)` is the probe-only look. No effect at `Off`.
     pub sky_reflection: Option<bool>,
     /// Most cells whose light probes are traced in one frame (16 probes of 8 rays each per cell).
     /// Default 640, the most is 1024; four fifths go to the cells nearest the camera, the rest

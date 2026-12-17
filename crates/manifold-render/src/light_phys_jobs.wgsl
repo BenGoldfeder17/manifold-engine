@@ -800,15 +800,16 @@ fn phys_near_gi_on() -> bool {
 }
 
 // Weight (0..1) of the sky map in the specular of a pixel that traced no reflection ray: 0 unless
-// the switch is on (`env.flags.w` bit 2), the sky is on and `cell` has a sky lid; it fades out as
-// the mirror direction `r_root` (root frame) drops to the horizon, as `rough` approaches the
-// roughness where reflections stop, and where the light probe sees less than the sky in that
-// direction (`probe_lum` against the diffuse sky level, so cover the probes know about darkens it).
+// the switch is on (`env.flags.w` bit 2), the sky is on and `cell` is open to the sky (a sky lid
+// or `FLAG_OPEN_BOUNDARY`, the rule the sun's runout uses); it fades out as the mirror direction
+// `r_root` (root frame) drops to the horizon, as `rough` approaches the roughness where
+// reflections stop, and where the light probe sees less than the sky in that direction
+// (`probe_lum` against the diffuse sky level, so cover the probes know about darkens it).
 fn sky_reflection_weight(cell: u32, r_root: vec3<f32>, rough: f32, probe_lum: f32) -> f32 {
   if ((env.flags.w & 4u) == 0u || (env.flags.y & 4u) == 0u || u.mode_flags.y == 11u) {
     return 0.0;
   }
-  if (cell_ceil_mat(cells[cell]) != MAT_SKY) {
+  if (!sun_runout_lit(cell)) {
     return 0.0;
   }
   let up = smoothstep(0.0, 0.15, r_root.z);
@@ -1483,6 +1484,34 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
         }
       }
       (*pp).spec = (*pp).spec + dfg * probe_rad * spec_occ;
+    }
+  } else if (quality >= 1u && !phys_reflections_on() && rough < REFLECT_MAX_ROUGHNESS
+             && ((*pp).hit_meta & PP_META_VIEW_MODEL) == 0u) {
+    // Glass that traces no reflection ray (`Low`, or reflections off) reflects the sky map under
+    // open sky, weighted by its Fresnel term and by the same rules as opaque surfaces; it has no
+    // probe reflection, so under a roof it reflects nothing, as before.
+    let view_dir = decode_oct_normal(unpack2x16snorm((*pp).view_dir_oct));
+    let ndv = clamp(dot(shade_n, view_dir), 0.0, 1.0);
+    let r_dir = reflect(-view_dir, shade_n);
+    let camera_mirrored = (u.mode_flags.w & 1u) != 0u;
+    let r_root = dir_hit_to_root(r_dir, pp_rot_code(pp), pp_mirrored(pp) != camera_mirrored);
+    let glass_sh = probe_atlas_sh(h_cell, h_pos, shade_n, true);
+    var probe_rad: vec3<f32>;
+    if (glass_sh.w > 0.0) {
+      probe_rad = probe_eval_sh_spec(glass_sh, r_dir, mix(1.0, 2.0 / 3.0, clamp(rough * rough, 0.0, 1.0)));
+    } else {
+      probe_rad = probe_fill_irradiance(h_cell, h_pos, r_dir) / PI;
+    }
+    let sky_w = sky_reflection_weight(h_cell, r_root, rough, dot(probe_rad, vec3<f32>(0.2126, 0.7152, 0.0722)));
+    if (sky_w > 0.0) {
+      // The Fresnel weight the traced reflection would carry (smooth glass: exact dielectric).
+      var fres = env_brdf_approx(pp_mat_f0(pp), rough, ndv);
+      let mid = pp_material(pp);
+      if (((*pp).hit_meta & PP_META_SMOOTH_GLASS) != 0u && mid != 0u && mid < MESH_MATERIAL_COUNT) {
+        let gm = mesh_materials.m[mid];
+        fres = vec3<f32>(fresnel_dielectric(ndv, 1.0 / select(1.5, gm.params.w, gm.params.w >= 1.0001)));
+      }
+      (*pp).spec = (*pp).spec + fres * sky_radiance(r_root, sky_level_for_roughness(rough)) * sky_w;
     }
   }
 
