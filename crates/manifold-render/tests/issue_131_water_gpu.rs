@@ -59,7 +59,9 @@ fn render(ctx: &GpuContext, world: &World, shading: ShadingModel, view: DebugVie
     let mut r = renderer_for(ctx, cfg);
     r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(world, &LightBake::flat(world.len(), 0.35)));
     let camera = camera();
-    let sky = SkySettings { enabled: true, ..SkySettings::default() };
+    // The sun these bounds were measured under (the default before #102 lowered it to 2.0; in
+    // physical shading it scales the sun's glow in the gradient sky the water reflects).
+    let sky = SkySettings { enabled: true, sun_intensity: 2.6, ..SkySettings::default() };
     // Physical shading is exposed for daylight; the stylised model has no exposure.
     let post = manual_exposure(if shading == ShadingModel::Physical { 13.0 } else { EV100_UNITY });
     render_frames(ctx, &mut r, if view == DebugView::None { 16 } else { 1 }, |first| FrameScene {
