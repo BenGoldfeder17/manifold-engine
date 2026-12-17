@@ -9,10 +9,42 @@ use manifold_core::world::RuleAction;
 use manifold_gameplay::LevelManager;
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-fn load_center(dir: &Path, sample_rate: u32) -> AudioCenter {
-    if dir.is_dir() { AudioCenter::load_from_dir(dir, sample_rate) } else { AudioCenter::builtin_starter(sample_rate) }
+/// The assets folders of `manifold audio ...`: every `--dir <folder>` in order (earlier
+/// folders win), or `assets` when none is given.
+pub fn audio_dirs(args: &[String]) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == "--dir" {
+            dirs.push(PathBuf::from(&args[i + 1]));
+            i += 1;
+        }
+        i += 1;
+    }
+    if dirs.is_empty() { vec![PathBuf::from("assets")] } else { dirs }
+}
+
+/// The Audio Center over `dirs` (`AudioCenter::load_from_dirs`: catalogs merged, files and
+/// exported sounds from every folder), or the built-in starter content when none exists. A
+/// folder that does not exist is skipped, with a note on stderr when more than one was given.
+pub fn load_center(dirs: &[PathBuf], sample_rate: u32) -> AudioCenter {
+    if dirs.len() > 1 {
+        for d in dirs.iter().filter(|d| !d.is_dir()) {
+            eprintln!("manifold audio: --dir '{}' does not exist; skipped", d.display());
+        }
+    }
+    if dirs.iter().any(|d| d.is_dir()) {
+        AudioCenter::load_from_dirs(dirs, sample_rate)
+    } else {
+        AudioCenter::builtin_starter(sample_rate)
+    }
+}
+
+/// `dirs` as `a, b` for messages.
+fn dirs_label(dirs: &[PathBuf]) -> String {
+    dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
 }
 
 /// Check every level's audio references (music / ambience tracks, audio rule actions) and the
@@ -127,10 +159,15 @@ fn check_levels(ac: &AudioCenter, mgr: &LevelManager, v: &mut AudioValidation) {
     }
 }
 
-pub fn validate(dir: &Path) -> Result<(), String> {
-    let ac = load_center(dir, 22_050);
+/// Check the audio of `dirs` (see [`load_center`]) and the levels of the first of them that
+/// exists (the built-in levels when none does).
+pub fn validate(dirs: &[PathBuf]) -> Result<(), String> {
+    let ac = load_center(dirs, 22_050);
     let mut v = ac.validate_content();
-    let mgr = if dir.is_dir() { LevelManager::load_from_dir(dir) } else { Ok(LevelManager::builtin_starter()) };
+    let mgr = match dirs.iter().find(|d| d.is_dir()) {
+        Some(dir) => LevelManager::load_from_dir(dir),
+        None => Ok(LevelManager::builtin_starter()),
+    };
     match mgr {
         Ok(m) => check_levels(&ac, &m, &mut v),
         Err(e) => v.errors.push(format!("level playlist: {e}")),
@@ -141,7 +178,7 @@ pub fn validate(dir: &Path) -> Result<(), String> {
         .unwrap_or_else(|| "none".into());
     println!(
         "=== Manifold Audio validate ({}): score {} ({} states), palette {palette}, {} clips ===",
-        dir.display(),
+        dirs_label(dirs),
         ac.score_source(),
         ac.music_state_names().len(),
         ac.entries().len()
@@ -156,8 +193,8 @@ pub fn validate(dir: &Path) -> Result<(), String> {
     if v.errors.is_empty() { Ok(()) } else { Err(format!("audio validation failed with {} error(s)", v.errors.len())) }
 }
 
-pub fn print_score(dir: &Path) -> Result<(), String> {
-    let ac = load_center(dir, 22_050);
+pub fn print_score(dirs: &[PathBuf]) -> Result<(), String> {
+    let ac = load_center(dirs, 22_050);
     for e in ac.load_errors() {
         println!("[LOAD ERROR] {e}");
     }
@@ -185,10 +222,10 @@ pub fn print_score(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn timeline(dir: &Path, file: &Path, out: &Path) -> Result<(), String> {
+pub fn timeline(dirs: &[PathBuf], file: &Path, out: &Path) -> Result<(), String> {
     let raw = fs::read_to_string(file).map_err(|e| format!("failed reading '{}': {e}", file.display()))?;
     let tl = TimelineFile::from_toml_str(&raw)?;
-    let mut ac = load_center(dir, tl.sample_rate);
+    let mut ac = load_center(dirs, tl.sample_rate);
     for e in ac.load_errors() {
         println!("[LOAD ERROR] {e}");
     }

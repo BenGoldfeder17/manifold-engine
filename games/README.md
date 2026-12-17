@@ -10,6 +10,7 @@ Build and run a game from inside its folder:
 cargo run -p manifold-cli -- new my-dream-game --mode euclidean
 cd games/my-dream-game
 cargo run -- --headless-shot out/my-dream-game.png   # check it renders
+cargo run -- --export-audio out/game_audio          # sounds made in code, for `manifold audio ... --dir`
 cargo run                                            # play it
 ```
 

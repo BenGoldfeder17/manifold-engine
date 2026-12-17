@@ -21,6 +21,7 @@ pub mod authoring;
 pub mod center;
 mod director;
 mod emitters;
+mod export;
 mod ogg_stream;
 pub mod palette;
 pub mod score;
@@ -34,6 +35,7 @@ pub use center::{
 };
 pub use director::{BindingCondition, BindingSignal, MAX_CURVE_POINTS, MAX_FADE_SECS, MAX_PENDING_STINGERS, MAX_STEMS};
 pub use emitters::{EmitterFrame, MAX_EMITTERS};
+pub use export::{AudioExportReport, ExportSounds, REGISTERED_SOUNDS_DIR, REGISTERED_SOUNDS_MANIFEST};
 pub use ogg_stream::OggDecode;
 pub use palette::{ChooseMode, GAME_EVENT_SOUND_NAMES, PaletteFile, SOUND_CUE_NAMES, SoundDef};
 pub use score::{
@@ -546,6 +548,10 @@ impl AudioCenter {
     ///   from replaces that clip (`audio/sfx/footstep_wood.wav` in the game folder overrides the
     ///   engine's `audio/footstep_wood.wav`); a later folder's file of the same stem is skipped.
     ///   Two files of one stem inside one folder are still an error.
+    /// - Sounds exported from code ([`AudioCenter::export_sounds`]: the folder's
+    ///   `registered_sounds/sounds.toml`) are registered after the files, as
+    ///   [`AudioCenter::register_sound_with`] registers them (a slug already in the catalog keeps
+    ///   its id and gets the exported sound); an earlier folder's sound of a slug wins.
     /// - `audio/score.toml` and `audio/palette.toml` come from the first folder that has them.
     ///
     /// Entry paths stay relative to the folder their file came from.
@@ -674,6 +680,13 @@ impl AudioCenter {
                         description: format!("Custom discovered {} asset '{stem}'", file.category),
                     });
                 }
+            }
+        }
+        // Sounds a game exported from code (`registered_sounds/sounds.toml`), registered as the
+        // game registers them; an earlier folder's sound of a slug wins.
+        for dir in dirs.iter().rev() {
+            for slug in center.load_registered_sounds(dir) {
+                missing.retain(|m| *m != slug);
             }
         }
         let anywhere =

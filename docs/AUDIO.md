@@ -78,7 +78,10 @@ sample_rate)`). Earlier folders win:
 - **Score and palette.** `score.toml` and `palette.toml` come from the first folder that has
   them.
 
-`manifold audio list` / `validate` still read one folder.
+`manifold audio list`, `preview`, `validate`, `score` and `timeline` read several folders the
+same way: give `--dir` once per folder, earlier folders first (`--dir assets --dir
+../../assets`); `validate` takes the levels from the first folder that exists. A folder named
+with `--dir` that does not exist is skipped with a note on stderr when more than one is given.
 
 ```
 assets/music/night_shift/explore_pad.ogg      (8 bars at 96 bpm = 20 s)
@@ -505,6 +508,28 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
   `load_errors()`, and the file is not used). To use one, load the file again after the sound is
   registered: `AudioCenter::load_palette_toml` (palette) or `AudioCenter::load_score_toml`
   (score) through `AudioEngine::with_center`.
+- **Checking them with the CLI tools.** `manifold audio` hosts no game code, so it cannot run
+  `register_sound` itself; the game writes its sounds out instead. Run the game binary with
+  `--export-audio <dir>` (`cargo run -- --export-audio out/game_audio`): without a window or GPU
+  it builds the game, syncs the audio, runs 4 frames (`manifold_app::EXPORT_AUDIO_FRAMES`) with
+  no input, writes every sound registered by then to `<dir>/registered_sounds/` (one 32-bit
+  float WAV per sound, sample for sample, at the clip's own rate and channel count, plus
+  `sounds.toml` with slug, file, bus, looping, gain, pitch variation and rolloff), prints the
+  list and exits. Then `manifold audio list --dir assets --dir out/game_audio` lists them next to
+  the game's files (path `registered_sounds/<slug>.wav`), and `preview <slug>`, `validate`,
+  `score` and `timeline` take the same `--dir`s, so a palette or score in `assets/audio/` that
+  names a sound made in code validates. Any Audio Center that loads a folder with
+  `registered_sounds/sounds.toml` (`AudioCenter::load_from_dirs`, a game run with `--assets` on
+  that folder too) registers those sounds again as `register_sound_with` does, an earlier
+  folder's sound of a slug winning, and does not change the catalog otherwise; the WAV files are
+  outside `audio/` and `music/`, so they are not also loaded as dropped files. A sound the game
+  registers later (on a level change, on demand) is exported by the game itself:
+  `manifold_app::export_game_audio(&mut game, frames, dir)` from a test or a mode of the game, or
+  `audio.with_center(|ac| ac.export_sounds(dir, ExportSounds::InMemory))` once it is registered
+  (`ExportSounds::All` also writes file-backed and built-in sounds). An export replaces
+  `sounds.toml`; WAV files of sounds no longer exported stay in the folder, unused. Category and
+  description are not exported. `AudioCenter::describe_catalog()` returns the table `list`
+  prints, for a game to print for its own Audio Center.
 
 ## 5. Verify without speakers
 
@@ -512,6 +537,9 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
 cargo run -p manifold-cli -- audio validate          # exit 1 on any error (names, clips, stems, tempo, rules)
 cargo run -p manifold-cli -- audio score             # the resolved state machine and palette
 cargo run -p manifold-cli -- audio timeline out/hunt.toml --out out/hunt.wav
+# sounds the game registers from code: export them from the game binary, then name both folders
+cargo run -- --export-audio out/game_audio                   # in the game's folder
+cargo run -p manifold-cli -- audio validate --dir assets --dir out/game_audio
 ```
 
 `validate` checks load errors, clips used by the score, palette, stingers and bridges that have
