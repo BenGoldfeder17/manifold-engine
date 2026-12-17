@@ -1826,9 +1826,11 @@ impl Renderer {
     /// `AssetRegistry::large_mesh_textures`; triangles name them with `MESH_TEX_LARGE_BIT`), with
     /// full mip chains. On a device where [`large_mesh_texture_size_for`] is 256 every layer is
     /// stored reduced to `256x256` (area filter): still textured, only less detailed. Layers past
-    /// [`manifold_assets::LARGE_MESH_TEXTURE_LAYERS`] (or the device's array limit) are dropped
-    /// and render untextured. Returns a warning (also printed) when layers were reduced or
-    /// dropped.
+    /// what one array may hold ([`manifold_assets::MAX_CLASS_ARRAY_BYTES`] over 5.3 MiB per
+    /// mipmapped layer, 288 layers, or the device's `max_texture_array_layers` if lower; the
+    /// registry's own limit, [`manifold_assets::LARGE_MESH_TEXTURE_LAYERS`] by default, is
+    /// smaller) are dropped and render untextured. Returns a warning (also printed) when layers
+    /// were reduced or dropped.
     pub fn upload_large_mesh_textures<L: AsRef<[u8]>>(
         &mut self,
         device: &wgpu::Device,
