@@ -65,8 +65,8 @@ use manifold_physics::{
 use manifold_render::{DynamicLightInput, FlashlightState, RenderConfig};
 pub use manifold_ui::{UiAnchor, UiCustomElement, UiInteractPrompt};
 use manifold_ui::{
-    UiAssetStats, UiLevelItem, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot, UiNpcSummary,
-    UiQuestSummary, UiRenderContext, UiSettingsSnapshot,
+    UiAssetStats, UiLevelItem, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot, UiNpcSummary, UiQuestSummary,
+    UiRenderContext, UiSettingsSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -307,10 +307,12 @@ pub enum GameEvent {
     NpcFell {
         npc_id: String,
     },
-    /// Local multiplayer only (a session with guests): player `player` lost its last hit point
-    /// or was caught and is down (no input, not targeted, camera kept). When it was the last
-    /// player standing, [`GameEvent::PlayerCaught`] follows and the game is over. A single-player
-    /// session never sends it.
+    /// Player `player` lost its last hit point or was caught and is down (no input, not
+    /// targeted, camera kept). When it was the last player standing,
+    /// [`GameEvent::PlayerCaught`] follows and the game is over. Sent in local multiplayer (a
+    /// session with guests), and in every session while [`GameSession::death_ends_game`] is
+    /// `false` (then the game is not over: the status stays `Playing`). A single-player session
+    /// with the default `death_ends_game` never sends it.
     PlayerDown {
         player: usize,
     },
@@ -390,9 +392,10 @@ pub struct CharacterController {
     /// Weapon events and sounds from methods and timers, reported by the next step.
     weapon_events: Vec<GameEvent>,
     weapon_sfx: Vec<String>,
-    /// Local multiplayer: this player is down (see [`GameEvent::PlayerDown`]). A down player
-    /// gets no input and is not targeted; [`GameSession::revive_player`] stands it up again.
-    /// Never set in a single-player session.
+    /// This player is down (see [`GameEvent::PlayerDown`]). A down player gets no input and is
+    /// not targeted; [`GameSession::revive_player`] stands it up again. Set in local multiplayer
+    /// and, while [`GameSession::death_ends_game`] is `false`, in a single-player session too;
+    /// never in a single-player session with the default `death_ends_game`.
     pub down: bool,
     /// Local multiplayer: a guest's own throw cooldown and jump-pad cooldowns (one per entry of
     /// `PhysicsWorld::fields`) while it is not acting. The session and the physics world keep
@@ -1508,6 +1511,18 @@ pub struct GameSession {
     /// message is shown, and the game decides what happens. A [`LevelManager`] still loads the
     /// next level on that event while its `auto_advance_on_exit` is on.
     pub exit_ends_level: bool,
+    /// What a player's death does. `true` (default): in a single-player session the status
+    /// becomes [`GameStatus::GameOver`] and [`GameEvent::PlayerCaught`] is emitted; with guests a
+    /// player goes down ([`GameEvent::PlayerDown`]) and the game is over when nobody is left
+    /// standing. `false`: the game handles death. The status stays `Playing` whatever happens,
+    /// and every player, also the only one, goes *down* at 0 HP or when caught
+    /// ([`CharacterController::down`]: health 0, no input, not targeted, spared by blasts):
+    /// [`GameEvent::PlayerDown`] is emitted once, followed by [`GameEvent::PlayerCaught`] (naming
+    /// what killed it) when nobody is left standing, and nothing more until the game stands the
+    /// player up again with [`GameSession::revive_player`]. The world keeps simulating meanwhile.
+    /// A [`LevelManager`] starts its automatic respawn on [`GameEvent::PlayerCaught`] only while
+    /// this is `true`, so with it off the manager does not restore the checkpoint by itself.
+    pub death_ends_game: bool,
     /// Seconds left of player 0's hit marker (set when a projectile that is not a guest's hits
     /// an NPC or actor; each guest has its own).
     pub hitmarker_timer: f32,
@@ -1695,6 +1710,7 @@ impl GameSession {
             nearby_prompt: None,
             interact_by_gaze: false,
             exit_ends_level: true,
+            death_ends_game: true,
             hitmarker_timer: 0.0,
             pending_dirty_cells: Vec::new(),
             queued_sfx: Vec::new(),
@@ -3276,7 +3292,15 @@ impl GameSession {
                 let p = pl.pose;
                 if self.world.lost_to_void(p.cell, [p.x, p.y], pl.phys.z) {
                     self.player_mut(i).health = 0.0;
-                    players::knock_down(&mut self.player, &mut self.guests, &mut self.status, i, "void".into(), events);
+                    players::knock_down(
+                        &mut self.player,
+                        &mut self.guests,
+                        &mut self.status,
+                        self.death_ends_game,
+                        i,
+                        "void".into(),
+                        events,
+                    );
                 }
             }
         }
@@ -3968,6 +3992,7 @@ impl GameSession {
                             &mut self.player,
                             &mut self.guests,
                             &mut self.status,
+                            self.death_ends_game,
                             player,
                             by,
                             &mut events,
@@ -4161,6 +4186,7 @@ impl GameSession {
                         &mut self.player,
                         &mut self.guests,
                         &mut self.status,
+                        self.death_ends_game,
                         t.player,
                         actor.id.clone(),
                         &mut events,
@@ -4372,6 +4398,7 @@ impl GameSession {
                         &mut self.player,
                         &mut self.guests,
                         &mut self.status,
+                        self.death_ends_game,
                         t.player,
                         npc.id.clone(),
                         &mut events,
@@ -4463,6 +4490,7 @@ impl GameSession {
                     &mut self.player,
                     &mut self.guests,
                     &mut self.status,
+                    self.death_ends_game,
                     i,
                     "environment".into(),
                     &mut events,
