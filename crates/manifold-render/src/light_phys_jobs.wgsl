@@ -871,6 +871,38 @@ fn phys_start_slot_sun(
   return true;
 }
 
+// Per-feature switches of this frame (`EnvUniforms.flags.w`, from `RenderConfig::physical`).
+fn phys_reflections_on() -> bool {
+  return (env.flags.w & 1u) != 0u;
+}
+
+fn phys_near_gi_on() -> bool {
+  return (env.flags.w & 2u) != 0u;
+}
+
+// Weight (0..1) of the sky map in the specular of a pixel that traced no reflection ray: 0 unless
+// the switch is on (`env.flags.w` bit 2), the sky is on and `cell` is open to the sky (a sky lid
+// or `FLAG_OPEN_BOUNDARY`, the rule the sun's runout uses); it fades out as the mirror direction
+// `r_root` (root frame) drops to the horizon, as `rough` approaches the roughness where
+// reflections stop, and where the light probe sees less than the sky in that direction
+// (`probe_lum` against the diffuse sky level, so cover the probes know about darkens it).
+fn sky_reflection_weight(cell: u32, r_root: vec3<f32>, rough: f32, probe_lum: f32) -> f32 {
+  if ((env.flags.w & 4u) == 0u || (env.flags.y & 4u) == 0u || u.mode_flags.y == 11u) {
+    return 0.0;
+  }
+  if (!sun_runout_lit(cell)) {
+    return 0.0;
+  }
+  let up = smoothstep(0.0, 0.15, r_root.z);
+  let gloss = 1.0 - smoothstep(0.35, REFLECT_MAX_ROUGHNESS, rough);
+  if (up * gloss <= 0.0) {
+    return 0.0;
+  }
+  let sky_lum = dot(sky_radiance(r_root, SKY_LEVEL_DIFFUSE), vec3<f32>(0.2126, 0.7152, 0.0722));
+  let open = clamp(probe_lum / max(sky_lum, 1.0e-6), 0.0, 1.0);
+  return up * gloss * open;
+}
+
 fn near_field_reach(quality: u32) -> f32 {
   if (env.ranges.w > 0.0) {
     return select(env.ranges.w, env.ranges.w * 3.0, quality >= 3u);
@@ -1011,7 +1043,7 @@ fn phys_start_job(
       }
     } else if (jid == JOB_REFLECT) {
       let rough = pp_mat_rough(pp);
-      if (quality >= 2u && rough < REFLECT_MAX_ROUGHNESS) {
+      if (phys_reflections_on() && rough < REFLECT_MAX_ROUGHNESS) {
         let view_dir = decode_oct_normal(unpack2x16snorm((*pp).view_dir_oct));
         let ndv_r = dot(shade_n, view_dir);
         if (ndv_r > 1.0e-4) {
@@ -1097,7 +1129,7 @@ fn phys_start_job(
       }
     } else if (jid == JOB_SLOT_B) {
       let probes_active = (env.probe_grid.w & 1u) != 0u;
-      let want_near = quality >= 2u && (probes_active || WALK_COST);
+      let want_near = phys_near_gi_on() && (probes_active || WALK_COST);
       let want_full = quality >= 3u && !probes_active && !WALK_COST;
       if (want_near || want_full) {
         let xi = phys_rand2(pp, 4u);
@@ -1545,16 +1577,28 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
   let pr_pos = select(h_pos, u.cam_pos_tan.xyz, hit_vm);
 
   // Glass whose reflection ray was never started (roughness at or above REFLECT_MAX_ROUGHNESS,
-  // where the frost is complete, or ray quality below High) reflects what a fully frosted
-  // reflection would: the probes' light along the mirror direction, by the Fresnel weight. Without
-  // it such glass reflected nothing, a jump at roughness 0.6.
+  // where the frost is complete, or reflection rays off: ray quality below High, or switched off)
+  // reflects what a fully frosted reflection would: the probes' light along the mirror direction,
+  // by the Fresnel weight. Without it such glass reflected nothing, a jump at roughness 0.6.
+  // With reflection rays off, under open sky that light moves toward the sky map along the mirror
+  // direction by `sky_reflection_weight`, as for opaque surfaces below.
   if (is_glass && st_a == SLOT_EMPTY && ((*pp).hit_meta & PP_META_SMOOTH_GLASS) != 0u) {
     let g_view = decode_oct_normal(unpack2x16snorm((*pp).view_dir_oct));
     let g_ndv = dot(shade_n, g_view);
     if (g_ndv > 1.0e-4) {
       let gm = mesh_materials.m[pp_material(pp)];
       let g_ior = select(1.5, gm.params.w, gm.params.w >= 1.0001);
-      let g_refl = probe_radiance_dir(pr_cell, pr_pos, reflect(-g_view, shade_n));
+      let g_dir = reflect(-g_view, shade_n);
+      var g_refl = probe_radiance_dir(pr_cell, pr_pos, g_dir);
+      if (quality >= 1u && !phys_reflections_on() && !hit_vm) {
+        let camera_mirrored = (u.mode_flags.w & 1u) != 0u;
+        let g_root = dir_hit_to_root(g_dir, pp_rot_code(pp), pp_mirrored(pp) != camera_mirrored);
+        let g_lum = dot(g_refl, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let sky_w = sky_reflection_weight(h_cell, g_root, rough, g_lum);
+        if (sky_w > 0.0) {
+          g_refl = mix(g_refl, sky_radiance(g_root, sky_level_for_roughness(rough)), sky_w);
+        }
+      }
       (*pp).spec = (*pp).spec + g_refl * fresnel_dielectric(g_ndv, 1.0 / g_ior);
     }
   }
@@ -1568,7 +1612,7 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
     let gi_weight = subsurface_ratio(gi_cos, sss);
     var indirect: vec3<f32>;
     if (probes_active) {
-      let has_near = quality >= 2u && gi_done && slot_state((*pp).slot_b) == SLOT_HIT;
+      let has_near = phys_near_gi_on() && gi_done && slot_state((*pp).slot_b) == SLOT_HIT;
       let gi_dir = select(shade_n, decode_oct_normal(unpack2x16snorm((*pp).gi_dir_oct)), has_near);
       var pr_irr: vec3<f32>;
       var pr_rad: vec3<f32>;
@@ -1610,8 +1654,10 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
     diff_out = ((*pp).diff + indirect) * pp_mat_kd(pp);
 
     // Indirect specular from the probes for pixels that cast no reflection ray: rough surfaces,
-    // every surface below quality High, and view models at any roughness (they cast no rays).
-    if (quality >= 1u && (hit_vm || rough >= REFLECT_MAX_ROUGHNESS || quality < 2u)) {
+    // every surface when reflection rays are off (below quality High, or switched off), and view
+    // models at any roughness (they cast no rays).
+    let refl_traced = phys_reflections_on();
+    if (quality >= 1u && (hit_vm || rough >= REFLECT_MAX_ROUGHNESS || !refl_traced)) {
       let view_dir = decode_oct_normal(unpack2x16snorm((*pp).view_dir_oct));
       let f0 = pp_mat_f0(pp);
       let ndv = clamp(dot(shade_n, view_dir), 0.0, 1.0);
@@ -1624,6 +1670,17 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
         probe_rad = probe_eval_sh_spec(primary_sh, r_dir, k1);
       } else {
         probe_rad = probe_fill_irradiance(pr_cell, pr_pos, r_dir) / PI;
+      }
+      // The sky map along the mirror direction under open sky (not for view models, whose probe
+      // light is looked up at the holding camera).
+      if (!refl_traced && !hit_vm) {
+        let camera_mirrored = (u.mode_flags.w & 1u) != 0u;
+        let r_root = dir_hit_to_root(r_dir, pp_rot_code(pp), pp_mirrored(pp) != camera_mirrored);
+        let probe_lum = dot(probe_rad, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let sky_w = sky_reflection_weight(h_cell, r_root, rough, probe_lum);
+        if (sky_w > 0.0) {
+          probe_rad = mix(probe_rad, sky_radiance(r_root, sky_level_for_roughness(rough)), sky_w);
+        }
       }
       (*pp).spec = (*pp).spec + dfg * probe_rad * spec_occ;
     }

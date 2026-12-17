@@ -43,6 +43,7 @@ pub mod mesh_lod;
 pub mod mesh_material;
 pub mod mesh_texture;
 pub mod opacity_micromap;
+pub mod override_cache;
 mod pose_eval;
 mod pose_pool;
 pub mod realism_kit;
@@ -50,6 +51,7 @@ pub mod starter;
 pub mod starter_ext;
 pub mod starter_mega;
 pub mod tangents;
+pub mod texture_pools;
 pub mod tri_material_bits;
 pub mod vertex_color;
 mod vertex_colour_bake;
@@ -134,6 +136,7 @@ pub use mesh_texture::{
     reduce_layer_of_kind,
 };
 pub use opacity_micromap::pack_opacity_micromap;
+pub use override_cache::OverrideCache;
 pub use pose_pool::{POSE_KEEP_BUILDS, POSE_MIN_TRIS_PER_THREAD};
 pub use starter::LARGE_MESH_TEXTURE_LAYERS;
 pub use starter::{
@@ -144,6 +147,7 @@ pub use starter::{
     starter_medieval_sanctum_blueprint, starter_non_euclidean_blueprint, starter_scifi_reactor_blueprint,
 };
 pub use starter::{DEFAULT_TEXTURE_BUDGET, HUGE_MESH_TEXTURE_LAYERS, MAX_CLASS_ARRAY_BYTES};
+pub use starter::{MAX_OVERRIDE_SCROLL, checked_anti_tiling, checked_macro_hue, checked_scroll};
 pub use starter::{MeshMaterialKeys, apply_material_keys};
 pub use starter::{NormalConvention, SurfaceLayout, checked_macro_strength, checked_slot_scale, scale_seam_warning};
 pub use starter_ext::{
@@ -159,6 +163,7 @@ pub use tangents::{
     encode_tangent_angle, generate_part_tangents, generate_tangents, pack_tri_tangents, tangent_basis,
     unpack_tri_tangents,
 };
+pub use texture_pools::{TextureClassUsage, TextureOverflow, TexturePoolUsage};
 pub use tri_material_bits::pack_material_bits;
 pub use vertex_color::{
     VERTEX_COLOR_BITS, VERTEX_COLOR_MAX, pack_vertex_colors, unpack_vertex_colors, vertex_color_eligible,

@@ -413,6 +413,13 @@ fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exc
   var surf: SecondarySurface;
   if (hit.surf == SURF_MESH) {
     surf = secondary_mesh_surface(hit);
+    // A submerged mesh is seen through the water straight above it, as cell surfaces are
+    // (cell_surface_sample).
+    if (hit.cell < u.counts.y) {
+      let mw = water_secondary(cells[hit.cell], hit.pos, vec4<f32>(surf.base, surf.rough));
+      surf.base = mw.rgb;
+      surf.rough = clamp(mw.a, ROUGH_MIN, 1.0);
+    }
   } else if (hit.surf == SURF_SPRITE) {
     surf = SecondarySurface(vec3<f32>(SECONDARY_SPRITE_ALBEDO), 0.9, vec3<f32>(0.0), 0.0, 0.0, 0u);
   } else {

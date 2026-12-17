@@ -245,6 +245,38 @@ pub fn probe_shader_source() -> String {
     s
 }
 
+/// Physical-only fog-shafts module (`fs_fog_shafts`): the probe module's shared walk and physical
+/// parts, then `fog_shafts.wgsl`.
+pub fn fog_shafts_shader_source() -> String {
+    let mut s = String::from(physical_const_line(ShadingModel::Physical));
+    s.push('\n');
+    s.push_str(&manifold_core::wgsl::prelude());
+    for part in [
+        include_str!("march.wgsl"),
+        include_str!("shade_common.wgsl"),
+        include_str!("env.wgsl"),
+        include_str!("light_decl.wgsl"),
+        include_str!("light_phys.wgsl"),
+        include_str!("light_brdf.wgsl"),
+        include_str!("light_sky.wgsl"),
+        include_str!("light_surface.wgsl"),
+        include_str!("light_mesh.wgsl"),
+        include_str!("light_mesh_phys.wgsl"),
+        include_str!("light_phys_brdf.wgsl"),
+        include_str!("light_phys_sky.wgsl"),
+        include_str!("phys_fog.wgsl"),
+        include_str!("light_phys_probe.wgsl"),
+        include_str!("light_phys_lights.wgsl"),
+        include_str!("cell_sample_probe.wgsl"),
+        include_str!("light_phys_secondary.wgsl"),
+        include_str!("fog_shafts.wgsl"),
+    ] {
+        s.push('\n');
+        s.push_str(part);
+    }
+    s
+}
+
 /// Physical-only denoiser module.
 pub fn denoise_shader_source() -> String {
     let mut s = String::from(physical_const_line(ShadingModel::Physical));
@@ -383,6 +415,7 @@ pub fn resolve_layout_entries(m: ShadingModel) -> Vec<wgpu::BindGroupLayoutEntry
         entries.push(tex_float_entry(11, false));
         entries.push(tex_float_entry(12, true));
         entries.push(sampler_entry(13));
+        entries.push(tex_float_entry(14, false));
     }
     entries
 }

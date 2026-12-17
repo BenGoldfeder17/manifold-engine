@@ -20,6 +20,7 @@ mod blue_noise;
 pub use blue_noise::{BLUE_NOISE_SEED, BLUE_NOISE_SIZE, blue_noise_data, generate_blue_noise};
 mod cell_runs;
 mod cell_tlas;
+pub mod clouds;
 pub mod debug_cpu;
 mod denoise;
 pub use denoise::Denoise;
@@ -32,19 +33,24 @@ mod environment;
 mod exposure;
 #[doc(hidden)]
 pub mod fixtures;
+mod fog_shafts;
 pub mod hdr;
 mod instances;
 mod light_profiles;
 mod memory;
 mod mesh_materials;
 mod mesh_upload;
+pub mod night_sky;
 mod passes;
+mod physical_options;
+pub use physical_options::PhysicalOptions;
 #[doc(hidden)]
 pub mod probes;
 mod readback;
 pub mod realism_demo;
 pub mod reference;
 pub mod shading;
+mod sky_build;
 mod surface_params;
 #[doc(hidden)]
 pub mod test_support;
@@ -58,6 +64,7 @@ pub use debug_cpu::{
 };
 pub use mesh_upload::{MeshUploadStats, mesh_buffer_capacity};
 pub use readback::{GBufferReadback, GBufferSample, ResolvedReadback};
+pub use sky_build::SkyUpdate;
 pub use timing::{
     GpuTimer, MsStats, PassId, PassSpan, PassSummary, PassTimings, TIMER_QUERY_COUNT, summarize_pass_timings,
 };
@@ -194,6 +201,11 @@ pub fn pixel_footprint(distance: f32, fov_y: f32, render_height: u32) -> f32 {
 pub const GBUFFER_BYTES_PER_SAMPLE: u32 = 32;
 
 /// Ray-tracing secondary-ray budget tier.
+///
+/// In physical shading `High` is `Low` plus two ray features, traced reflections and near-field
+/// GI; [`PhysicalOptions::reflections`] and [`PhysicalOptions::near_field_gi`] switch them one by
+/// one (for example `High` with `near_field_gi: Some(false)` is a middle tier with reflections
+/// only). At `Low` glossy surfaces reflect the light probes and, under open sky, the sky map.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RayQuality {
@@ -285,6 +297,9 @@ pub struct RenderConfig {
     pub quality: RayQuality,
     pub upscale_mode: UpscaleMode,
     pub quality_preset: QualityPreset,
+    /// RCAS sharpening after the upscaler, `0..=1`. Default `0.45`, the stylised default; a
+    /// physical frame reads exactly `0.45` as "not set" and uses `0.15`
+    /// ([`RenderConfig::effective_rcas_sharpness`]).
     pub rcas_sharpness: f32,
     pub output_size: (u32, u32),
     /// Largest height, in pixels, the frame is traced at (0, the default, means no cap). When
@@ -307,6 +322,20 @@ pub struct RenderConfig {
     /// Physical mode only: whether lighting is denoised (default) or shown raw.
     #[serde(default)]
     pub denoise: Denoise,
+    /// Physical mode only: per-feature switches (reflections, near-field GI, sky reflection) and
+    /// budgets (probe updates, denoiser passes). The default follows `quality` and changes nothing.
+    #[serde(default)]
+    pub physical: PhysicalOptions,
+    /// Physical mode only: shadow the fog's sun glow (`HeightFog::phase_g`) so haze in the shade
+    /// does not glow and light shafts appear (default `true`). It adds a quarter-resolution pass
+    /// that runs only with fog, a sun glow, the sun or moon up and ray quality `High` or `Ultra`
+    /// (`--quality medium` is `High`, so it runs there too).
+    #[serde(default = "default_fog_shafts")]
+    pub fog_shafts: bool,
+}
+
+fn default_fog_shafts() -> bool {
+    true
 }
 
 impl Default for RenderConfig {
@@ -321,14 +350,61 @@ impl Default for RenderConfig {
             debug_view: DebugView::None,
             shading: ShadingModel::Stylised,
             denoise: Denoise::Filtered,
+            physical: PhysicalOptions::default(),
+            fog_shafts: true,
         }
     }
 }
 
 impl RenderConfig {
+    /// The default settings for `shading`: [`RenderConfig::default`] with `shading` set and
+    /// `rcas_sharpness` at that model's own default ([`STYLISED_RCAS_SHARPNESS`] `0.45`, or
+    /// [`PHYSICAL_RCAS_SHARPNESS`] `0.15`).
+    pub fn for_shading(shading: ShadingModel) -> Self {
+        Self { shading, rcas_sharpness: Self::default_rcas_sharpness(shading), ..Self::default() }
+    }
+
+    /// The RCAS sharpening default of `shading`: `0.45` stylised, `0.15` physical (the physical
+    /// image carries finer real detail and noise that stronger sharpening turns into grain).
+    pub fn default_rcas_sharpness(shading: ShadingModel) -> f32 {
+        match shading {
+            ShadingModel::Physical => PHYSICAL_RCAS_SHARPNESS,
+            ShadingModel::Stylised => STYLISED_RCAS_SHARPNESS,
+        }
+    }
+
+    /// Switch to `shading` (what `--shading` does): sets the model and, when `rcas_sharpness` is
+    /// still at the default of either model, writes the new model's default, so the field says
+    /// what the frame uses. A sharpness that was set by hand is kept.
+    pub fn set_shading(&mut self, shading: ShadingModel) {
+        self.shading = shading;
+        let unset = [ShadingModel::Stylised, ShadingModel::Physical]
+            .iter()
+            .any(|&m| (self.rcas_sharpness - Self::default_rcas_sharpness(m)).abs() < 1.0e-6);
+        if unset {
+            self.rcas_sharpness = Self::default_rcas_sharpness(shading);
+        }
+    }
+
+    /// For code that switched models by assigning `shading` (as a game's `adjust_render_config`
+    /// may): when `shading` differs from `before.shading` and `rcas_sharpness` was left as it was
+    /// in `before`, do what [`RenderConfig::set_shading`] does, so a sharpening default written
+    /// for one model (`--shading physical` writes `0.15`) does not stay on the other model's
+    /// frames. A sharpness the code changed in the same step is kept. The app runs this after
+    /// every `adjust_render_config`.
+    pub fn follow_shading_change(&mut self, before: &RenderConfig) {
+        if self.shading != before.shading && self.rcas_sharpness.to_bits() == before.rcas_sharpness.to_bits() {
+            self.set_shading(self.shading);
+        }
+    }
+
     /// RCAS sharpening strength handed to the upscaler for `shading`: physical mode uses
     /// [`PHYSICAL_RCAS_SHARPNESS`] (`0.15`) when `rcas_sharpness` is still at the stylised
     /// default ([`STYLISED_RCAS_SHARPNESS`], `0.45`), while preserving explicit overrides.
+    /// So `0.45` cannot be asked for in physical mode: it reads as "not set". Write the value
+    /// you mean with [`RenderConfig::for_shading`] or [`RenderConfig::default_rcas_sharpness`]
+    /// (the app and CLI do when `--shading` is parsed), and use e.g. `0.449` for the stylised
+    /// strength on a physical frame.
     pub fn effective_rcas_sharpness(&self, shading: ShadingModel) -> f32 {
         if shading == ShadingModel::Physical && (self.rcas_sharpness - STYLISED_RCAS_SHARPNESS).abs() < 1.0e-6 {
             PHYSICAL_RCAS_SHARPNESS
@@ -582,9 +658,10 @@ struct CustomPbrUniform {
     /// Per slot: `x` = size of one override image in cells (`scale`, `[0.001, 1]`);
     /// `y` = normal convention, 0 = DirectX (green down, -Y; the engine's own maps and the
     /// default), 1 = OpenGL (+Y) (R18a); `z` = image upright, 0 = today's orientation,
-    /// 1 = upright (R18a); `w` = reserved (0).
+    /// 1 = upright (R18a); `w` = image drift along `u` in image repeats per second (0 = still).
     params: [[f32; 4]; 256],
-    /// Secondary per-slot parameters (world-UV scale, macro strength, detail/hex, scroll).
+    /// Secondary per-slot parameters (world-UV scale, macro strength and hue, anti-tiling and
+    /// the triplanar flag, image drift along `v`); see [`surface_params`].
     params2: [[f32; 4]; 256],
     /// Mean linear base colour (rgb, exact sRGB EOTF) and mean roughness (a) for probe shading.
     mean: [[f32; 4]; 256],
@@ -622,6 +699,9 @@ impl CustomPbrUniform {
         for (p, &[y, z]) in self.params.iter_mut().zip(&yz) {
             p[1] = y;
             p[2] = z;
+        }
+        for (p, rate) in self.params.iter_mut().zip(&surface_params::scroll_rates(assets)) {
+            p[3] = rate[0];
         }
         self.params2 = surface_params::params2(assets);
         self.mean = probes::material_means(assets);
@@ -977,6 +1057,7 @@ pub struct Renderer {
     mesh_materials: mesh_materials::MeshMaterialTable,
     environment: environment::Environment,
     probes: probes::Probes,
+    fog_shafts: fog_shafts::FogShafts,
     light_profiles: light_profiles::LightProfiles,
     cell_runs: cell_runs::CellRuns,
     instances: instances::InstancePrep,
@@ -1235,6 +1316,7 @@ impl Renderer {
         let mesh_materials = mesh_materials::MeshMaterialTable::new(device, queue);
         let environment = environment::Environment::new(device, queue);
         let probes = probes::Probes::new(device, queue);
+        let fog_shafts = fog_shafts::FogShafts::new(device, queue);
         let light_profiles = light_profiles::LightProfiles::new(device, queue);
         let cell_runs = cell_runs::CellRuns::new(device, queue);
         let instances = instances::InstancePrep::default();
@@ -1327,6 +1409,7 @@ impl Renderer {
             mesh_materials,
             environment,
             probes,
+            fog_shafts,
             light_profiles,
             cell_runs,
             instances,
@@ -1852,9 +1935,11 @@ impl Renderer {
     /// `AssetRegistry::large_mesh_textures`; triangles name them with `MESH_TEX_LARGE_BIT`), with
     /// full mip chains. On a device where [`large_mesh_texture_size_for`] is 256 every layer is
     /// stored reduced to `256x256` (area filter): still textured, only less detailed. Layers past
-    /// [`manifold_assets::LARGE_MESH_TEXTURE_LAYERS`] (or the device's array limit) are dropped
-    /// and render untextured. Returns a warning (also printed) when layers were reduced or
-    /// dropped.
+    /// what one array may hold ([`manifold_assets::MAX_CLASS_ARRAY_BYTES`] over 5.3 MiB per
+    /// mipmapped layer, 288 layers, or the device's `max_texture_array_layers` if lower; the
+    /// registry's own limit, [`manifold_assets::LARGE_MESH_TEXTURE_LAYERS`] by default, is
+    /// smaller) are dropped and render untextured. Returns a warning (also printed) when layers
+    /// were reduced or dropped.
     pub fn upload_large_mesh_textures<L: AsRef<[u8]>>(
         &mut self,
         device: &wgpu::Device,
@@ -3313,6 +3398,17 @@ impl Renderer {
     /// Whether [`Renderer::prepare_physical`] succeeded.
     pub fn physical_ready(&self) -> bool {
         self.physical.is_some()
+    }
+
+    /// The shading model frames are drawn with right now: [`ShadingModel::Physical`] only when
+    /// [`RenderConfig::shading`] asks for it and the physical pipelines are prepared, else
+    /// [`ShadingModel::Stylised`] (`config.shading` alone is the model that was requested).
+    pub fn active_shading(&self) -> ShadingModel {
+        if self.config.shading == ShadingModel::Physical && self.physical.is_some() {
+            ShadingModel::Physical
+        } else {
+            ShadingModel::Stylised
+        }
     }
 
     pub fn compile_times(&self) -> CompileTimes {
@@ -5541,6 +5637,7 @@ mod tests {
             ("mesh_materials", r.mesh_materials.memory_entries(), Some(65_536)),
             ("environment", r.environment.memory_entries(), Some(8)),
             ("probes", r.probes.memory_entries(), Some(8)),
+            ("fog_shafts", r.fog_shafts.memory_entries(), Some(1)),
             ("light_profiles", r.light_profiles.memory_entries(), Some(LIGHT_PROFILES_BYTES)),
             ("cell_runs", r.cell_runs.memory_entries(), Some(16)),
             ("denoise", r.denoise.memory_entries(), None),

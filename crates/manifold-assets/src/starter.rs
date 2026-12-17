@@ -409,10 +409,14 @@ pub const MAX_CUSTOM_PBR_LAYERS: usize = 3 * 128;
 /// First material id a game may define itself (`128..=254`; 255 is `mat::SKY`).
 pub const GAME_MATERIAL_FIRST: u8 = 128;
 /// Most `1024x1024` layers the large mesh texture array holds (the registry's default
-/// [`AssetRegistry::large_texture_capacity`]). The GPU array grows with use: each layer takes
-/// 4 MiB, about 5.3 MiB with its mips, so a full array is about 341 MiB. Layers beyond the
-/// capacity are stored as `256x256` layers with a warning.
-pub const LARGE_MESH_TEXTURE_LAYERS: usize = 64;
+/// [`AssetRegistry::large_texture_capacity`]; change it with
+/// [`AssetRegistry::set_large_texture_capacity`]). Equal to [`BASELINE_TEXTURE_LAYERS`], so the
+/// default fits every device. The GPU array grows with use: each layer takes 4 MiB, about
+/// 5.3 MiB with its mips, so 64 layers are about 341 MiB and a full array about 1.37 GiB (the
+/// registry's [`AssetRegistry::texture_budget`] bounds all classes together). Layers beyond the
+/// capacity are stored as `256x256` layers with a warning, or refused under
+/// [`crate::TextureOverflow::Error`].
+pub const LARGE_MESH_TEXTURE_LAYERS: usize = 256;
 /// Most `2048x2048` layers the huge mesh texture array holds by default (1.33 GiB with mips).
 pub const HUGE_MESH_TEXTURE_LAYERS: usize = 64;
 /// Default byte budget across all three mesh texture classes including mip chains (2 GiB).
@@ -422,7 +426,10 @@ pub const DEFAULT_TEXTURE_BUDGET: u64 = 2 << 30;
 pub const MAX_CLASS_ARRAY_BYTES: u64 = 3 << 29;
 
 /// Which way the green channel of a tangent-space normal map points (side-car key
-/// `normal_convention`). The engine's own generated maps are DirectX.
+/// `normal_convention`). The built-in materials' baked maps and `manifold make material` /
+/// `manifold asset import` outputs are DirectX, which is the default; the realism kit's surfaces,
+/// glTF and Blender maps are OpenGL (see [`MaterialOverride::gl_upright`]). A map read with the
+/// wrong convention shades as if lit from the opposite side along the image's vertical axis.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NormalConvention {
     /// Green points up the image (`+Y`; glTF, Blender, Unity, most libraries' "GL" maps).
@@ -459,6 +466,30 @@ pub struct SurfaceLayout {
     /// Two-octave slow variation on texture-space coordinates (`0..=1`, world-UV slots only):
     /// shifts albedo by up to +-25 % and roughness by up to +-0.1. Both shading models.
     pub macro_strength: f32,
+    /// Stochastic tiling (`0..=1`, world-UV slots only; `0` = off): every lattice point of a
+    /// triangle grid about one image wide shows the image shifted by a random offset of up to
+    /// this fraction of the image, blended across each triangle, so the repeat is no longer
+    /// visible on large surfaces. Costs three texture reads per map instead of one on the slots
+    /// that use it. Both shading models.
+    pub anti_tiling: f32,
+    /// Drift of the image over its surfaces in cells per second along the surface's `u` and `v`
+    /// (floors and ceilings: east and north in the cell's chart, or in texture space with
+    /// `world_uv`; walls: along the wall and up), each within `+-MAX_OVERRIDE_SCROLL`. Driven by
+    /// the frame's `time_secs`; any slot, world-UV or not. Both shading models. The
+    /// `anti_tiling` grid drifts with the image; the `macro_strength` / `macro_hue` variation
+    /// stays in place. `time_secs` is an `f32`, so the drift is placed to within about one step
+    /// of it: 0.25 ms of motion after an hour, 0.002 cells at the fastest drift (8 cells per
+    /// second), which is 1/64 of an image 1/8 cell wide.
+    pub scroll: [f32; 2],
+    /// Slow warm / cool colour variation (`0..=1`, world-UV slots only): the same two-octave
+    /// noise as `macro_strength` with its own seed shifts red by up to +-30 % and blue the
+    /// opposite way, so large surfaces vary in hue and not only in brightness. Both shading models.
+    pub macro_hue: f32,
+    /// `true` (world-UV slots only): floors and ceilings blend up to three projections by their
+    /// slope (from above and from the two sides along the texture axes) instead of projecting
+    /// from above only, so steep terrain does not stretch the image. Level and gently sloped
+    /// surfaces (gradient below about 0.48) are unchanged. Both shading models.
+    pub triplanar: bool,
 }
 
 const DEFAULT_LAYOUT: SurfaceLayout = SurfaceLayout {
@@ -466,6 +497,10 @@ const DEFAULT_LAYOUT: SurfaceLayout = SurfaceLayout {
     image_upright: false,
     world_uv: false,
     macro_strength: 0.0,
+    anti_tiling: 0.0,
+    scroll: [0.0; 2],
+    macro_hue: 0.0,
+    triplanar: false,
 };
 
 pub(crate) const CUSTOM_SLOT_META_KEYS: &[&str] = &[
@@ -477,6 +512,10 @@ pub(crate) const CUSTOM_SLOT_META_KEYS: &[&str] = &[
     "image_upright",
     "world_uv",
     "macro_strength",
+    "anti_tiling",
+    "scroll",
+    "macro_hue",
+    "triplanar",
 ];
 
 /// Side-car metadata of a custom PBR slot override, stored next to its maps as
@@ -507,6 +546,22 @@ pub struct CustomSlotMeta {
     /// Two-octave slow albedo/roughness variation in `0..=1` (world-UV slots only).
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub macro_strength: f32,
+    /// Stochastic tiling strength in `0..=1` (world-UV slots only; see [`SurfaceLayout::anti_tiling`]).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub anti_tiling: f32,
+    /// Image drift in cells per second along the surface's `u` and `v` (see [`SurfaceLayout::scroll`]).
+    #[serde(default, skip_serializing_if = "is_zero_scroll")]
+    pub scroll: [f32; 2],
+    /// Slow warm / cool colour variation in `0..=1` (world-UV slots only).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub macro_hue: f32,
+    /// `true` to blend three projections on steep floors and ceilings (world-UV slots only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub triplanar: bool,
+}
+
+fn is_zero_scroll(v: &[f32; 2]) -> bool {
+    *v == [0.0, 0.0]
 }
 
 fn default_emissive_strength() -> f32 {
@@ -602,6 +657,43 @@ pub fn checked_macro_strength(raw: f32) -> Result<f32, String> {
     }
 }
 
+/// Fastest override image drift in cells per second per axis ([`SurfaceLayout::scroll`]).
+pub const MAX_OVERRIDE_SCROLL: f32 = 8.0;
+
+/// `Err` unless finite and in `0..=1` ([`SurfaceLayout::anti_tiling`]).
+pub fn checked_anti_tiling(raw: f32) -> Result<f32, String> {
+    if !raw.is_finite() {
+        Err(format!("anti_tiling {raw} is not a finite number"))
+    } else if !(0.0..=1.0).contains(&raw) {
+        Err(format!("anti_tiling {raw} is outside [0, 1]"))
+    } else {
+        Ok(raw)
+    }
+}
+
+/// `Err` unless finite and in `0..=1` ([`SurfaceLayout::macro_hue`]).
+pub fn checked_macro_hue(raw: f32) -> Result<f32, String> {
+    if !raw.is_finite() {
+        Err(format!("macro_hue {raw} is not a finite number"))
+    } else if !(0.0..=1.0).contains(&raw) {
+        Err(format!("macro_hue {raw} is outside [0, 1]"))
+    } else {
+        Ok(raw)
+    }
+}
+
+/// `Err` unless both components are finite and within `+-MAX_OVERRIDE_SCROLL`
+/// ([`SurfaceLayout::scroll`]).
+pub fn checked_scroll(raw: [f32; 2]) -> Result<[f32; 2], String> {
+    if !raw.iter().all(|v| v.is_finite()) {
+        Err(format!("scroll {raw:?} is not finite"))
+    } else if raw.iter().any(|v| v.abs() > MAX_OVERRIDE_SCROLL) {
+        Err(format!("scroll {raw:?} is outside [-{MAX_OVERRIDE_SCROLL}, {MAX_OVERRIDE_SCROLL}] cells per second"))
+    } else {
+        Ok(raw)
+    }
+}
+
 impl Default for CustomSlotMeta {
     fn default() -> Self {
         Self {
@@ -613,6 +705,10 @@ impl Default for CustomSlotMeta {
             image_upright: false,
             world_uv: false,
             macro_strength: 0.0,
+            anti_tiling: 0.0,
+            scroll: [0.0; 2],
+            macro_hue: 0.0,
+            triplanar: false,
         }
     }
 }
@@ -622,8 +718,14 @@ impl Default for CustomSlotMeta {
 pub type CustomPbrLayerSlices<'a> = (&'a [u8], &'a [u8], &'a [u8], u32);
 
 /// An image-based material for [`AssetRegistry::set_material_override`]. Build it with
-/// [`MaterialOverride::new`] and set fields; it is `#[non_exhaustive]` so later fields (more maps)
-/// do not break games.
+/// [`MaterialOverride::new`] (the engine's own conventions: DirectX normals, legacy image layout)
+/// or [`MaterialOverride::gl_upright`] (OpenGL normals, upright images: glTF, Blender and the
+/// realism kit) and set fields or chain the `with_*` setters; it is `#[non_exhaustive]` so later
+/// fields (more maps) do not break games.
+///
+/// Overrides share the registry's texture pools with mesh textures: three layers of the `256`,
+/// `1024` or `2048` class per override, within that class's capacity and
+/// [`AssetRegistry::texture_budget`]; see [`crate::texture_pools`].
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct MaterialOverride {
@@ -650,6 +752,18 @@ pub struct MaterialOverride {
     pub world_uv: bool,
     /// Two-octave slow albedo/roughness variation in `0..=1` (world-UV slots only; default `0.0`).
     pub macro_strength: f32,
+    /// Stochastic tiling in `0..=1` that hides the repeat on large surfaces (world-UV slots only;
+    /// default `0.0`; see [`SurfaceLayout::anti_tiling`]).
+    pub anti_tiling: f32,
+    /// Image drift in cells per second along the surface's `u` and `v`, for flowing water, lava,
+    /// conveyor belts (default `[0.0, 0.0]`; see [`SurfaceLayout::scroll`]).
+    pub scroll: [f32; 2],
+    /// Slow warm / cool colour variation in `0..=1` (world-UV slots only; default `0.0`).
+    pub macro_hue: f32,
+    /// `true` to blend three projections on steep floors and ceilings, so cliffs do not stretch
+    /// the image (see [`SurfaceLayout::triplanar`]; needs `world_uv`, otherwise
+    /// [`AssetRegistry::set_material_override`] returns an error; default `false`).
+    pub triplanar: bool,
 }
 
 impl MaterialOverride {
@@ -666,7 +780,89 @@ impl MaterialOverride {
             image_upright: false,
             world_uv: false,
             macro_strength: 0.0,
+            anti_tiling: 0.0,
+            scroll: [0.0; 2],
+            macro_hue: 0.0,
+            triplanar: false,
         }
+    }
+
+    /// Like [`MaterialOverride::new`] for maps authored the way glTF, Blender and the realism kit
+    /// (`KitSurfaceEntry`) write them: [`NormalConvention::OpenGl`] and `image_upright = true`
+    /// (rows top-down, columns left to right as seen from the surface's front).
+    pub fn gl_upright(albedo: AtlasImage) -> Self {
+        Self { normal_convention: NormalConvention::OpenGl, image_upright: true, ..Self::new(albedo) }
+    }
+
+    /// Set the tangent-space normal map (read with `normal_convention`).
+    pub fn with_normal(mut self, normal: AtlasImage) -> Self {
+        self.normal = Some(normal);
+        self
+    }
+
+    /// Set the occlusion / roughness / metallic map (alpha masks the emission).
+    pub fn with_orm(mut self, orm: AtlasImage) -> Self {
+        self.orm = Some(orm);
+        self
+    }
+
+    /// Set the linear emissive colour and its strength.
+    pub fn with_emissive(mut self, emissive: [f32; 3], strength: f32) -> Self {
+        self.emissive = emissive;
+        self.emissive_strength = strength;
+        self
+    }
+
+    /// Set the image size in cells for a cell-local slot (`(0, 1]`).
+    pub fn with_scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    /// Sample floors, ceilings and walls in continuous patch texture space, one image every
+    /// `scale` cells (`(0, 64]`).
+    pub fn with_world_uv(mut self, scale: f32) -> Self {
+        self.world_uv = true;
+        self.scale = scale;
+        self
+    }
+
+    /// Set the slow albedo / roughness variation (`0..=1`, world-UV slots only).
+    pub fn with_macro_strength(mut self, macro_strength: f32) -> Self {
+        self.macro_strength = macro_strength;
+        self
+    }
+
+    /// Set the stochastic tiling strength (`0..=1`, world-UV slots only).
+    pub fn with_anti_tiling(mut self, anti_tiling: f32) -> Self {
+        self.anti_tiling = anti_tiling;
+        self
+    }
+
+    /// Set the image drift in cells per second along the surface's `u` and `v`.
+    pub fn with_scroll(mut self, scroll: [f32; 2]) -> Self {
+        self.scroll = scroll;
+        self
+    }
+
+    /// Set the slow warm / cool colour variation (`0..=1`, world-UV slots only).
+    pub fn with_macro_hue(mut self, macro_hue: f32) -> Self {
+        self.macro_hue = macro_hue;
+        self
+    }
+
+    /// Blend three projections on steep floors and ceilings (world-UV slots only; see
+    /// [`SurfaceLayout::triplanar`]).
+    pub fn with_triplanar(mut self, triplanar: bool) -> Self {
+        self.triplanar = triplanar;
+        self
+    }
+
+    /// Set the normal map convention and the image layout explicitly.
+    pub fn with_conventions(mut self, normal_convention: NormalConvention, image_upright: bool) -> Self {
+        self.normal_convention = normal_convention;
+        self.image_upright = image_upright;
+        self
     }
 }
 
@@ -723,8 +919,8 @@ pub struct AssetRegistry {
     /// value outside the range as 1.0.
     pub custom_pbr_scale: [f32; 256],
     /// Per material id `0..=254`: how its override images are laid on surfaces (side-car keys
-    /// `normal_convention`, `image_upright`, `world_uv`, `macro_strength`; `MaterialOverride`
-    /// fields). Uploaded with the overrides.
+    /// `normal_convention`, `image_upright`, `world_uv`, `macro_strength`, `anti_tiling`,
+    /// `scroll`, `macro_hue`, `triplanar`; `MaterialOverride` fields). Uploaded with the overrides.
     pub custom_pbr_layout: [SurfaceLayout; 256],
     /// Per material id: `tex_layer` word of the three layers
     /// [`AssetRegistry::set_material_override`] gave the slot, kept after a clear so the layers
@@ -769,6 +965,9 @@ pub struct AssetRegistry {
     huge_mesh_textures_revision: u64,
     huge_texture_capacity: usize,
     texture_budget: u64,
+    /// What happens when a `1024` / `2048` layer added from code finds its class full (see
+    /// [`AssetRegistry::set_texture_overflow`]).
+    pub(crate) texture_overflow: crate::TextureOverflow,
     /// Sprite kinds added from data, ids `sprite_kind::COUNT..` in this order.
     custom_sprite_kinds: Vec<CustomSpriteKind>,
     /// Decals added from data, ids `decal::COUNT..` in this order.
@@ -944,6 +1143,7 @@ impl AssetRegistry {
             huge_mesh_textures_revision: 0,
             huge_texture_capacity: HUGE_MESH_TEXTURE_LAYERS,
             texture_budget: DEFAULT_TEXTURE_BUDGET,
+            texture_overflow: crate::TextureOverflow::Demote,
             custom_sprite_kinds: Vec::new(),
             custom_decals: Vec::new(),
             vfx_revision: 0,
@@ -993,6 +1193,7 @@ impl AssetRegistry {
             huge_mesh_textures_revision: 0,
             huge_texture_capacity: HUGE_MESH_TEXTURE_LAYERS,
             texture_budget: DEFAULT_TEXTURE_BUDGET,
+            texture_overflow: crate::TextureOverflow::Demote,
             custom_sprite_kinds: Vec::new(),
             custom_decals: Vec::new(),
             vfx_revision: 0,
@@ -1003,6 +1204,28 @@ impl AssetRegistry {
     fn warn(&mut self, msg: String) {
         eprintln!("manifold-assets: warning: {msg}");
         self.warnings.push(msg);
+    }
+
+    /// Why a `1024` / `2048` layer does not fit its class array, naming the setter that raises it.
+    fn class_full_reason(&self, class: MeshTexClass) -> String {
+        match class {
+            MeshTexClass::Huge => format!(
+                "the 2048 array is full ({} layers; raise it with AssetRegistry::set_huge_texture_capacity)",
+                self.huge_texture_capacity
+            ),
+            _ => format!(
+                "the 1024 array is full ({} layers; raise it with AssetRegistry::set_large_texture_capacity)",
+                self.large_texture_capacity
+            ),
+        }
+    }
+
+    /// Why a layer does not fit [`AssetRegistry::texture_budget`], naming its setter.
+    fn budget_used_reason(&self) -> String {
+        format!(
+            "the texture budget of {} MiB is used (raise it with AssetRegistry::set_texture_budget)",
+            self.texture_budget / (1 << 20)
+        )
     }
 
     /// Load from `assets_dir`: every `.glb`/`.gltf` in `assets/meshes/` (replacing a built-in
@@ -1243,6 +1466,32 @@ impl AssetRegistry {
                         0.0
                     }
                 };
+                let mut world_only = |key: &str, checked: Option<Result<f32, String>>| match checked {
+                    None => 0.0,
+                    Some(Ok(v)) => {
+                        if v > 0.0 && !world_uv {
+                            reg.warn(format!("'{}': {key} needs world_uv", meta_path.display()));
+                        }
+                        v
+                    }
+                    Some(Err(e)) => {
+                        reg.warn(format!("'{}': {e}; using 0.0", meta_path.display()));
+                        0.0
+                    }
+                };
+                let anti_tiling = world_only("anti_tiling", meta.as_ref().map(|m| checked_anti_tiling(m.anti_tiling)));
+                let macro_hue = world_only("macro_hue", meta.as_ref().map(|m| checked_macro_hue(m.macro_hue)));
+                let scroll = match meta.as_ref().map(|m| checked_scroll(m.scroll)) {
+                    None => [0.0; 2],
+                    Some(Ok(v)) => v,
+                    Some(Err(e)) => {
+                        reg.warn(format!("'{}': {e}; using [0, 0]", meta_path.display()));
+                        [0.0; 2]
+                    }
+                };
+                if meta.as_ref().is_some_and(|m| m.triplanar) && !world_uv {
+                    reg.warn(format!("'{}': triplanar needs world_uv", meta_path.display()));
+                }
                 let layout = meta
                     .as_ref()
                     .map(|m| SurfaceLayout {
@@ -1250,6 +1499,10 @@ impl AssetRegistry {
                         image_upright: m.image_upright,
                         world_uv: m.world_uv,
                         macro_strength,
+                        anti_tiling,
+                        scroll,
+                        macro_hue,
+                        triplanar: m.triplanar && world_uv,
                     })
                     .unwrap_or(DEFAULT_LAYOUT);
                 let (e, s) = meta.map(|m| (m.emissive, m.emissive_strength)).unwrap_or(([0.0; 3], 1.0));
@@ -1265,6 +1518,7 @@ impl AssetRegistry {
                     emissive,
                     scale,
                     layout,
+                    crate::TextureOverflow::Demote,
                 ) {
                     reg.warn(format!("skipped custom PBR override '{}': {e}", def.slug));
                 }
@@ -1671,7 +1925,6 @@ impl AssetRegistry {
             let base_bytes = self.texture_bytes();
             let mut pending_bytes = 0u64;
             let mut admission_warnings: Vec<String> = Vec::new();
-            let budget_mib = self.texture_budget / (1 << 20);
 
             // 2. Huge (2048) layers in order: keep within huge capacity & texture budget, else demote to 1024.
             if !mesh.huge_textures.is_empty() {
@@ -1687,9 +1940,9 @@ impl AssetRegistry {
                     } else if self.huge_mesh_textures.len() + self.custom_pbr_huge_layers.len() + new_huge.len()
                         >= self.huge_texture_capacity
                     {
-                        Some(format!("the 2048 array is full ({} layers)", self.huge_texture_capacity))
+                        Some(self.class_full_reason(MeshTexClass::Huge))
                     } else if base_bytes + pending_bytes + MeshTexClass::Huge.bytes_with_mips() > self.texture_budget {
-                        Some(format!("the texture budget of {budget_mib} MiB is used"))
+                        Some(self.budget_used_reason())
                     } else {
                         None
                     };
@@ -1731,9 +1984,9 @@ impl AssetRegistry {
                         + new_large.len()
                         >= self.large_texture_capacity
                     {
-                        Some(format!("the 1024 array is full ({} layers)", self.large_texture_capacity))
+                        Some(self.class_full_reason(MeshTexClass::Large))
                     } else if base_bytes + pending_bytes + MeshTexClass::Large.bytes_with_mips() > self.texture_budget {
-                        Some(format!("the texture budget of {budget_mib} MiB is used"))
+                        Some(self.budget_used_reason())
                     } else {
                         None
                     };
@@ -2131,8 +2384,21 @@ impl AssetRegistry {
     /// [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] set. When the large array is at
     /// [`AssetRegistry::large_texture_capacity`], the picture is reduced to a `256x256` layer
     /// instead (area filter, with a warning in [`AssetRegistry::warnings`]) and that layer's
-    /// plain index is returned. Errors: wrong byte size, or no room in either array.
+    /// plain index is returned (a new `256x256` layer of its own; test the result with
+    /// [`crate::is_large_layer`] to see which it was). Under
+    /// [`crate::TextureOverflow::Error`] ([`AssetRegistry::set_texture_overflow`]), and always
+    /// with [`AssetRegistry::try_add_large_texture_layer`], a full array or a used-up
+    /// [`AssetRegistry::texture_budget`] is an error instead and nothing is stored. Errors: wrong
+    /// byte size, or no room in either array.
     pub fn add_large_texture_layer(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        self.add_large_texture_layer_with(rgba, self.texture_overflow)
+    }
+
+    pub(crate) fn add_large_texture_layer_with(
+        &mut self,
+        rgba: Vec<u8>,
+        overflow: crate::TextureOverflow,
+    ) -> Result<u32, String> {
         if rgba.len() != LARGE_MESH_TEX_BYTES {
             return Err(format!(
                 "large texture layers must be 1024x1024 RGBA8 ({LARGE_MESH_TEX_BYTES} bytes), got {} bytes",
@@ -2150,10 +2416,13 @@ impl AssetRegistry {
         }
         let reason =
             if self.large_mesh_textures.len() + self.custom_pbr_large_layers.len() >= self.large_texture_capacity {
-                format!("the 1024 array is full ({} layers)", self.large_texture_capacity)
+                self.class_full_reason(MeshTexClass::Large)
             } else {
-                format!("the texture budget of {} MiB is used", self.texture_budget / (1 << 20))
+                self.budget_used_reason()
             };
+        if overflow == crate::TextureOverflow::Error {
+            return Err(format!("large texture layer 1024x1024 not stored: {reason}"));
+        }
         let small = resample_rgba_box(LARGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, &rgba, crate::bvh::MESH_TEX_SIZE);
         let layer = self.add_texture_layer(small)?;
         self.warn(format!("large texture layer 1024x1024 stored at 256x256 (layer {layer}): {reason}"));
@@ -2162,8 +2431,18 @@ impl AssetRegistry {
 
     /// Append one `2048x2048` RGBA8 layer to the huge mesh texture array and return its class-`11`
     /// layer word. Demotes to `1024x1024` (and `256x256` if needed) with warnings when the huge
-    /// array capacity or texture budget would be exceeded.
+    /// array capacity or texture budget would be exceeded; under
+    /// [`crate::TextureOverflow::Error`], and always with
+    /// [`AssetRegistry::try_add_huge_texture_layer`], that is an error and nothing is stored.
     pub fn add_huge_texture_layer(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        self.add_huge_texture_layer_with(rgba, self.texture_overflow)
+    }
+
+    pub(crate) fn add_huge_texture_layer_with(
+        &mut self,
+        rgba: Vec<u8>,
+        overflow: crate::TextureOverflow,
+    ) -> Result<u32, String> {
         if rgba.len() != HUGE_MESH_TEX_BYTES {
             return Err(format!(
                 "huge texture layers must be 2048x2048 RGBA8 ({HUGE_MESH_TEX_BYTES} bytes), got {} bytes",
@@ -2181,30 +2460,38 @@ impl AssetRegistry {
         }
         let reason = if self.huge_mesh_textures.len() + self.custom_pbr_huge_layers.len() >= self.huge_texture_capacity
         {
-            format!("the 2048 array is full ({} layers)", self.huge_texture_capacity)
+            self.class_full_reason(MeshTexClass::Huge)
         } else {
-            format!("the texture budget of {} MiB is used", self.texture_budget / (1 << 20))
+            self.budget_used_reason()
         };
+        if overflow == crate::TextureOverflow::Error {
+            return Err(format!("huge texture layer 2048x2048 not stored: {reason}"));
+        }
         self.warn(format!("huge texture layer 2048x2048 stored at 1024x1024: {reason}"));
         let large = resample_rgba_box(HUGE_MESH_TEX_SIZE, HUGE_MESH_TEX_SIZE, &rgba, LARGE_MESH_TEX_SIZE);
-        self.add_large_texture_layer(large)
+        self.add_large_texture_layer_with(large, overflow)
     }
 
     /// Override material `slot` (`0..=254`) with images, in this registry only (a built-in slot
     /// changes for this registry, not for other games or registries). Native sizes above `256`
     /// enter the `1024` or `2048` texture-pool class (`custom_pbr_large_layers` /
     /// `custom_pbr_huge_layers`), demoting with a warning if the class capacity or
-    /// [`AssetRegistry::texture_budget`] would be exceeded; re-setting a slot reuses its layers.
+    /// [`AssetRegistry::texture_budget`] would be exceeded (an error under
+    /// [`crate::TextureOverflow::Error`]; [`AssetRegistry::material_override_side`] tells what a
+    /// slot got); re-setting a slot reuses its layers.
     /// Overrides set on `GameSession::assets` last for that session; set them on
     /// `LevelManager::assets_mut()` to keep them across level loads. Errors: slot 255; no free
     /// layers (`MAX_CUSTOM_PBR_LAYERS`); an image with zero size or whose `rgba` length is not
     /// `width * height * 4`; non-finite `emissive`, a negative or non-finite `emissive_strength`; a
-    /// `scale` outside `[0.001, 1]` (or `[0.001, 64]` with `world_uv`). On an error the registry is
-    /// unchanged.
+    /// `scale` outside `[0.001, 1]` (or `[0.001, 64]` with `world_uv`); a `macro_strength`,
+    /// `anti_tiling` or `macro_hue` outside `[0, 1]`; a `scroll` component that is not finite or
+    /// beyond `+-MAX_OVERRIDE_SCROLL`. On an error the registry is unchanged.
     ///
     /// Game ids (`GAME_MATERIAL_FIRST..=254`) can be any cell's `floor_mat`, `wall_mat` or
     /// `ceil_mat` (not a per-edge `EdgeVisuals::wall_mat`, which takes built-in ids only);
-    /// without an override they render with built-in material 127's look. The renderer picks a
+    /// without an override they render with built-in material 127's look and metallic 0 (a game id
+    /// never takes a built-in material's metallic; with an override and no ORM map it is roughness
+    /// 0.8, metallic 0, so an ORM map is only needed for per-texel values). The renderer picks a
     /// change up on the app's next frame (`Renderer::sync_material_overrides`), writing only this
     /// slot's three layers.
     pub fn set_material_override(&mut self, slot: u8, o: MaterialOverride) -> Result<(), String> {
@@ -2226,6 +2513,12 @@ impl AssetRegistry {
         }
         let scale = checked_slot_scale(o.scale, o.world_uv)?;
         let macro_strength = checked_macro_strength(o.macro_strength)?;
+        let anti_tiling = checked_anti_tiling(o.anti_tiling)?;
+        let scroll = checked_scroll(o.scroll)?;
+        let macro_hue = checked_macro_hue(o.macro_hue)?;
+        if o.triplanar && !o.world_uv {
+            return Err("triplanar needs world_uv".into());
+        }
         let own = self.materials.iter().find(|d| d.id == slot && slot < GAME_MATERIAL_FIRST);
         let (default_rough, default_metal) = own.map(|d| (d.roughness, d.metallic)).unwrap_or((0.8, 0.0));
         let (e, s) = (o.emissive, o.emissive_strength);
@@ -2234,6 +2527,10 @@ impl AssetRegistry {
             image_upright: o.image_upright,
             world_uv: o.world_uv,
             macro_strength,
+            anti_tiling,
+            scroll,
+            macro_hue,
+            triplanar: o.triplanar,
         };
         let label = format!("slot {slot}");
         self.put_override_images(
@@ -2247,8 +2544,22 @@ impl AssetRegistry {
             [e[0] * s, e[1] * s, e[2] * s, 1.0],
             scale,
             layout,
+            self.texture_overflow,
         )
-        .map_err(|e| format!("material slot {slot}: {e}"))
+        .map_err(|e| format!("material slot {slot}: {e}"))?;
+        // As for side-car files: the world-UV-only fields do nothing on a cell-local slot.
+        if !o.world_uv {
+            for (key, v) in [
+                ("macro_strength", macro_strength),
+                ("anti_tiling", anti_tiling),
+                ("macro_hue", macro_hue),
+            ] {
+                if v > 0.0 {
+                    self.warn(format!("material slot {slot}: {key} needs world_uv and is ignored"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Back to the procedural material; `false` when the slot had no override. Its layers stay
@@ -2458,6 +2769,7 @@ impl AssetRegistry {
                     emissive,
                     scale,
                     layout,
+                    crate::TextureOverflow::Demote,
                 )
                 .is_ok()
             {
@@ -2517,7 +2829,8 @@ impl AssetRegistry {
     /// from the native image sizes, demoting with a warning if the class capacity or
     /// [`AssetRegistry::texture_budget`] would be exceeded, reuses the slot's own or a freed triple
     /// in that class when available, and stamps the registry and layers with one new revision. On
-    /// an error (no free layers in the standard class) nothing changes.
+    /// an error (no free layers in the standard class, or a demotion under
+    /// `TextureOverflow::Error`) nothing changes.
     #[allow(clippy::too_many_arguments)]
     fn put_override_images(
         &mut self,
@@ -2531,13 +2844,13 @@ impl AssetRegistry {
         emissive: [f32; 4],
         scale: f32,
         layout: SurfaceLayout,
+        overflow: crate::TextureOverflow,
     ) -> Result<(), String> {
         let s = slot as usize;
         let requested = override_target_class(albedo, normal, orm);
         let mut class = requested;
         let mut reuse: Option<(usize, OverrideReuse)> = None;
         let mut demote_warnings: Vec<String> = Vec::new();
-        let budget_mib = self.texture_budget / (1 << 20);
 
         if class == MeshTexClass::Huge {
             if let Some(r) = self.find_reusable_override_triple(s, MeshTexClass::Huge) {
@@ -2545,13 +2858,14 @@ impl AssetRegistry {
             } else if self.huge_mesh_textures.len() + self.custom_pbr_huge_layers.len() + 3 > self.huge_texture_capacity
             {
                 demote_warnings.push(format!(
-                    "material override '{label}': 2048x2048 stored at 1024x1024: the 2048 array is full ({} layers)",
-                    self.huge_texture_capacity
+                    "material override '{label}': 2048x2048 stored at 1024x1024: {}",
+                    self.class_full_reason(MeshTexClass::Huge)
                 ));
                 class = MeshTexClass::Large;
             } else if self.texture_bytes() + 3 * MeshTexClass::Huge.bytes_with_mips() > self.texture_budget {
                 demote_warnings.push(format!(
-                    "material override '{label}': 2048x2048 stored at 1024x1024: the texture budget of {budget_mib} MiB is used"
+                    "material override '{label}': 2048x2048 stored at 1024x1024: {}",
+                    self.budget_used_reason()
                 ));
                 class = MeshTexClass::Large;
             }
@@ -2563,16 +2877,23 @@ impl AssetRegistry {
                 > self.large_texture_capacity
             {
                 demote_warnings.push(format!(
-                    "material override '{label}': 1024x1024 stored at 256x256: the 1024 array is full ({} layers)",
-                    self.large_texture_capacity
+                    "material override '{label}': 1024x1024 stored at 256x256: {}",
+                    self.class_full_reason(MeshTexClass::Large)
                 ));
                 class = MeshTexClass::Standard;
             } else if self.texture_bytes() + 3 * MeshTexClass::Large.bytes_with_mips() > self.texture_budget {
                 demote_warnings.push(format!(
-                    "material override '{label}': 1024x1024 stored at 256x256: the texture budget of {budget_mib} MiB is used"
+                    "material override '{label}': 1024x1024 stored at 256x256: {}",
+                    self.budget_used_reason()
                 ));
                 class = MeshTexClass::Standard;
             }
+        }
+        if overflow == crate::TextureOverflow::Error
+            && let Some(first) = demote_warnings.first()
+        {
+            // "... stored at ..." names what the lenient policy would have done.
+            return Err(first.replacen(" stored at ", " does not fit (it would be stored at ", 1) + ")");
         }
         if class == MeshTexClass::Standard {
             if let Some(r) = self.find_reusable_override_triple(s, MeshTexClass::Standard) {
@@ -4354,6 +4675,8 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
         post_profile: PostProfile::CleanModern,
         sky: SkySettings {
             enabled: true,
+            // The shipped level file's sun (the default was 2.6 when it was baked).
+            sun_intensity: 2.6,
             ..SkySettings::default()
         },
         fog_color: [0.06, 0.08, 0.11],
@@ -4805,6 +5128,8 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
         post_profile: PostProfile::RetroCamcorder,
         sky: SkySettings {
             enabled: false,
+            // The shipped level file's sun (the default was 2.6 when it was baked).
+            sun_intensity: 2.6,
             ..SkySettings::default()
         },
         fog_color: [0.05, 0.045, 0.028],
@@ -5133,6 +5458,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
         post_profile: PostProfile::HighContrastSciFi,
         sky: SkySettings {
             enabled: false,
+            // The shipped level file's sun (the default was 2.6 when it was baked).
+            sun_intensity: 2.6,
             ..SkySettings::default()
         },
         fog_color: [0.02, 0.05, 0.09],
@@ -5647,6 +5974,8 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
         post_profile: PostProfile::CinematicFilmic,
         sky: SkySettings {
             enabled: false,
+            // The shipped level file's sun (the default was 2.6 when it was baked).
+            sun_intensity: 2.6,
             ..SkySettings::default()
         },
         fog_color: [0.06, 0.032, 0.020],

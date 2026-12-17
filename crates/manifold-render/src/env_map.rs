@@ -231,6 +231,11 @@ impl EnvironmentMap {
         &self.texels
     }
 
+    /// The texels, for layers added in place by this crate (values must stay finite and `>= 0`).
+    pub(crate) fn texels_mut(&mut self) -> &mut [[f32; 3]] {
+        &mut self.texels
+    }
+
     /// Number of non-finite or negative channel values replaced by 0 in [`Self::new`].
     pub fn sanitized(&self) -> u64 {
         self.sanitized
@@ -839,10 +844,26 @@ pub fn write_environment_hdr(path: impl AsRef<Path>, map: &EnvironmentMap) -> Re
     std::fs::write(path, bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
+/// How much of its daylight brightness the physical-mode gradient sky keeps for a sun whose unit
+/// direction has height `sun_z`: `1` while the sun is up, then a smooth fall to `1e-4` by 18
+/// degrees below the horizon (the end of astronomical twilight) and that floor further down.
+///
+/// The direct sun is already off below the horizon, so without this a level whose sun has set
+/// kept a full daylight dome (issue #104).
+pub fn gradient_twilight_factor(sun_z: f32) -> f32 {
+    if !sun_z.is_finite() || sun_z >= 0.0 {
+        return 1.0;
+    }
+    let below = sun_z.clamp(-1.0, 0.0).asin().abs() / 18.0_f32.to_radians();
+    let t = below.min(1.0);
+    let s = t * t * (3.0 - 2.0 * t);
+    10.0_f32.powf(-4.0 * s)
+}
+
 /// Build the physical-mode gradient sky as a `w x h` equirectangular map in cd/m2.
 ///
 /// Upper hemisphere texels equal `env::gradient_sky_radiance(sky, d) * GRADIENT_SKY_NITS_PER_LUX
-/// * lux` (without clouds and without the sun disc). Lower hemisphere texels blend smoothly from
+/// * lux * gradient_twilight_factor(sun_dir.z)` (without clouds and without the sun disc). Lower hemisphere texels blend smoothly from
 /// the horizon radiance at the same azimuth into a Lambertian ground of `sky.ground_albedo` lit by
 /// the upper hemisphere and direct sun. Returns all zeros when `!sky.enabled`.
 pub fn gradient_sky_source(sky: &SkySettings, w: u32, h: u32) -> EnvironmentMap {
@@ -861,8 +882,8 @@ pub fn gradient_sky_source(sky: &SkySettings, w: u32, h: u32) -> EnvironmentMap 
     } else {
         def.sun_illuminance_lux
     };
-    let scale = GRADIENT_SKY_NITS_PER_LUX * lux;
     let sun = normalize3(sky.sun_dir).unwrap_or([0.0, 0.0, 1.0]);
+    let scale = GRADIENT_SKY_NITS_PER_LUX * lux * gradient_twilight_factor(sun[2]);
     let ground_albedo = [
         if sky.ground_albedo[0].is_finite() { sky.ground_albedo[0].clamp(0.0, 1.0) } else { 0.3 },
         if sky.ground_albedo[1].is_finite() { sky.ground_albedo[1].clamp(0.0, 1.0) } else { 0.3 },

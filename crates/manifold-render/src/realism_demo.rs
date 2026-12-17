@@ -41,7 +41,7 @@ use manifold_assets::realism_kit::{KitGroup, KitOptions, KitProfile, MemorySink,
 use manifold_assets::starter::MeshPlacement;
 use manifold_assets::{
     AssetRegistry, AtlasImage, CoordSpace, ImportReport, MaterialOverride, MeshAsset, MeshImportOptions, MeshNode,
-    MeshOrigin, NO_MESH_TEX, NormalConvention, PartBuilder, TextureSize, load_gltf_bytes_split_with_report,
+    MeshOrigin, NO_MESH_TEX, PartBuilder, TextureSize, load_gltf_bytes_split_with_report,
 };
 use manifold_core::builder::{Patch, WorldBuilder};
 use manifold_core::consts::{CELL_METERS, flag};
@@ -1002,19 +1002,7 @@ fn load_surface_override(
     let albedo = decode_png_rgba8(get(&entry.albedo)?, &entry.albedo)?;
     let normal = decode_png_rgba8(get(&entry.normal)?, &entry.normal)?;
     let orm = decode_png_rgba8(get(&entry.orm)?, &entry.orm)?;
-    let mut ov = MaterialOverride::new(albedo);
-    ov.normal = Some(normal);
-    ov.orm = Some(orm);
-    ov.scale = scale_cells;
-    ov.normal_convention = if entry.normal_convention.eq_ignore_ascii_case("directx") {
-        NormalConvention::DirectX
-    } else {
-        NormalConvention::OpenGl
-    };
-    ov.image_upright = entry.upright;
-    ov.world_uv = true;
-    ov.macro_strength = macro_strength;
-    Ok(ov)
+    Ok(entry.material_override(albedo, normal, orm).with_world_uv(scale_cells).with_macro_strength(macro_strength))
 }
 
 /// Build the budget or density courtyard + interior + side-room world.

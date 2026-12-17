@@ -82,9 +82,12 @@ struct CustomPbrSlots {
   emissive: array<vec4<f32>, 256>,
   // x = image size in cells (scale); y = normal convention, 0 = DirectX (green down, -Y; the engine's
   // own maps and the default), 1 = OpenGL (+Y) (R18a); z = image upright, 0 = today's orientation,
-  // 1 = upright (R18a); w = reserved (R46).
+  // 1 = upright (R18a); w = image drift along u in image repeats per second (0 = still; #130).
   params: array<vec4<f32>, 256>,
-  // x = world-UV scale in cells (0 = off, R19b); y = macro strength (R19b); z = detail/hex (R48); w = scroll (R51).
+  // x = world-UV scale in cells (0 = off, R19b); y = macro strength in 0..1 plus 2 * the 8-bit macro
+  // hue (slot_macro unpacks it; without hue it is the strength itself, R19b); z = stochastic tiling
+  // strength in 0..1 (0 = off; world-UV slots only); w = image drift along v in image repeats per
+  // second (any overridden slot).
   params2: array<vec4<f32>, 256>,
   // rgb = mean linear base colour (exact sRGB EOTF), a = mean roughness (R24a1).
   mean: array<vec4<f32>, 256>,

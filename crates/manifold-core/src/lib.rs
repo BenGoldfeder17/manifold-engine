@@ -7,7 +7,7 @@
 //!   AND impossible non-Euclidean manifolds (cone pillars, Möbius mirror corridors, pocket spaces,
 //!   hyperbolic tilings, endless ramps).
 //! - **CPU/GPU Mathematical Twin (`march`, `solid`, `gpu`, `wgsl`)**: Exact CPU ray marcher,
-//!   208-byte `GpuCell` layout, and generated WGSL shader prelude so CPU gameplay and GPU ray
+//!   224-byte `GpuCell` layout, and generated WGSL shader prelude so CPU gameplay and GPU ray
 //!   tracing agree pixel-for-pixel.
 //! - **Portal-Aware Collision (`motion`)**: Sliding cylinder movement that seamlessly transports
 //!   headings, velocities, and handedness across portals.
@@ -25,11 +25,14 @@ pub mod march;
 pub mod motion;
 pub mod portal;
 pub mod rng;
+pub mod sky;
 pub mod solid;
+pub mod splat;
 pub mod topo;
 pub mod validate;
 pub mod view;
 pub mod visuals;
+pub mod water;
 pub mod wgsl;
 pub mod world;
 
@@ -43,6 +46,8 @@ pub use march::{Hit, Surf, clear_line, is_open_sky_cell, march, march_physical};
 pub use motion::{Body, Moved, can_stand, try_move};
 pub use portal::{GlueHandle, RuntimePortal};
 pub use rng::Rng;
+pub use sky::physical_sky_notes;
+pub use splat::{FloorLine, FloorSplat};
 pub use topo::{
     EDGE_A, EDGE_N, EDGE_T, EuclideanEmbedding, Unfolded, V2, Xf, edge_xf, find_relative_xf, locate, unfold,
     unfold_all, vertex_ring,
@@ -53,8 +58,10 @@ pub use view::{
     PostEffectsState, PostProfile, SoundAt, SoundCue, SoundKind, SpriteInst, StatusText, hear,
 };
 pub use visuals::{EdgeVisuals, FrameTint};
+pub use water::WaterSurface;
 pub use world::{
-    ActorSpawnDef, Backdrop, Cell, CellId, ConstraintDef, ConstraintKind, DialogueChoiceDef, DialogueNodeDef, Edge,
-    EdgeKind, ForceFieldDef, ForceFieldKind, GeometryMode, HeightFog, LevelMeta, Light, NO_CELL, NpcBehavior,
-    NpcDisposition, NpcRole, NpcSpawnDef, Plane, Pose, SkyModel, SkySettings, World, sun_from_time,
+    ActorSpawnDef, Backdrop, Cell, CellId, CloudLayer, ConstraintDef, ConstraintKind, DialogueChoiceDef,
+    DialogueNodeDef, Edge, EdgeKind, ForceFieldDef, ForceFieldKind, GeometryMode, HeightFog, LevelMeta, Light,
+    MoonSettings, NO_CELL, NightSky, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, Plane, Pose, SkyModel,
+    SkySettings, World, sun_from_time,
 };

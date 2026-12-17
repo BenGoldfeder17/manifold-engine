@@ -1,5 +1,7 @@
 /target/
 /out/
+# OverrideCache::in_assets_dir (generated material override images)
+.cache/
 /third_party/dlss-sdk/
 website/node_modules/
 website/dist/

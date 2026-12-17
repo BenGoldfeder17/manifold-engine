@@ -113,7 +113,9 @@ impl<'a> Prepared<'a> {
         let blended_cells = (0..n_cells)
             .map(|id| {
                 let c = scene.world.cell(id as CellId);
-                c.floor_blend.filter(|b| b.check().is_ok()).map(|_| pack_cell(scene.world, &empty_bake, id as CellId))
+                let blended = c.floor_blend.is_some_and(|b| b.check().is_ok());
+                let splatted = c.floor_splat.is_some_and(|s| s.check().is_ok());
+                (blended || splatted).then(|| pack_cell(scene.world, &empty_bake, id as CellId))
             })
             .collect();
 
