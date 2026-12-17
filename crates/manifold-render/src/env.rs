@@ -529,6 +529,33 @@ fn sky_all_finite(s: &SkySettings) -> bool {
         && s.clouds.softness.is_finite()
 }
 
+/// The part of `sky` that `manifold_core::physical_sky_notes` reads (every other field at its
+/// default, and the values it only compares with zero or with their default reduced to that), so
+/// the notes check is not run again while a game animates the rest.
+pub(crate) fn sky_notes_inputs(sky: &SkySettings) -> SkySettings {
+    use manifold_core::world::{CloudLayer, HeightFog, MoonSettings, NightSky};
+    let def = SkySettings::default();
+    let flag = |on: bool| if on { 1.0 } else { 0.0 };
+    SkySettings {
+        enabled: sky.enabled,
+        zenith_color: sky.zenith_color,
+        horizon_color: sky.horizon_color,
+        sun_color: sky.sun_color,
+        sun_intensity: sky.sun_intensity,
+        sun_illuminance_lux: flag(sky.sun_illuminance_lux == def.sun_illuminance_lux),
+        model: sky.model,
+        height_fog: HeightFog { albedo: sky.height_fog.albedo, ..HeightFog::default() },
+        moon: MoonSettings { enabled: sky.moon.enabled, ..MoonSettings::default() },
+        night: NightSky {
+            airglow_lux: flag(sky.night.airglow_lux > 0.0),
+            stars: flag(sky.night.stars > 0.0),
+            ..NightSky::default()
+        },
+        clouds: CloudLayer { coverage: flag(sky.clouds.coverage > 0.0), ..CloudLayer::default() },
+        ..def
+    }
+}
+
 pub(crate) struct EnvState {
     buf: wgpu::Buffer,
     prev_exposure: Option<f32>,
@@ -583,9 +610,10 @@ impl EnvState {
     }
 
     /// Print (once each) and remember the stylised-only sky and fog values this physical frame
-    /// ignores. The check runs only when the settings it reads change, not when the sun moves.
+    /// ignores. The check runs only when the settings it reads change, not when a game animates
+    /// the sun, the moon, the clouds' drift, the stars or the lux.
     fn note_ignored_stylised(&mut self, scene: &FrameScene<'_>) {
-        let read = SkySettings { sun_dir: [0.0; 3], ..scene.sky };
+        let read = sky_notes_inputs(&scene.sky);
         let fog = [
             scene.fog_color[0].to_bits(),
             scene.fog_color[1].to_bits(),

@@ -179,8 +179,14 @@ pub fn physical_sky_notes(sky: &SkySettings, fog_color: [f32; 3], fog_density: f
         } else {
             String::new()
         };
+        // The gradient dome still draws its sun halo with `sun_intensity`; only the light ignores it.
+        let use_text = if sky.model == SkyModel::Gradient {
+            "only shapes the sun's halo in the SkyModel::Gradient dome under physical shading"
+        } else {
+            "is ignored by physical shading"
+        };
         out.push(format!(
-            "sky.sun_intensity = {} is ignored by physical shading: the sun stays at sun_illuminance_lux = {} \
+            "sky.sun_intensity = {} {use_text}: the sun's light stays at sun_illuminance_lux = {} \
              (clear noon). Set sun_illuminance_lux (SkySettings::lux_from_stylised({}) = {lux}){moon}",
             sky.sun_intensity, sky.sun_illuminance_lux, sky.sun_intensity
         ));
@@ -266,6 +272,16 @@ mod tests {
         let lux = SkySettings::lux_from_stylised(0.12);
         assert!((lux - 4_615.385).abs() < 0.01, "{lux}");
         assert!(notes[0].contains(&format!("{lux}")), "{}", notes[0]);
+    }
+
+    #[test]
+    fn the_sun_intensity_note_says_what_the_gradient_dome_still_uses_it_for() {
+        let notes = physical_sky_notes(&stylised_night(), LevelMeta::default().fog_color, 0.0);
+        assert!(notes[0].contains("sun's halo") && notes[0].contains("SkyModel::Gradient"), "{}", notes[0]);
+        assert!(!notes[0].contains("is ignored"), "{}", notes[0]);
+        let physical = SkySettings { model: SkyModel::Physical, ..stylised_night() };
+        let notes = physical_sky_notes(&physical, LevelMeta::default().fog_color, 0.0);
+        assert!(notes[0].contains("sun_intensity = 0.12 is ignored by physical shading"), "{}", notes[0]);
     }
 
     #[test]

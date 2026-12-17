@@ -365,6 +365,61 @@ fn issue_103_cancelled_build_stops_and_the_next_one_starts() {
     assert_eq!(settled.sky_sh, apply(&mut SkyCache::default(), &sky).sky_sh);
 }
 
+// Review of #104: the renderer re-runs the notes check only when a value it reads changes, so a
+// game animating the sun, the moon, the cloud drift, the stars or a non-default lux does not pay
+// for it every frame; and two settings with the same key always give the same notes.
+#[test]
+fn issue_104_notes_check_keys_on_what_it_reads() {
+    use crate::env::sky_notes_inputs;
+    let fog = [0.5, 0.5, 0.55];
+    let base =
+        SkySettings { enabled: true, sun_intensity: 0.12, sun_illuminance_lux: 4_000.0, ..SkySettings::default() };
+    let mut animated = base;
+    animated.sun_dir = dir_from_el_az(-12.0, 80.0);
+    animated.sun_illuminance_lux = 3_000.0;
+    animated.moon.dir = dir_from_el_az(40.0, 10.0);
+    animated.moon.illuminance_lux = 0.1;
+    animated.clouds.drift = [3.5, -1.0];
+    animated.night.star_yaw = 2.0;
+    animated.turbidity = 4.0;
+    assert_eq!(sky_notes_inputs(&animated), sky_notes_inputs(&base));
+
+    let mut variants = vec![base, animated, SkySettings { sun_illuminance_lux: 100_000.0, ..base }];
+    for edit in [
+        |s: &mut SkySettings| s.enabled = false,
+        |s: &mut SkySettings| s.sun_intensity = 2.6,
+        |s: &mut SkySettings| s.sun_color = [1.0, 0.5, 0.2],
+        |s: &mut SkySettings| s.zenith_color = [0.0, 0.0, 0.1],
+        |s: &mut SkySettings| s.horizon_color = [0.1, 0.0, 0.0],
+        |s: &mut SkySettings| s.model = SkyModel::Physical,
+        |s: &mut SkySettings| s.model = SkyModel::Map,
+        |s: &mut SkySettings| s.height_fog.albedo = [0.5, 0.6, 1.0],
+        |s: &mut SkySettings| s.moon.enabled = true,
+        |s: &mut SkySettings| s.night.airglow_lux = 0.002,
+        |s: &mut SkySettings| s.night.stars = 1.0,
+        |s: &mut SkySettings| s.clouds.coverage = 0.4,
+    ] {
+        for lux in [4_000.0, 100_000.0] {
+            let mut s = SkySettings { sun_illuminance_lux: lux, sun_color: [0.9, 0.9, 1.0], ..base };
+            edit(&mut s);
+            variants.push(s);
+        }
+    }
+    for a in &variants {
+        for b in &variants {
+            if sky_notes_inputs(a) == sky_notes_inputs(b) {
+                for density in [0.0, 0.1] {
+                    assert_eq!(
+                        manifold_core::physical_sky_notes(a, fog, density),
+                        manifold_core::physical_sky_notes(b, fog, density),
+                        "same key, different notes: {a:?} / {b:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn luminance(c: [f32; 3]) -> f32 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
