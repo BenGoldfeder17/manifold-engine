@@ -18,6 +18,7 @@ pub mod npc;
 mod players;
 pub mod session_audio;
 pub mod third_person;
+pub mod view_distance;
 pub mod weapon;
 
 pub use avatar::{AvatarClips, AvatarState, PlayerAvatar};
@@ -70,6 +71,7 @@ use manifold_ui::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+pub use view_distance::{VIEW_DISTANCE_MAX_CELLS, ViewDistances};
 
 /// Device-independent per-frame player controls (from Keyboard/Mouse, Gamepad, or Playtest Script).
 ///
@@ -685,13 +687,22 @@ impl ViewModelMount {
     }
 }
 
+/// Key in the session's warned set for `extra_meshes` handles of another registry.
+const STALE_MESH_HANDLE: &str = "<mesh handle of another registry>";
+
 /// A mesh the game draws this frame without an `Actor` (see `GameSession::extra_meshes`).
 /// Build it with `..ExtraMesh::default()`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExtraMesh {
     /// Mesh id in the session's `AssetRegistry`; an unknown id is not drawn and is reported once
-    /// in [`GameSession::setup_warnings`] by the next step.
+    /// in [`GameSession::setup_warnings`] by the next step. Ignored (leave it empty) when `mesh`
+    /// is set.
     pub mesh_id: String,
+    /// The mesh as a handle from `session.assets.mesh_handle(id)`, instead of `mesh_id`: `Copy`,
+    /// so a list rebuilt every frame allocates no `String` per entry (see
+    /// [`ExtraMesh::with_handle`]). A handle from another registry is not drawn and is reported
+    /// once in [`GameSession::setup_warnings`].
+    pub mesh: Option<manifold_assets::MeshHandle>,
     /// Position, yaw and mirror state in this world (`pose.cell` is the chart of `z`).
     pub pose: Pose,
     /// Height above the floor at the pose, or (with `absolute_z`) absolute in the pose's chart.
@@ -712,6 +723,17 @@ pub struct ExtraMesh {
     /// Animation clip by name (`None` = clip 0; an unknown name plays clip 0 and is reported once
     /// in [`GameSession::setup_warnings`]).
     pub anim_clip: Option<String>,
+    /// Animation clip by index (`MeshAsset::clip_index`), instead of `anim_clip` and without its
+    /// `String`; wins over `anim_clip` when both are set. An index the mesh does not have plays
+    /// clip 0.
+    pub clip: Option<u32>,
+    /// Do not draw the entry in a view whose camera is farther than this many cells from
+    /// `pose` (`0.0`, the default, = always drawn). Measured horizontally from the camera to the
+    /// pose, through portals ([`GameSession::view_distances`]); the mesh's own size is not
+    /// added, so give large meshes a larger distance. A culled entry is gone for every ray of
+    /// that view: it casts no shadow and is in no reflection. The count of entries culled in the
+    /// last frame built is [`GameSession::last_extra_meshes_culled`].
+    pub cull_distance: f32,
     pub highlighted: bool,
     /// Colour multiplied into the mesh's base colour (default `[1.0; 3]`, no change): each
     /// component is `0.0..=2.0` and multiplies the sRGB-encoded base colour, clamped to a valid
@@ -732,6 +754,7 @@ impl Default for ExtraMesh {
     fn default() -> Self {
         Self {
             mesh_id: String::new(),
+            mesh: None,
             pose: Pose::new(0, 0.5, 0.5, 0.0),
             z: 0.0,
             absolute_z: false,
@@ -741,12 +764,22 @@ impl Default for ExtraMesh {
             tilt: MeshTilt::NONE,
             anim_time: 0.0,
             anim_clip: None,
+            clip: None,
+            cull_distance: 0.0,
             highlighted: false,
             tint: [1.0; 3],
             opacity: 1.0,
             view_visibility: ViewVisibility::All,
             motion_key: 0,
         }
+    }
+}
+
+impl ExtraMesh {
+    /// An entry drawing the mesh behind `mesh` (from `session.assets.mesh_handle(id)`) at `pose`,
+    /// with every other field at its default and no heap allocation.
+    pub fn with_handle(mesh: manifold_assets::MeshHandle, pose: Pose) -> Self {
+        Self { mesh: Some(mesh), pose, ..Self::default() }
     }
 }
 
@@ -1471,6 +1504,8 @@ pub struct GameSession {
     pub extra_meshes: Vec<ExtraMesh>,
     /// Mesh ids of `extra_meshes` already reported as unknown.
     warned_extra_meshes: BTreeSet<String>,
+    /// Entries of `extra_meshes` left out by `cull_distance` in the last frame built.
+    extra_meshes_culled: std::sync::atomic::AtomicU32,
     pub dynamic_lights: Vec<DynamicLightDef>,
     transient_lights: Vec<TransientLight>,
     rules: Vec<RuleState>,
@@ -1659,6 +1694,7 @@ impl GameSession {
             particles: Vec::new(),
             extra_meshes: Vec::new(),
             warned_extra_meshes: BTreeSet::new(),
+            extra_meshes_culled: std::sync::atomic::AtomicU32::new(0),
             dynamic_lights,
             transient_lights: Vec::new(),
             rules,
@@ -4819,13 +4855,25 @@ impl GameSession {
         }
 
         // The game's own meshes, after the actors.
+        let cull = self.extra_mesh_cull_table(view);
+        let mut culled = 0u32;
         for e in &self.extra_meshes {
-            if !e.view_visibility.visible_in(view) || self.assets.mesh(&e.mesh_id).is_none() {
+            if !e.view_visibility.visible_in(view) {
                 continue;
             }
-            clips.push(clip_of(&e.mesh_id, e.anim_clip.as_deref()));
+            let Some(mesh) = self.extra_mesh_asset(e) else {
+                continue;
+            };
+            if cull.as_ref().is_some_and(|t| t.beyond(&e.pose, e.cull_distance)) {
+                culled += 1;
+                continue;
+            }
+            clips.push(match e.clip {
+                Some(c) => Some(c as usize).filter(|&c| c < mesh.clip_count()).unwrap_or(0),
+                None => e.anim_clip.as_deref().and_then(|c| mesh.clip_index(c)).unwrap_or(0),
+            });
             placements.push(MeshPlacement {
-                mesh_id: &e.mesh_id,
+                mesh_id: &mesh.id,
                 pose: e.pose,
                 z_offset: e.z,
                 absolute_z: e.absolute_z,
@@ -4842,24 +4890,82 @@ impl GameSession {
             });
         }
 
+        self.extra_meshes_culled.store(culled, std::sync::atomic::Ordering::Relaxed);
+
         debug_assert_eq!(clips.len(), placements.len());
         let mesh_frame = self.assets.build_gpu_frame_with_clips(&self.world, &placements, &clips);
         (mesh_frame, sprites)
     }
 
+    /// The mesh an `extra_meshes` entry draws: its handle's when it has one, else its id's.
+    fn extra_mesh_asset(&self, e: &ExtraMesh) -> Option<&manifold_assets::MeshAsset> {
+        match e.mesh {
+            Some(handle) => self.assets.mesh_by_handle(handle),
+            None => self.assets.mesh(&e.mesh_id),
+        }
+    }
+
+    /// The distance table `extra_meshes` entries with a `cull_distance` are tested against in
+    /// player `view`'s view; `None` when no entry visible in the view asks for culling (no flood
+    /// is run), or the view has no camera to measure from.
+    fn extra_mesh_cull_table(&self, view: usize) -> Option<ViewDistances> {
+        let range = self
+            .extra_meshes
+            .iter()
+            .filter(|e| e.view_visibility.visible_in(view) && e.cull_distance.is_finite())
+            .map(|e| e.cull_distance)
+            .fold(0.0f32, f32::max);
+        if range <= 0.0 {
+            return None;
+        }
+        self.view_distances(view, range).filter(|t| t.cells_reached() > 0)
+    }
+
+    /// Distances from the camera of player `view`'s view ([`GameSession::view_camera`]) to poses
+    /// within `range` cells of it, through portals: one flood over the cells in range, then a
+    /// cheap query per pose (`table.distance(&pose)`, `None` = beyond the range). It is what
+    /// `ExtraMesh::cull_distance` uses; a game can call it once a frame for its own distance
+    /// logic (spawning, far-mesh swaps). `None` when `view` is not a player.
+    pub fn view_distances(&self, view: usize, range: f32) -> Option<ViewDistances> {
+        (view < self.player_count()).then(|| ViewDistances::new(&self.world, &self.view_camera(view), range))
+    }
+
+    /// How many `extra_meshes` entries their `cull_distance` left out of the frame built last
+    /// ([`GameSession::build_visual_entities_for_view`]; with several views, of the view built
+    /// last).
+    pub fn last_extra_meshes_culled(&self) -> usize {
+        self.extra_meshes_culled.load(std::sync::atomic::Ordering::Relaxed) as usize
+    }
+
     /// Report (once each) `extra_meshes` entries whose mesh id the registry does not hold, or
     /// whose `anim_clip` names a clip their mesh lacks, in [`GameSession::setup_warnings`].
     fn check_extra_meshes(&mut self) {
-        let mut new = Vec::new();
+        let mut new: Vec<(String, Option<String>, String)> = Vec::new();
         for e in &self.extra_meshes {
-            match (self.assets.mesh(&e.mesh_id), e.anim_clip.as_deref()) {
+            if let Some(handle) = e.mesh {
+                // A handle names its mesh by index, and `clip` its clip: only a handle of another
+                // registry can be wrong, and all of those share one warning.
+                if self.assets.mesh_by_handle(handle).is_none()
+                    && !self.warned_extra_meshes.contains(STALE_MESH_HANDLE)
+                    && !new.iter().any(|(id, ..)| id == STALE_MESH_HANDLE)
+                {
+                    let msg = "extra_meshes: a mesh handle is not from this session's registry \
+                               (AssetRegistry::mesh_handle): not drawn"
+                        .to_string();
+                    new.push((STALE_MESH_HANDLE.to_string(), None, msg));
+                }
+                continue;
+            }
+            match (self.assets.mesh(&e.mesh_id), e.anim_clip.as_deref().filter(|_| e.clip.is_none())) {
                 (None, _) if !self.warned_extra_meshes.contains(&e.mesh_id) => {
                     let msg = format!("unknown mesh '{}' used by extra_meshes: not drawn", e.mesh_id);
                     new.push((e.mesh_id.clone(), None, msg));
                 }
+                // The warned set is searched by reference: an entry that keeps an unknown clip
+                // name costs no allocation per frame once it has been reported.
                 (Some(m), Some(clip))
                     if m.clip_index(clip).is_none()
-                        && !self.warned_anim_clips.contains(&(e.mesh_id.clone(), clip.to_string())) =>
+                        && !self.warned_anim_clips.iter().any(|(wm, wc)| *wm == e.mesh_id && wc == clip) =>
                 {
                     let names: Vec<&str> = (0..m.clip_count()).filter_map(|i| m.clip_name(i)).collect();
                     let msg = format!(

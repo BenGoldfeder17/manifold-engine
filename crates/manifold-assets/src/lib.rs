@@ -35,6 +35,7 @@ pub mod math;
 pub mod mesh_catalog;
 pub mod mesh_catalog_ext;
 pub mod mesh_catalog_mega;
+pub mod mesh_handle;
 pub mod mesh_material;
 pub mod mesh_texture;
 pub mod opacity_micromap;
@@ -105,6 +106,7 @@ pub use materials::{
     MaterialAssetDef, PbrTextureMaps, bake_material_swatch_rgba, bake_pbr_texture_maps, builtin_material_defs,
     cell_proc_metallic_wgsl, materials_wgsl,
 };
+pub use mesh_handle::MeshHandle;
 pub use mesh_material::{
     GpuMeshMaterial, MESH_MAT_ALPHA_CUTOFF_SHIFT, MESH_MAT_AUTHORED, MESH_MAT_DOUBLE_SIDED, MESH_MAT_GRAIN_OFF,
     MESH_MAT_GRAIN_ON, MESH_MAT_NORMAL_GREEN_DOWN, MESH_MAT_SAMPLED_EMITTER, MESH_MAT_SUBSURFACE_SHIFT, MESH_MAT_THIN,

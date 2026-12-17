@@ -640,6 +640,8 @@ pub struct AssetRegistry {
     pub root_dir: Option<PathBuf>,
     meshes: Vec<MeshAsset>,
     mesh_lookup: HashMap<String, usize>,
+    /// Identity the [`crate::MeshHandle`]s of this registry carry (shared by its clones).
+    handle_uid: u64,
     /// Split mesh groups (`<slug>` -> `["<slug>__0", "<slug>__1", ...]`), expanded transparently in
     /// [`AssetRegistry::build_gpu_frame`] / [`AssetRegistry::build_gpu_frame_with_clips`].
     mesh_groups: HashMap<String, Vec<String>>,
@@ -855,6 +857,7 @@ impl AssetRegistry {
             root_dir: None,
             meshes: builtins,
             mesh_lookup,
+            handle_uid: crate::mesh_handle::next_registry_uid(),
             mesh_groups: HashMap::new(),
             shadow_proxies: HashMap::new(),
             mesh_textures: Vec::new(),
@@ -900,6 +903,7 @@ impl AssetRegistry {
             root_dir: None,
             meshes: Vec::new(),
             mesh_lookup: HashMap::new(),
+            handle_uid: crate::mesh_handle::next_registry_uid(),
             mesh_groups: HashMap::new(),
             shadow_proxies: HashMap::new(),
             mesh_textures: Vec::new(),
@@ -1234,6 +1238,19 @@ impl AssetRegistry {
 
     pub fn mesh_index(&self, id: &str) -> Option<u16> {
         self.mesh_lookup.get(id).map(|&i| i as u16)
+    }
+
+    /// A `Copy` handle to mesh `id` of this registry (`None` for an unknown id), for code that
+    /// names the same mesh every frame without building a `String` (`ExtraMesh::mesh`).
+    pub fn mesh_handle(&self, id: &str) -> Option<crate::MeshHandle> {
+        let &idx = self.mesh_lookup.get(id)?;
+        Some(crate::MeshHandle { registry: self.handle_uid, index: idx as u32 })
+    }
+
+    /// The mesh `handle` names; `None` when the handle came from another registry (see
+    /// [`crate::MeshHandle`]).
+    pub fn mesh_by_handle(&self, handle: crate::MeshHandle) -> Option<&MeshAsset> {
+        (handle.registry == self.handle_uid).then(|| self.meshes.get(handle.index())).flatten()
     }
 
     /// Chunk mesh ids registered under split group `id` (`<id>__0`, `<id>__1`, ...), or an empty
