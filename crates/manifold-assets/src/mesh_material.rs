@@ -57,8 +57,8 @@ const _: () = assert!(std::mem::size_of::<GpuMeshMaterial>() == 64);
 /// For the triangles of a part whose material is in the table, physical shading takes roughness,
 /// metallic and emission from the material ([`MeshMaterial::roughness`], [`MeshMaterial::metallic`],
 /// [`MeshMaterial::emissive`]) and ignores the per-triangle values
-/// ([`crate::gltf_mesh::StaticTri::rough`], `metallic` and `emit`, which
-/// [`crate::gltf_mesh::PartBuilder`] writes). The triangle colour (`rgba`) and base texture still
+/// ([`crate::gltf_mesh::StaticTri::rough_emit`] (roughness and emission packed together) and
+/// [`crate::gltf_mesh::StaticTri::metallic`], which [`crate::gltf_mesh::PartBuilder`] writes). The triangle colour (`rgba`) and base texture still
 /// apply. Nothing is multiplied together, so set every value you care about on the material. A
 /// material that is not in the table (one that differs from the default only in roughness or
 /// metallic, say) is not used at all: the triangle values are drawn. Stylised shading uses a table
