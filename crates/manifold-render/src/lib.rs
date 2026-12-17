@@ -338,7 +338,7 @@ pub struct RenderConfig {
     /// [`PHYSICAL_PRIMARY_RANGE`] (160), which is also the largest value: the range can only be
     /// shortened (down to [`MIN_PRIMARY_RANGE`]), to save walk time in a foggy or enclosed level.
     /// Non-finite and negative values mean the default; [`RenderConfig::primary_range`] gives the
-    /// range in use. A ray that runs out while rising under open sky is sky; any other is a miss
+    /// range in use. A ray that runs out while level or rising under open sky is sky; any other is a miss
     /// (the fog colour in stylised shading, the far field in physical).
     #[serde(default)]
     pub view_range: f32,

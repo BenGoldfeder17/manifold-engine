@@ -92,3 +92,25 @@ fn a_rising_camera_boom_is_pulled_in_by_a_lower_lid() {
     let low = walk_segment(&world, c0, [0.5, 0.5, 0.5], unit([1.0, 0.0, 0.2]), 0.8, CAMERA_CLEARANCE).unwrap();
     assert!(!low.blocked && low.cell == c1, "{low:?}");
 }
+
+/// A lid is hit by a ray that rises relative to its plane, not only by an absolutely rising one:
+/// under a lid that slopes down along the ray a level (or even slightly falling) ray ends in
+/// sky, and above such a lid a level ray ends in sky at once.
+#[test]
+fn a_sloped_lid_stops_level_and_falling_rays_that_it_descends_toward() {
+    let (mut world, c0, _) = pair((mat::SKY, 1.4), (mat::SKY, 1.4));
+    // Lid 1 cell high over the cell centre, falling 1 per cell toward +x.
+    world.cells[c0 as usize].ceil = Plane { z: 1.0, gx: -1.0, gy: 0.0 };
+    for dz in [0.0, -0.05] {
+        let hit = march(&world, c0, [0.1, 0.5, 0.82], unit([1.0, 0.0, dz]), 10.0, 16);
+        assert_eq!(hit.surf, Surf::Sky, "dz {dz}: {hit:?}");
+        assert!(hit.t > 0.0, "dz {dz}: the lid is above the eye, so the ray flies a while first: {hit:?}");
+    }
+    // A level ray that starts above the sloped lid is sky at t = 0.
+    let hit = march(&world, c0, [0.5, 0.5, 4.0], unit([1.0, 0.0, 0.0]), 10.0, 16);
+    assert_eq!((hit.surf, hit.t), (Surf::Sky, 0.0), "{hit:?}");
+    // The same level ray under a flat lid is not stopped by it.
+    let (flat, f0, _) = pair((mat::SKY, 3.0), (mat::SKY, 3.0));
+    let hit = march(&flat, f0, [0.1, 0.5, 0.82], unit([1.0, 0.0, 0.0]), 10.0, 16);
+    assert_ne!(hit.surf, Surf::Sky, "{hit:?}");
+}

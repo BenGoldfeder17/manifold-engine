@@ -72,3 +72,28 @@ fn hits_within_range_are_marchs_hits() {
         assert_eq!(march_primary(&world, cell, o, d, RANGE, STEPS), march(&world, cell, o, d, RANGE, STEPS), "{d:?}");
     }
 }
+
+/// A shortened `view_range` turns every rising ray that would still have hit the far wall of an
+/// open-sky level into sky (stylised shading paints sky without fog), while a roofed level keeps
+/// a miss (the fog colour). This is why the docs only advise shortening the range where nothing
+/// tall stands beyond it.
+#[test]
+fn a_shortened_range_replaces_distant_walls_by_sky_under_open_sky_only() {
+    let room = |open_sky: bool| {
+        let mut b = WorldBuilder::new();
+        let p = b.euclidean_room(30, 3, 0.0, 18.0, mat::WHITE_TILE, mat::PLASTER, mat::CEIL_TILE, open_sky, 0);
+        (b.finish(LevelMeta::default()), p)
+    };
+    let (world, p) = room(true);
+    let (cell, o, d) = (p.at(0, 1), [0.5, 0.5, 0.82], along(0.05));
+    // Full range: the ray reaches the wall at the far end of the strip.
+    let full = march_primary(&world, cell, o, d, RANGE, STEPS);
+    assert_eq!(full.surf, Surf::Wall, "{full:?}");
+    // Range 8: the same ray is sky, though a wall stands behind the point where it stopped.
+    let short = march_primary(&world, cell, o, d, 8.0, STEPS);
+    assert_eq!(short.surf, Surf::Sky, "{short:?}");
+    // Under a roof the short range gives a miss (painted in the fog colour).
+    let (roofed, rp) = room(false);
+    let short = march_primary(&roofed, rp.at(0, 1), o, d, 8.0, STEPS);
+    assert_eq!(short.surf, Surf::Miss, "{short:?}");
+}
