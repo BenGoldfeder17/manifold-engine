@@ -151,7 +151,7 @@ fn a_restore_in_place_keeps_the_game_prompt() {
 /// above it).
 fn differing(a: &[u8], b: &[u8], w: u32, from_row: u32) -> usize {
     let skip = (w * from_row) as usize;
-    a.chunks_exact(4).zip(b.chunks_exact(4)).skip(skip).filter(|(x, y)| x != y).count()
+    a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).skip(skip).filter(|(x, y)| x != y).count()
 }
 
 #[test]

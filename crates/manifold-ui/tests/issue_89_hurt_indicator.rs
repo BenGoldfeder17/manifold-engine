@@ -16,7 +16,7 @@ fn ctx(alpha: f32, angle: Option<f32>) -> UiRenderContext {
 /// (x to the right, y down), and how many there are.
 fn changed(a: &[u8], b: &[u8]) -> (f32, f32, usize) {
     let (mut sx, mut sy, mut n) = (0.0f64, 0.0f64, 0usize);
-    for (i, (p, q)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
+    for (i, (p, q)) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).enumerate() {
         if p != q {
             sx += (i as u32 % W) as f64 - W as f64 / 2.0;
             sy += (i as u32 / W) as f64 - H as f64 / 2.0;
@@ -43,7 +43,7 @@ fn the_arc_sits_on_the_side_the_damage_came_from() {
 
     // Red, and inside a small square round the centre.
     let img = ui.render_rgba(&ctx(1.0, Some(0.0)), W, H);
-    for (i, (p, q)) in base.chunks_exact(4).zip(img.chunks_exact(4)).enumerate() {
+    for (i, (p, q)) in base.as_chunks::<4>().0.iter().zip(img.as_chunks::<4>().0).enumerate() {
         if p != q {
             let (px, py) = ((i as u32 % W) as i32 - W as i32 / 2, (i as u32 / W) as i32 - H as i32 / 2);
             assert!(px.abs() < 80 && py.abs() < 80, "the indicator stays near the centre: {px} {py}");
