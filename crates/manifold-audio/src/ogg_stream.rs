@@ -3,11 +3,10 @@
 //! late in the file, and ends every stream exactly at its final granule position. It can also
 //! record the stream's packets ([`PacketPlan`]) for a clip kept compressed ([`crate::VorbisClip`]).
 
-use crate::AudioClip;
+use crate::{AudioClip, ogg_headers};
 use lewton::VorbisError;
 use lewton::audio::{PreviousWindowRight, get_decoded_sample_count, read_audio_packet_generic};
 use lewton::header::{IdentHeader, SetupHeader, read_header_comment, read_header_ident, read_header_setup};
-use lewton::inside_ogg::read_headers;
 use lewton::samples::InterleavedSamples;
 use ogg::{Packet, PacketReader};
 use std::io::Cursor;
@@ -203,7 +202,10 @@ impl LinkEnd {
     }
 }
 
-/// Headers of a chain link whose identification packet is `first`.
+/// Headers of a chain link whose identification packet is `first` (also the first link's: this
+/// reads what `lewton::inside_ogg::read_headers` reads). The comment and setup headers are
+/// checked first ([`crate::ogg_headers`]): lewton would reserve memory from sizes they declare
+/// before it reads them, and a failed allocation aborts the process.
 fn read_link_headers(
     rdr: &mut PacketReader<Cursor<&[u8]>>,
     first: &Packet,
@@ -218,8 +220,12 @@ fn read_link_headers(
             }
         }
     };
-    read_header_comment(&next()?.data)?;
-    let setup = read_header_setup(&next()?.data, ident.audio_channels, (ident.blocksize_0, ident.blocksize_1))?;
+    let comment = next()?;
+    ogg_headers::check_comment(&comment.data)?;
+    read_header_comment(&comment.data)?;
+    let setup = next()?;
+    ogg_headers::check_setup(&setup.data)?;
+    let setup = read_header_setup(&setup.data, ident.audio_channels, (ident.blocksize_0, ident.blocksize_1))?;
     Ok((ident, setup))
 }
 
@@ -385,7 +391,16 @@ pub(crate) fn plan_stream(input: &[u8], pcm: bool) -> Result<(OggDecode, Option<
 /// The packet loop of [`decode_stream`] and [`plan_stream`].
 fn run_stream(input: &[u8], pcm: bool, plan: bool) -> Result<(OggDecode, Option<PacketPlan>), StreamError> {
     let mut rdr = PacketReader::new(Cursor::new(input));
-    let ((mut ident, _, mut setup), mut serial) = read_headers(&mut rdr).map_err(StreamError::Header)?;
+    let (mut ident, mut setup, mut serial) = rdr
+        .read_packet_expected()
+        .map_err(VorbisError::from)
+        .and_then(|first| {
+            let (ident, setup) = read_link_headers(&mut rdr, &first)?;
+            // As `lewton::inside_ogg::read_headers` does.
+            rdr.delete_unread_packets();
+            Ok((ident, setup, first.stream_serial()))
+        })
+        .map_err(StreamError::Header)?;
     let sample_rate = ident.audio_sample_rate;
     let mono = ident.audio_channels <= 1;
     let mut pwr = PreviousWindowRight::new();

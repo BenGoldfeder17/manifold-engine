@@ -54,7 +54,11 @@ a file cut short), the audio before the break is kept. Both are reported as warn
 when the file loads and by `manifold audio list` / `manifold audio validate`
 (`AudioCenter::load_warnings` in code; `decode_ogg_report` returns the counts for one file). It
 stays an error when nothing could be decoded, or when more than 8 packets and more than a
-quarter of the audio packets are unreadable (empty packets count for neither). Stems cut by a
+quarter of the audio packets are unreadable (empty packets count for neither). A header that
+declares more than its packet holds, or codebooks larger than any encoder writes (more than
+262,144 entries or 256 dimensions in one codebook or 2^20 entries in all, more than 2^21 vector
+values in one or 2^23 in all, a codeword longer than 32 bits), is an error too (in a later link of a chained file it stops the decode there); the
+decoder would otherwise try to reserve that memory, which can end the process. Stems cut by a
 skipped packet can end up with unequal lengths, which `validate` reports as usual.
 
 An entry in `audio/audio_center.toml` still overrides bus, gain and id (note that an

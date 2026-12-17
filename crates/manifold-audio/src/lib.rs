@@ -24,6 +24,7 @@ mod director;
 mod emitters;
 mod export;
 mod limiter;
+mod ogg_headers;
 mod ogg_stream;
 pub mod palette;
 mod resample;

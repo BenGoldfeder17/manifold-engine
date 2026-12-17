@@ -1,31 +1,33 @@
-//! Issue 174, follow-up: a damaged or hostile Ogg Vorbis file never panics the decoder. A packet
-//! whose mode number points past the stream's last mode used to panic inside lewton's
+//! Issue 174, follow-up: damaged Ogg Vorbis packets do not panic the decoder. A packet whose
+//! mode number points past the stream's last mode used to panic inside lewton's
 //! `get_decoded_sample_count` (it indexes the mode table without a check) before the packet was
-//! tried; such a packet is now skipped like any other unreadable packet. Every byte-level
-//! damage below goes through `decode_ogg`, `decode_ogg_report`, `VorbisClip` and the Audio
-//! Center's file loading inside `catch_unwind`.
+//! tried; such a packet is now skipped like any other unreadable packet. The damage test runs
+//! each case through `decode_ogg`, `decode_ogg_report` and `VorbisClip` (whole and partial
+//! decodes) inside `catch_unwind`; the bad-mode file also goes through the Audio Center's file
+//! loading. Headers that declare sizes the packet cannot back, which used to abort the process
+//! (no panic to catch), are covered in `issue_174_ogg_hostile_headers`.
 
 use crate::ogg_pages::{Page, build, fixture, parse};
 use manifold_audio::{AudioCenter, VorbisClip, decode_ogg, decode_ogg_report};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// Bits of `bytes`, least significant bit of each byte first (Vorbis bit packing).
-fn bits_of(bytes: &[u8]) -> Vec<bool> {
+pub(crate) fn bits_of(bytes: &[u8]) -> Vec<bool> {
     bytes.iter().flat_map(|&b| (0..8).map(move |i| b >> i & 1 == 1)).collect()
 }
 
 /// Bytes of `bits` (least significant bit first), the last byte padded with zero bits.
-fn bytes_of(bits: &[bool]) -> Vec<u8> {
+pub(crate) fn bytes_of(bits: &[bool]) -> Vec<u8> {
     bits.chunks(8).map(|c| c.iter().enumerate().fold(0u8, |b, (i, &x)| b | (x as u8) << i)).collect()
 }
 
 /// `width` bits of `value`, least significant first.
-fn push_bits(bits: &mut Vec<bool>, value: u32, width: usize) {
+pub(crate) fn push_bits(bits: &mut Vec<bool>, value: u32, width: usize) {
     bits.extend((0..width).map(|i| value >> i & 1 == 1));
 }
 
 /// Position of the header packet `k` (0 ident, 1 comment, 2 setup) as (page, packet).
-fn header_packet(pages: &[Page], k: usize) -> (usize, usize) {
+pub(crate) fn header_packet(pages: &[Page], k: usize) -> (usize, usize) {
     let mut seen = 0;
     for (i, p) in pages.iter().enumerate() {
         if k < seen + p.packets.len() {
@@ -90,7 +92,7 @@ fn audio_packets(pages: &[Page]) -> Vec<(usize, usize)> {
 }
 
 /// Runs every decoder on `bytes` and returns the panic message, if one panicked.
-fn decode_everything(bytes: &[u8]) -> Option<String> {
+pub(crate) fn decode_everything(bytes: &[u8]) -> Option<String> {
     let run = catch_unwind(AssertUnwindSafe(|| {
         let _ = decode_ogg(bytes);
         let _ = decode_ogg_report(bytes);

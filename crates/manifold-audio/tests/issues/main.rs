@@ -16,4 +16,5 @@ mod issue_171_catalog_counts;
 mod issue_173_ogg_granule_trim;
 mod issue_174_ogg_bad_packet;
 mod issue_174_ogg_empty_packets;
+mod issue_174_ogg_hostile_headers;
 mod issue_174_ogg_hostile_packets;
