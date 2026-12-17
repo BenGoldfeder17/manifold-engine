@@ -70,8 +70,8 @@ fn crossed_cards(id: &str, cards: usize, yaw: f32, jitter: f32, rng: &mut Rng, b
     finish_mesh(id, pb, !back_faces)
 }
 
-/// A closed 0.3-cell emissive box, single-sided, with its normals pointing out or in.
-fn emissive_box(id: &str, inward: bool) -> MeshAsset {
+/// A closed 0.3-cell emissive box, single- or double-sided, with its normals pointing out or in.
+fn emissive_box(id: &str, inward: bool, double_sided: bool) -> MeshAsset {
     let mut pb = PartBuilder::new(0);
     pb.set_texture(NO_MESH_TEX);
     pb.set_metallic(0.0);
@@ -93,7 +93,7 @@ fn emissive_box(id: &str, inward: bool) -> MeshAsset {
             pb.add_quad([at(lo, lo), at(hi, lo), at(hi, hi), at(lo, hi)], n, [1.0, 1.0, 1.0, 1.0], 0.9, 0.0);
         }
     }
-    finish_mesh(id, pb, false)
+    finish_mesh(id, pb, double_sided)
 }
 
 fn frame_for(mesh: MeshAsset, world: &World) -> MeshGpuFrame {
@@ -148,9 +148,24 @@ fn back_to_back_single_sided_cards_fit_a_sphere_light() {
 #[test]
 fn inward_facing_shell_is_still_left_unextracted_and_outward_box_is_a_sphere() {
     let world = test_world();
-    let inward = frame_for(emissive_box("furnace", true), &world);
+    let inward = frame_for(emissive_box("furnace", true, false), &world);
     assert!(inward.emissive_lights.is_empty(), "an inward-facing glowing shell must not become a sphere light");
-    let outward = frame_for(emissive_box("lantern", false), &world);
+    let outward = frame_for(emissive_box("lantern", false, false), &world);
+    assert_eq!(outward.emissive_lights.len(), 1);
+    assert_eq!(outward.emissive_lights[0].shape, EmissiveLightShape::Sphere);
+}
+
+/// A double-sided lining authored facing inward (a furnace or glowing room around the receivers,
+/// as in the R30b closed-furnace test) glows into the cavity it encloses: a sphere light at its
+/// centre would light that cavity a second time, so it stays unextracted. Its faces lie well off
+/// the centroid, so they vote, unlike crossed cards through it; authored facing outward it is
+/// still a glowing box (a lantern) and fits one sphere light.
+#[test]
+fn double_sided_inward_lining_is_left_unextracted_and_outward_box_is_a_sphere() {
+    let world = test_world();
+    let lining = frame_for(emissive_box("furnace_lining", true, true), &world);
+    assert!(lining.emissive_lights.is_empty(), "a double-sided inward-facing lining must not become a sphere light");
+    let outward = frame_for(emissive_box("lantern_2s", false, true), &world);
     assert_eq!(outward.emissive_lights.len(), 1);
     assert_eq!(outward.emissive_lights[0].shape, EmissiveLightShape::Sphere);
 }

@@ -2280,9 +2280,13 @@ fn ray_aabb_intersects(o: [f32; 3], d: [f32; 3], lo: [f32; 3], hi: [f32; 3], t_m
 const EMISSIVE_STYL_TO_NITS: f32 = 614.4;
 const EMISSIVE_CELL_AREA_M2: f32 = 4.0;
 const EMISSIVE_FACE_OFFSET_CELLS: f32 = 0.005;
-/// Flux-weighted mean cosine between the single-sided emissive triangles' normals and their
-/// offsets from the emitter's centroid below which a 3D emitter counts as an inward-facing shell.
+/// Flux-weighted mean cosine between the voting emissive triangles' normals and their offsets
+/// from the emitter's centroid below which a 3D emitter counts as an inward-facing shell.
 const EMISSIVE_HOLLOW_MEAN_COS: f64 = -0.25;
+/// `|cos|` between a double-sided emissive triangle's normal and its offset from the emitter's
+/// centroid below which its plane counts as passing through the centroid (a crossed card), so it
+/// does not vote in the hollow-shell test.
+const EMISSIVE_CARD_MAX_COS: f32 = 0.5;
 
 fn vec3_len(v: [f32; 3]) -> f32 {
     dot3(v, v).sqrt()
@@ -2713,23 +2717,26 @@ fn fit_emissive_mesh_tris(
     // (orb, bulb, lantern). Inward-facing hollow enclosures (normals pointing toward the centroid,
     // such as glowing cavities or furnace shells) cannot be represented by an outward sphere at
     // their centre; leave them un-extracted so bounce and reflection hits keep their true geometry.
-    // Only single-sided triangles vote: a double-sided triangle radiates both ways, so it can
-    // never be an inward-facing shell, and for crossed cards through the centroid its
-    // `dot(normal, offset)` is rounding noise. The shell is rejected only on a clear majority
-    // (flux-weighted mean cosine below `EMISSIVE_HOLLOW_MEAN_COS`), never on the sign of a sum
-    // near zero.
+    // Triangles vote by their authored normals, and the shell is rejected only on a clear
+    // majority (flux-weighted mean cosine below `EMISSIVE_HOLLOW_MEAN_COS`), never on the sign of
+    // a sum near zero. A double-sided triangle votes only when its plane passes clearly off the
+    // centroid (`EMISSIVE_CARD_MAX_COS`): for crossed cards through the centroid its
+    // `dot(normal, offset)` is rounding noise, but the double-sided lining of a closed box still
+    // glows into the cavity it encloses, which a sphere light at the centre would light again.
     let mut outward_sum = 0.0f64;
     let mut outward_weight = 0.0f64;
     for t in &tris_em {
-        if t.double_sided {
-            continue;
-        }
         let d = sub3(t.c, centroid);
         let d_len = vec3_len(d);
-        if d_len > 1.0e-5 {
-            outward_sum += t.w * f64::from(dot3(t.n, d) / d_len);
-            outward_weight += t.w;
+        if d_len <= 1.0e-5 {
+            continue;
         }
+        let cos = dot3(t.n, d) / d_len;
+        if t.double_sided && cos.abs() < EMISSIVE_CARD_MAX_COS {
+            continue;
+        }
+        outward_sum += t.w * f64::from(cos);
+        outward_weight += t.w;
     }
     if outward_weight > 0.0 && outward_sum < EMISSIVE_HOLLOW_MEAN_COS * outward_weight {
         return Vec::new();
