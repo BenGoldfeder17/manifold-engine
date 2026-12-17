@@ -2120,10 +2120,6 @@ fn redraw_schedule(policy: RedrawPolicy, last_redraw: Instant, now: Instant) -> 
     }
 }
 
-/// Whether a frame drawn under `policy` runs the game. A throttled frame runs a paused or
-/// finished session (the pause menu that focus loss opens) but not one that is still `Playing`
-/// (focus was lost while a dialogue kept the menu shut), so the world does not go on in slow
-/// motion in the background. Paused windows draw no frames.
 /// The window loop's per-frame hand-off to the audio engine: the luminaire hum gain (the
 /// session's `ambient_hum_gain()`, from `session.audio.ambient_hum`; applied on every frame,
 /// stepped or not, also while paused) and, when the game stepped, the frame's sound cues and
@@ -2135,6 +2131,10 @@ fn apply_frame_audio(audio: &AudioEngine, hum: f32, step_out: Option<&SessionSte
     }
 }
 
+/// Whether a frame drawn under `policy` runs the game. A throttled frame runs a paused or
+/// finished session (the pause menu that focus loss opens) but not one that is still `Playing`
+/// (focus was lost while a dialogue kept the menu shut), so the world does not go on in slow
+/// motion in the background. Paused windows draw no frames.
 fn frame_ticks_game(policy: RedrawPolicy, status: GameStatus) -> bool {
     match policy {
         RedrawPolicy::Continuous => true,
