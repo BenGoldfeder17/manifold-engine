@@ -19,6 +19,7 @@ pub mod npc;
 mod players;
 pub mod session_audio;
 pub mod third_person;
+pub mod view_model_attach;
 pub mod weapon;
 
 pub use avatar::{AvatarClips, AvatarState, PlayerAvatar};
@@ -33,6 +34,7 @@ pub use npc::{
 };
 pub use session_audio::{AudioCommand, AudioEmitterDef, SessionAudio};
 pub use third_person::{OWN_BODY_HIDE_DIST, PlayerView, THIRD_PERSON_AIM_RANGE, ThirdPersonRig, ViewMode};
+pub use view_model_attach::ViewModelAttach;
 pub use weapon::{
     CarriedWeapon, FireMode, MuzzleFlash, WeaponBlast, WeaponDef, WeaponProjectile, WeaponRecoil, WeaponSounds,
 };
@@ -600,6 +602,12 @@ pub struct Actor {
     /// physics, projectiles and blasts run), cannot be interacted
     /// with, pushed or hit by projectiles, and runs no archetype behaviour.
     pub view_model: Option<ViewModelMount>,
+    /// `Some` attaches this actor's mesh to another view-model actor (an arm on the tool it
+    /// holds): it is placed in the parent's model frame every frame, so it follows the parent's
+    /// mount as one rigid piece, is drawn in the parent holder's view, and is a view model in
+    /// every other respect ([`Actor::is_view_model`]). Ignored when `view_model` is `Some`.
+    /// While the parent is missing, dead or not a view model, it is not drawn.
+    pub view_model_parent: Option<ViewModelAttach>,
     /// In which split-screen views the actor is drawn (default: every view). Used by
     /// [`GameSession::build_visual_entities_for_view`].
     pub view_visibility: ViewVisibility,
@@ -914,6 +922,7 @@ impl Actor {
             tilt: MeshTilt::new(def.pitch, def.roll),
             emits_light: def.emits_light,
             view_model: None,
+            view_model_parent: None,
             view_visibility: ViewVisibility::All,
         }
     }
@@ -1464,6 +1473,8 @@ pub struct GameSession {
     pub extra_meshes: Vec<ExtraMesh>,
     /// Mesh ids of `extra_meshes` already reported as unknown.
     warned_extra_meshes: BTreeSet<String>,
+    /// Ids of attached view models already reported for a parent that cannot hold them.
+    warned_view_model_parents: BTreeSet<String>,
     pub dynamic_lights: Vec<DynamicLightDef>,
     /// Every local player's flashlight: colour (linear RGB), cone (`spot_cos`), reach (`range`,
     /// cells) and strength (`candela` in physical shading, `intensity` in stylised shading).
@@ -1661,6 +1672,7 @@ impl GameSession {
             particles: Vec::new(),
             extra_meshes: Vec::new(),
             warned_extra_meshes: BTreeSet::new(),
+            warned_view_model_parents: BTreeSet::new(),
             dynamic_lights,
             flashlight: FlashlightState::default(),
             flashlight_mode: FlashlightMode::Headlamp,
@@ -1844,7 +1856,7 @@ impl GameSession {
     /// model) is reported once per id in [`GameSession::setup_warnings`].
     pub fn spawn_actor(&mut self, actor: Actor) {
         if actor.body_id.is_none()
-            && actor.view_model.is_none()
+            && !actor.is_view_model()
             && matches!(actor.archetype, ActorArchetype::StalkerAi | ActorArchetype::DefenseTurret)
             && self.warned_bodyless.insert(actor.id.clone())
         {
@@ -2856,7 +2868,7 @@ impl GameSession {
     /// rule reacts to interacting with it. Crates, barrels, turrets and view models are not
     /// interactable.
     pub fn actor_is_interactable(&self, actor: &Actor) -> bool {
-        actor.view_model.is_none()
+        !actor.is_view_model()
             && (matches!(
                 actor.tag.as_deref(),
                 Some("pickup" | "interactable" | "relic" | "loot" | "objective_beacon" | "keycard")
@@ -2871,7 +2883,7 @@ impl GameSession {
     /// caught in a blast during this one.
     fn remove_view_model_bodies(&mut self) {
         for actor in &mut self.actors {
-            if actor.view_model.is_some()
+            if actor.is_view_model()
                 && let Some(bid) = actor.body_id.take()
             {
                 self.physics.remove_body(bid);
@@ -3330,6 +3342,7 @@ impl GameSession {
         self.check_anim_clips();
         self.check_view_rigs();
         self.check_extra_meshes();
+        self.check_view_model_parents();
         self.remove_view_model_bodies();
         let dt = dt.clamp(0.0, 0.1);
         let mut events = Vec::new();
@@ -3977,7 +3990,7 @@ impl GameSession {
                 continue;
             }
             // A view model is drawn at the camera and must not collide, be pushed or be shot.
-            if actor.view_model.is_some() {
+            if actor.is_view_model() {
                 if let Some(bid) = actor.body_id.take() {
                     self.physics.remove_body(bid);
                 }
@@ -4015,7 +4028,7 @@ impl GameSession {
         let world_len = self.world.len();
 
         for actor in &mut self.actors {
-            if !actor.alive || (actor.view_model.is_none() && (actor.pose.cell as usize) >= world_len) {
+            if !actor.alive || (!actor.is_view_model() && (actor.pose.cell as usize) >= world_len) {
                 continue;
             }
             let t = players::nearest_target(&targets, actor.pose.cell, [actor.pose.x, actor.pose.y]);
@@ -4028,7 +4041,7 @@ impl GameSession {
                 1.0
             };
             actor.anim_time += dt * speed_mult;
-            if actor.view_model.is_some() {
+            if actor.is_view_model() {
                 continue; // animates, but runs no turret or stalker behaviour
             }
 
@@ -4657,8 +4670,9 @@ impl GameSession {
             if !a.alive || !a.view_visibility.visible_in(view) {
                 continue;
             }
-            if let Some(mount) = &a.view_model {
-                if mount.player == view
+            if a.is_view_model() {
+                if let Some(mount) = self.view_model_mount(a)
+                    && mount.player == view
                     && let Some(view_camera) = &view_camera
                     && let Some(mesh_id) = &a.mesh_asset
                     && self.assets.mesh(mesh_id).is_some()

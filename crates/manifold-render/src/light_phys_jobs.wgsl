@@ -1433,7 +1433,13 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
   let occlusion = unpack2x16unorm((*pp).occ_gi_pad).x;
   var diff_out = vec3<f32>(0.0);
   if (!is_glass) {
-    let primary_sh = probe_atlas_sh(h_cell, h_pos, shade_n, true);
+    // A view model takes its indirect light from the probes around the camera that holds it:
+    // its own surface may lie outside the camera's cell or beyond a wall, where strict probe
+    // visibility would reject every probe.
+    let hit_vm = ((*pp).hit_meta & PP_META_VIEW_MODEL) != 0u;
+    let pr_cell = select(h_cell, min(u.counts.x, max(u.counts.y, 1u) - 1u), hit_vm);
+    let pr_pos = select(h_pos, u.cam_pos_tan.xyz, hit_vm);
+    let primary_sh = probe_atlas_sh(pr_cell, pr_pos, shade_n, true);
     var indirect: vec3<f32>;
     if (probes_active) {
       let has_near = quality >= 2u && gi_done && slot_state((*pp).slot_b) == SLOT_HIT;
@@ -1444,21 +1450,21 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
         pr_irr = probe_eval_sh_irradiance(primary_sh, shade_n);
         pr_rad = probe_eval_sh_radiance(primary_sh, gi_dir);
       } else {
-        pr_irr = probe_fill_irradiance(h_cell, h_pos, shade_n);
+        pr_irr = probe_fill_irradiance(pr_cell, pr_pos, shade_n);
         pr_rad = pr_irr / PI;
       }
       indirect = select(pr_irr / PI, max(pr_irr / PI + (gi_sum - pr_rad), vec3<f32>(0.0)), has_near);
     } else if (quality == 3u && gi_done) {
       indirect = gi_sum;
     } else {
-      indirect = probe_fill_irradiance(h_cell, h_pos, shade_n) / PI;
+      indirect = probe_fill_irradiance(pr_cell, pr_pos, shade_n) / PI;
     }
     indirect = indirect * occlusion;
     diff_out = ((*pp).diff + indirect) * pp_mat_kd(pp);
 
-    if (quality >= 1u
-        && (rough >= REFLECT_MAX_ROUGHNESS || quality < 2u)
-        && ((*pp).hit_meta & PP_META_VIEW_MODEL) == 0u) {
+    // Indirect specular from the probes for pixels that cast no reflection ray: rough surfaces,
+    // every surface below quality High, and view models at any roughness (they cast no rays).
+    if (quality >= 1u && (hit_vm || rough >= REFLECT_MAX_ROUGHNESS || quality < 2u)) {
       let view_dir = decode_oct_normal(unpack2x16snorm((*pp).view_dir_oct));
       let f0 = pp_mat_f0(pp);
       let ndv = clamp(dot(shade_n, view_dir), 0.0, 1.0);
@@ -1470,7 +1476,7 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
         let k1 = mix(1.0, 2.0 / 3.0, clamp(rough * rough, 0.0, 1.0));
         probe_rad = probe_eval_sh_spec(primary_sh, r_dir, k1);
       } else {
-        probe_rad = probe_fill_irradiance(h_cell, h_pos, r_dir) / PI;
+        probe_rad = probe_fill_irradiance(pr_cell, pr_pos, r_dir) / PI;
       }
       (*pp).spec = (*pp).spec + dfg * probe_rad * spec_occ;
     }

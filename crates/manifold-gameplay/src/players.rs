@@ -354,8 +354,16 @@ impl GameSession {
             self.dialogue_player -= 1;
         }
         let mut dropped = Vec::new();
+        // The guest's view models go with it, and so does what is attached to them.
+        let held: Vec<String> = self
+            .actors
+            .iter()
+            .filter(|a| a.view_model.as_ref().is_some_and(|m| m.player == i))
+            .map(|a| a.id.clone())
+            .collect();
         self.actors.retain(|a| {
-            let gone = a.view_model.as_ref().is_some_and(|m| m.player == i);
+            let gone = a.view_model.as_ref().is_some_and(|m| m.player == i)
+                || (a.view_model.is_none() && a.view_model_parent.as_ref().is_some_and(|at| held.contains(&at.parent)));
             if gone {
                 dropped.extend(a.body_id);
             }
