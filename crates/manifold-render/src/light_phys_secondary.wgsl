@@ -203,6 +203,26 @@ fn secondary_mesh_surface(hit: PendingHit) -> SecondarySurface {
   return SecondarySurface(base, rough, emission, metallic);
 }
 
+// True when triangle `tri_idx` belongs to a thin-walled transmissive material (`MESH_MAT_THIN`).
+fn mesh_tri_is_thin_glass(tri_idx: u32) -> bool {
+  let mat_id = (mesh_tris[tri_idx].material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
+  if (mat_id == 0u || mat_id >= MESH_MATERIAL_COUNT) {
+    return false;
+  }
+  let fx = mesh_materials.m[mat_id].flags.x;
+  return (fx & MESH_MAT_TRANSMISSIVE) != 0u && (fx & MESH_MAT_THIN) != 0u;
+}
+
+// Emitted radiance (cd/m2) of triangle `tri_idx`'s material, as `secondary_mesh_surface` gives it
+// for a material-table triangle (zero for a triangle without a material entry).
+fn mesh_tri_material_emission(tri_idx: u32) -> vec3<f32> {
+  let mat_id = (mesh_tris[tri_idx].material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
+  if (mat_id == 0u || mat_id >= MESH_MATERIAL_COUNT) {
+    return vec3<f32>(0.0);
+  }
+  return max(mesh_materials.m[mat_id].emissive.rgb, vec3<f32>(0.0)) * STYL_TO_NITS;
+}
+
 struct GlassShadowStep {
   tp: vec3<f32>,
   sigma: vec3<f32>,

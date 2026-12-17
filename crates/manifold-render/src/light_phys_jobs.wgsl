@@ -7,6 +7,10 @@ const PHYS_OUTCOME_HIT: u32 = 2u;
 const PHYS_OUTCOME_ESCAPED: u32 = 3u;
 const PHYS_OUTCOME_CUT: u32 = 4u;
 const TRANS_EPS: f32 = 0.0005;
+// Thin transmissive surfaces a camera-visible transmission ray crosses straight through,
+// counting the one it started on (stacked or crossed glass and flame cards); the next
+// transmissive surface after that is shaded as an opaque one.
+const TRANS_MAX_THIN_LAYERS: u32 = 6u;
 // Scale factor for packing reflection/transmission/shadow throughput in [0, 4] into 16-bit unorm.
 const TP_PACK_SCALE: f32 = 0.25;
 const TP_UNPACK_SCALE: f32 = 4.0;
@@ -1143,6 +1147,32 @@ fn phys_resolve_step(
     if (step.hit_inside && (*r_t + step.best_t) <= r_tmax) {
       let sec_pos = *r_o + *r_d * step.best_t;
       let sec_t = *r_t + step.best_t;
+      if (j == JOB_TRANSMIT && !med_inside && step.surf == SURF_MESH
+          && (mesh_tris[step.extra].material & TRI_FLAG_TRANSMISSIVE) != 0u
+          && pp_ray_count(pp) < TRANS_MAX_THIN_LAYERS
+          && mesh_tri_is_thin_glass(step.extra)) {
+        // Another thin card behind the first: pass straight through it (thin materials do not
+        // refract), attenuated by its tint, transmission and Fresnel loss, and pick up its own
+        // glow on the way, instead of ending the ray on it as on an opaque surface.
+        let tp_in = pp_ray_tp(pp);
+        let gstep = glass_shadow_step(step.index, step.extra, sec_pos, *r_d, sec_t, tp_in, false, vec3<f32>(0.0), 0.0);
+        if (gstep.transmitted) {
+          (*pp).spec = (*pp).spec + tp_in * mesh_tri_material_emission(step.extra);
+          pp_set_ray_count(pp, pp_ray_count(pp) + 1u);
+          pp_set_ray_tp(pp, gstep.tp);
+          if (max(gstep.tp.r, max(gstep.tp.g, gstep.tp.b)) < 0.01) {
+            // Nothing visible gets through the stack: end with no hit behind it.
+            (*pp).slot_b.packed_meta = ((*pp).slot_b.packed_meta & ~(3u << 24u)) | (SLOT_EMPTY << 24u);
+            end_job(pp, PHYS_OUTCOME_SHADOWED);
+            return PHYS_STEP_DONE;
+          }
+          *r_o = sec_pos + *r_d * 0.002;
+          *r_t = sec_t + 0.002;
+          *r_crossed = false;
+          *w_state = WALK_CELL;
+          return PHYS_STEP_CONTINUE;
+        }
+      }
       if (j == JOB_TRANSMIT && med_inside) {
         let seg_cells = max(sec_t - (*pp).med_enter_t, 0.0);
         let cur_tp = pp_ray_tp(pp) * beer_lambert((*pp).med_sigma, seg_cells);
