@@ -1418,20 +1418,29 @@ impl MeshAsset {
             }
             let m = world_mats.get(part.node_idx).copied().unwrap_or(MAT4_IDENTITY);
             let nmat = normal_matrix(&m);
+            // A node that mirrors (negative determinant: an odd number of negative scales) turns
+            // every triangle inside out, and the cofactor matrix then points normals inward.
+            // Reverse the winding and the normals (and the tangent handedness) so the surface
+            // still faces out, as glTF asks of a mirrored node.
+            let mirrored = mat4_linear_det(&m) < 0.0;
+            let n_sign = if mirrored { -1.0f32 } else { 1.0 };
             let posed_tan: Vec<[f32; 4]> = if has_tangents {
                 part.surface
                     .tangents
                     .iter()
                     .map(|t| {
                         let td = map_p(mat4_transform_dir(&m, [t[0], t[1], t[2]]));
-                        [td[0], td[1], td[2], t[3]]
+                        [td[0], td[1], td[2], t[3] * n_sign]
                     })
                     .collect()
             } else {
                 Vec::new()
             };
             for (tri_idx, st) in part.tris.iter().enumerate() {
-                let [i0, i1, i2] = st.indices.map(|i| i as usize);
+                let [i0, mut i1, mut i2] = st.indices.map(|i| i as usize);
+                if mirrored {
+                    std::mem::swap(&mut i1, &mut i2);
+                }
                 let (Some(va), Some(vb), Some(vc)) =
                     (part.vertices.get(i0), part.vertices.get(i1), part.vertices.get(i2))
                 else {
@@ -1446,7 +1455,7 @@ impl MeshAsset {
                 // Per-vertex normals; a vertex without one uses the face normal. Equal vertex
                 // normals (the usual case for procedural meshes) keep the triangle flat-shaded.
                 let vn = |v: &MeshVertex| {
-                    let n_raw = map_p(mat3_mul_vec(&nmat, v.normal));
+                    let n_raw = map_p(mat3_mul_vec(&nmat, v.normal)).map(|c| c * n_sign);
                     if (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]) > 1e-12 {
                         oct_encode_snorm16(normalize3(n_raw))
                     } else {
@@ -1651,6 +1660,11 @@ fn normal_matrix(m: &Mat4) -> [[f32; 3]; 3] {
         }
     }
     out
+}
+
+/// Determinant of the upper-left 3x3 of `m`: negative when `m` mirrors.
+fn mat4_linear_det(m: &Mat4) -> f32 {
+    dot3([m[0][0], m[0][1], m[0][2]], cross3([m[1][0], m[1][1], m[1][2]], [m[2][0], m[2][1], m[2][2]]))
 }
 
 fn mat3_mul_vec(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {

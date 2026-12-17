@@ -510,7 +510,8 @@ pub struct MeshNodeRecipe {
     /// Parent node name (`"root"` when omitted). It must be `root` or a node declared earlier.
     #[serde(default)]
     pub parent: Option<String>,
-    /// Rest position of the node's origin, in its parent's space.
+    /// Rest position of the node's origin, in its parent's space. It, `anim_duration` and
+    /// `anim_amplitude` must be finite numbers (else an error).
     #[serde(default)]
     pub position: [f32; 3],
     /// Rest rotation as Euler angles in degrees: about X, then Y, then Z, about the parent's
@@ -521,7 +522,9 @@ pub struct MeshNodeRecipe {
     /// Rest rotation as a quaternion `[x, y, z, w]` (normalised; all zero is an error).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation_quat: Option<[f32; 4]>,
-    /// Rest scale per axis (finite and not zero; default `[1, 1, 1]`).
+    /// Rest scale per axis (finite and not zero; default `[1, 1, 1]`). A negative component
+    /// mirrors the node's parts and children across that axis (a right arm from a left one);
+    /// their surfaces still face out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<[f32; 3]>,
     /// Animation mode: `"none"`, `"spin_z"`, `"spin_x"`, `"spin_y"`, `"bob_z"`, `"head_look"`, `"sway_x"`.
@@ -883,6 +886,7 @@ impl MeshRecipe {
             };
             let idx = nodes.len();
             let node_at = format!("mesh recipe '{slug}': node '{}'", n.name);
+            crate::recipe_check::check_node_numbers(n, &node_at)?;
             let rest_rot = crate::recipe_anim::recipe_rotation(n.rotation, n.rotation_quat, &node_at)?;
             if let Some(s) = n.scale
                 && !s.iter().all(|v| v.is_finite() && *v != 0.0)

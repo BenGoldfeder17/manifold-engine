@@ -1,8 +1,8 @@
-//! Checks of the numbers of a mesh recipe part ([`MeshPartRecipe`]): a size that cannot build a
-//! shape is an error that names the part and the key, not a silently empty, inside-out or
-//! non-finite shape.
+//! Checks of the numbers of a mesh recipe part ([`MeshPartRecipe`]) and node
+//! ([`MeshNodeRecipe`]): a size that cannot build a shape is an error that names the part (or
+//! node) and the key, not a silently empty, inside-out or non-finite shape.
 
-use crate::forge::MeshPartRecipe;
+use crate::forge::{MeshNodeRecipe, MeshPartRecipe};
 
 fn finite3(v: [f32; 3], key: &str, at: &str) -> Result<(), String> {
     if v.iter().all(|c| c.is_finite()) {
@@ -68,4 +68,13 @@ pub(crate) fn box_corners(a: [f32; 3], b: [f32; 3], keys: &str, at: &str) -> Res
         ));
     }
     Ok((lo, hi))
+}
+
+/// Check the numbers of node `n`: its `position`, `anim_duration` and `anim_amplitude` must be
+/// finite (its rotation and scale are checked where they are read). `at` names the node in
+/// errors.
+pub(crate) fn check_node_numbers(n: &MeshNodeRecipe, at: &str) -> Result<(), String> {
+    finite3(n.position, "position", at)?;
+    finite(n.anim_duration, "anim_duration", at)?;
+    finite(n.anim_amplitude, "anim_amplitude", at)
 }
