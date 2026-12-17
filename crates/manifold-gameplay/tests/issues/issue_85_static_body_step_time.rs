@@ -1,7 +1,7 @@
 //! Issue #85: a session with thousands of static colliders (a forest of trunks) spent
 //! milliseconds per frame in the body solver and in per-actor body lookups. This is the
 //! measurement for it, not a pass/fail test:
-//! `cargo test --release -p manifold-gameplay --test issue_85_static_body_step_time -- --ignored --nocapture`.
+//! `cargo test --release -p manifold-gameplay --test issues issue_85_static_body_step_time -- --ignored --nocapture`.
 
 use manifold_assets::AssetRegistry;
 use manifold_core::builder::WorldBuilder;

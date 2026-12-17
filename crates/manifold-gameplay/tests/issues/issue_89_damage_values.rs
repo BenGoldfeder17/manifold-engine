@@ -1,7 +1,7 @@
 //! Odd damage values from the engine's own sources now that every hit goes through one damage
 //! path: a NaN amount does nothing (it used to zero the health), an infinite one still takes all
 //! the health as it always did, and a negative `damage_player` rule amount still heals. The
-//! public `GameSession::damage_player` refuses all three (tests/issue_89_damage_player.rs).
+//! public `GameSession::damage_player` refuses all three (tests/issues/issue_89_damage_player.rs).
 
 use manifold_assets::AssetRegistry;
 use manifold_core::builder::{Patch, WorldBuilder};
