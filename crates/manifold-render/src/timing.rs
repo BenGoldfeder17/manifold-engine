@@ -89,7 +89,8 @@ const RESOLVE_BUF_BYTES: u64 = (TIMER_QUERY_COUNT as u64 / 2) * PAIR_STRIDE_BYTE
 /// Maximum plausible duration in milliseconds (10 seconds); anything larger is dropped as an artefact.
 const MAX_PASS_MS: f64 = 10_000.0;
 
-/// GPU time of one frame's passes, read back two frames after it was rendered.
+/// GPU time of one frame's passes: read back two frames after it was rendered
+/// ([`GpuTimer::latest`]), or right after it with a wait ([`GpuTimer::collect_blocking`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PassTimings {
     /// Milliseconds per pass that wrote both its timestamps this frame, in [`PassId`] order. A
@@ -474,8 +475,10 @@ impl GpuTimer {
     ///
     /// Precondition: the encoder of the last [`Self::begin_frame`] / [`Self::end_frame`] pair has
     /// been submitted. Returns `None` while timing is off or unsupported, before the first frame,
-    /// when the last frame wrote no pass, or when the wait or the mapping failed. A blocking
-    /// read for headless tools; a window keeps using [`Self::latest`].
+    /// when the last frame wrote no pass, or when the wait or the mapping failed. Called again
+    /// before another [`Self::begin_frame`], it returns the same frame again (`frame` says
+    /// which), so call it only for a timer that has just timed a frame. A blocking read for
+    /// headless tools; a window keeps using [`Self::latest`].
     pub fn collect_blocking(&mut self, device: &wgpu::Device) -> Option<PassTimings> {
         if !self.supported || !self.enabled {
             return None;
@@ -536,7 +539,8 @@ impl crate::Renderer {
     ///
     /// Precondition: the frame's encoder has been submitted (`render_to_rgba8` submits its own).
     /// Returns `None` while timing is off, on a device without `TIMESTAMP_QUERY`, or when the
-    /// frame recorded no pass.
+    /// frame recorded no pass. A renderer that has not rendered since the last call returns
+    /// that same frame again.
     pub fn wait_gpu_pass_ms(&mut self, device: &wgpu::Device) -> Option<PassTimings> {
         self.timer.collect_blocking(device)
     }

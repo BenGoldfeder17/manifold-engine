@@ -11,8 +11,11 @@ use std::time::Instant;
 /// The frame time a headless shot reports to the game in [`FrameStats`]
 /// ([`AppOptions::headless_frame_timing`], `--headless-timing fixed|measured|<ms>`). The
 /// simulation always steps at [`HEADLESS_DT`]; this only changes `FrameStats::frame_secs` and
-/// `FrameStats::fps`, and whether [`AppOptions::target_fps`] acts.
+/// `FrameStats::fps`, and whether [`AppOptions::target_fps`] acts. Dynamic resolution steps
+/// every 0.5 s of simulated time (30 frames), so it shows only in shots longer than that, not in
+/// the four frames of `--headless-shot`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub enum HeadlessFrameTiming {
     /// [`HEADLESS_DT`] and 60 fps on every frame, and `target_fps` is not used: the same
     /// machine gives the same image every run. The default.

@@ -229,6 +229,43 @@ fn split_screen_shot_is_broken_down_per_view() {
     check_frame_timings(&stats, 3, 2);
 }
 
+/// A view whose player was removed mid-shot is not drawn, so it has no GPU timings for that
+/// frame: before the fix it handed back its last drawn frame again on every later frame.
+#[test]
+fn split_screen_view_without_a_player_is_not_timed() {
+    let mut o = opts(320, 240);
+    o.local_players = 2;
+    if no_gpu(&o) {
+        return;
+    }
+    let dir = scratch_dir("split-removed");
+    let mut g = WatchGame::new();
+    let script = |g: &mut WatchGame, frame: u32| {
+        if frame == 2 {
+            assert!(g.session.remove_guest(1).is_some(), "the shot started with a guest");
+        }
+        vec![PlayerInput::default(); g.session.player_count()]
+    };
+    let stats = run_scripted_shot_players_with_stats(&mut g, &o, 5, script, &dir.join("s.png")).expect("shot");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((stats.frames, stats.readbacks), (5, 1));
+    assert_eq!(stats.hud_draws, 1, "only player 0's view is drawn on the last frame");
+    assert_eq!(stats.frame_timings.len(), 5);
+    if !stats.gpu_timing_supported {
+        eprintln!("no TIMESTAMP_QUERY: nothing to check");
+        return;
+    }
+    let views: Vec<usize> = stats.frame_timings.iter().map(|t| t.gpu_passes.len()).collect();
+    assert_eq!(views, [2, 2, 1, 1, 1], "one sample per view drawn that frame");
+    for (i, t) in stats.frame_timings.iter().enumerate() {
+        // Each renderer counts its own frames: both drew frames 0 and 1, then only view 0 drew.
+        let frames: Vec<u64> = t.gpu_passes.iter().map(|p| p.frame).collect();
+        let want: Vec<u64> = if i < 2 { vec![i as u64, i as u64] } else { vec![i as u64] };
+        assert_eq!(frames, want, "frame {i}: no stale sample of the removed view");
+    }
+    assert_eq!(stats.gpu_pass_summary().frames, 7, "nothing counted twice");
+}
+
 /// The same shot gives the same PNG whether or not anything is simulated about its timing with
 /// no target set, and the default mode ignores `target_fps` as before.
 #[test]

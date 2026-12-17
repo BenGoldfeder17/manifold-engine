@@ -1555,6 +1555,7 @@ where
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-split-screen-shot") });
         clear_target(&mut enc, &target_view);
+        let mut drawn = vec![false; views.len()];
         for (i, ((renderer, mesh_tex_rev), rect)) in views.iter_mut().zip(&rects).enumerate() {
             if level_changed {
                 upload_session_assets(renderer, &ctx.device, &ctx.queue, sess);
@@ -1566,6 +1567,7 @@ where
             if i >= sess.player_count() {
                 continue;
             }
+            drawn[i] = true;
             let (meshes, sprites) = sess.build_visual_entities_for_view(i);
             let dyn_lights = sess.build_dynamic_lights();
             timing.visual_build_secs += lap.lap();
@@ -1601,7 +1603,9 @@ where
             wait_error = Some(format!("waiting for the GPU failed: {e}"));
         }
         timing.gpu_wait_secs = lap.lap();
-        for (renderer, _) in &mut views {
+        // Only the views drawn this frame: a view without a player (a guest removed mid-shot)
+        // rendered nothing, and its timer would hand back the last frame it did render.
+        for ((renderer, _), _) in views.iter_mut().zip(&drawn).filter(|(_, drawn)| **drawn) {
             timing.gpu_passes.extend(renderer.wait_gpu_pass_ms(&ctx.device));
         }
         timing.render_size = views[0].0.render_size();
