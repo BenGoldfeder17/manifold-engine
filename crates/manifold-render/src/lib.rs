@@ -38,6 +38,8 @@ mod memory;
 mod mesh_materials;
 mod mesh_upload;
 mod passes;
+mod physical_options;
+pub use physical_options::PhysicalOptions;
 #[doc(hidden)]
 pub mod probes;
 mod readback;
@@ -171,6 +173,11 @@ pub fn cap_render_size(size: (u32, u32), max_height: u32) -> (u32, u32) {
 pub const GBUFFER_BYTES_PER_SAMPLE: u32 = 32;
 
 /// Ray-tracing secondary-ray budget tier.
+///
+/// In physical shading `High` is `Low` plus two ray features, traced reflections and near-field
+/// GI; [`PhysicalOptions::reflections`] and [`PhysicalOptions::near_field_gi`] switch them one by
+/// one (for example `High` with `near_field_gi: Some(false)` is a middle tier with reflections
+/// only). At `Low` glossy surfaces reflect the light probes and, under open sky, the sky map.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RayQuality {
@@ -284,6 +291,10 @@ pub struct RenderConfig {
     /// Physical mode only: whether lighting is denoised (default) or shown raw.
     #[serde(default)]
     pub denoise: Denoise,
+    /// Physical mode only: per-feature switches (reflections, near-field GI, sky reflection) and
+    /// budgets (probe updates, denoiser passes). The default follows `quality` and changes nothing.
+    #[serde(default)]
+    pub physical: PhysicalOptions,
 }
 
 impl Default for RenderConfig {
@@ -298,6 +309,7 @@ impl Default for RenderConfig {
             debug_view: DebugView::None,
             shading: ShadingModel::Stylised,
             denoise: Denoise::Filtered,
+            physical: PhysicalOptions::default(),
         }
     }
 }

@@ -432,16 +432,13 @@ impl AppOptions {
                     i += 1;
                 }
                 ("--quality", Some(v)) => {
-                    opts.render_config.quality = match v.to_ascii_lowercase().as_str() {
-                        "off" => RayQuality::Off,
-                        "low" => RayQuality::Low,
-                        "high" => RayQuality::High,
-                        "ultra" => RayQuality::Ultra,
-                        other => {
-                            eprintln!("manifold-app: unknown --quality '{other}', using high");
-                            RayQuality::High
-                        }
-                    };
+                    if !opts.render_config.set_quality_name(v) {
+                        eprintln!(
+                            "manifold-app: unknown --quality '{}', using high (expected off, low, medium, high or ultra)",
+                            v.to_ascii_lowercase()
+                        );
+                        opts.render_config.set_quality_name("high");
+                    }
                     i += 1;
                 }
                 ("--shading", Some(v)) => {

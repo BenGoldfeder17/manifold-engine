@@ -723,7 +723,7 @@ impl DenoiseModule {
         copy_tex(ctx.encoder, &ctx.targets.g_norm_mot, &targets.prev_norm_mot.tex);
 
         if run_filtered {
-            let n_iter = t.filter_iterations.min(3);
+            let n_iter = ctx.config.physical.denoise_iterations.unwrap_or(t.filter_iterations).min(3);
             if n_iter > 0 {
                 // Iteration 0: reads accumulate outputs, writes atrous[0] + feedback into hist_diff[diff_r].
                 let a0_bind = AtrousViews {

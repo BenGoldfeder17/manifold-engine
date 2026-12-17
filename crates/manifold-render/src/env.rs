@@ -253,7 +253,8 @@ pub struct EnvUniforms {
     /// `x` = atlas width in cells; `y` = cells with probes; `z` = first slice cell; `w` = bit 0 folded.
     pub probe_grid: [u32; 4],
     /// `x` = sky model (0 gradient, 1 physical, 2 map); `y` = bit 0 physical, bit 1 raw, bit 2 sky on;
-    /// `z` = bit 0 physical far-field active; `w` reserved.
+    /// `z` = bit 0 physical far-field active; `w` = physical ray features: bit 0 reflection rays,
+    /// bit 1 near-field GI rays, bit 2 sky reflection without a ray (`RenderConfig::physical`).
     pub flags: [u32; 4],
     /// `rgb` = ground albedo below the horizon; `w` = env map decode factor (cd/m2 per stored texel unit).
     pub ground: [f32; 4],
@@ -455,7 +456,7 @@ fn mode_block(scene: &FrameScene<'_>, physical: bool, config: &RenderConfig) -> 
     if scene.sky.enabled {
         y |= 4;
     }
-    [0, y, 1, 0]
+    [0, y, 1, config.physical_feature_bits()]
 }
 
 fn ground_block() -> [f32; 4] {

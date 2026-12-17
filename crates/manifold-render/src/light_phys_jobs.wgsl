@@ -790,6 +790,37 @@ fn phys_start_slot_sun(
   return true;
 }
 
+// Per-feature switches of this frame (`EnvUniforms.flags.w`, from `RenderConfig::physical`).
+fn phys_reflections_on() -> bool {
+  return (env.flags.w & 1u) != 0u;
+}
+
+fn phys_near_gi_on() -> bool {
+  return (env.flags.w & 2u) != 0u;
+}
+
+// Weight (0..1) of the sky map in the specular of a pixel that traced no reflection ray: 0 unless
+// the switch is on (`env.flags.w` bit 2), the sky is on and `cell` has a sky lid; it fades out as
+// the mirror direction `r_root` (root frame) drops to the horizon, as `rough` approaches the
+// roughness where reflections stop, and where the light probe sees less than the sky in that
+// direction (`probe_lum` against the diffuse sky level, so cover the probes know about darkens it).
+fn sky_reflection_weight(cell: u32, r_root: vec3<f32>, rough: f32, probe_lum: f32) -> f32 {
+  if ((env.flags.w & 4u) == 0u || (env.flags.y & 4u) == 0u || u.mode_flags.y == 11u) {
+    return 0.0;
+  }
+  if (cell_ceil_mat(cells[cell]) != MAT_SKY) {
+    return 0.0;
+  }
+  let up = smoothstep(0.0, 0.15, r_root.z);
+  let gloss = 1.0 - smoothstep(0.35, REFLECT_MAX_ROUGHNESS, rough);
+  if (up * gloss <= 0.0) {
+    return 0.0;
+  }
+  let sky_lum = dot(sky_radiance(r_root, SKY_LEVEL_DIFFUSE), vec3<f32>(0.2126, 0.7152, 0.0722));
+  let open = clamp(probe_lum / max(sky_lum, 1.0e-6), 0.0, 1.0);
+  return up * gloss * open;
+}
+
 fn near_field_reach(quality: u32) -> f32 {
   if (env.ranges.w > 0.0) {
     return select(env.ranges.w, env.ranges.w * 3.0, quality >= 3u);
@@ -921,7 +952,7 @@ fn phys_start_job(
       }
     } else if (jid == JOB_REFLECT) {
       let rough = pp_mat_rough(pp);
-      if (quality >= 2u && rough < REFLECT_MAX_ROUGHNESS) {
+      if (phys_reflections_on() && rough < REFLECT_MAX_ROUGHNESS) {
         let view_dir = decode_oct_normal(unpack2x16snorm((*pp).view_dir_oct));
         let ndv_r = dot(shade_n, view_dir);
         if (ndv_r > 1.0e-4) {
@@ -1007,7 +1038,7 @@ fn phys_start_job(
       }
     } else if (jid == JOB_SLOT_B) {
       let probes_active = (env.probe_grid.w & 1u) != 0u;
-      let want_near = quality >= 2u && (probes_active || WALK_COST);
+      let want_near = phys_near_gi_on() && (probes_active || WALK_COST);
       let want_full = quality >= 3u && !probes_active && !WALK_COST;
       if (want_near || want_full) {
         let xi = phys_rand2(pp, 4u);
@@ -1405,7 +1436,7 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
     let primary_sh = probe_atlas_sh(h_cell, h_pos, shade_n, true);
     var indirect: vec3<f32>;
     if (probes_active) {
-      let has_near = quality >= 2u && gi_done && slot_state((*pp).slot_b) == SLOT_HIT;
+      let has_near = phys_near_gi_on() && gi_done && slot_state((*pp).slot_b) == SLOT_HIT;
       let gi_dir = select(shade_n, decode_oct_normal(unpack2x16snorm((*pp).gi_dir_oct)), has_near);
       var pr_irr: vec3<f32>;
       var pr_rad: vec3<f32>;
@@ -1425,8 +1456,9 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
     indirect = indirect * occlusion;
     diff_out = ((*pp).diff + indirect) * pp_mat_kd(pp);
 
+    let refl_traced = phys_reflections_on();
     if (quality >= 1u
-        && (rough >= REFLECT_MAX_ROUGHNESS || quality < 2u)
+        && (rough >= REFLECT_MAX_ROUGHNESS || !refl_traced)
         && ((*pp).hit_meta & PP_META_VIEW_MODEL) == 0u) {
       let view_dir = decode_oct_normal(unpack2x16snorm((*pp).view_dir_oct));
       let f0 = pp_mat_f0(pp);
@@ -1440,6 +1472,15 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
         probe_rad = probe_eval_sh_spec(primary_sh, r_dir, k1);
       } else {
         probe_rad = probe_fill_irradiance(h_cell, h_pos, r_dir) / PI;
+      }
+      if (!refl_traced) {
+        let camera_mirrored = (u.mode_flags.w & 1u) != 0u;
+        let r_root = dir_hit_to_root(r_dir, pp_rot_code(pp), pp_mirrored(pp) != camera_mirrored);
+        let probe_lum = dot(probe_rad, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let sky_w = sky_reflection_weight(h_cell, r_root, rough, probe_lum);
+        if (sky_w > 0.0) {
+          probe_rad = mix(probe_rad, sky_radiance(r_root, sky_level_for_roughness(rough)), sky_w);
+        }
       }
       (*pp).spec = (*pp).spec + dfg * probe_rad * spec_occ;
     }
