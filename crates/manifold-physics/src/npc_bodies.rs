@@ -6,9 +6,10 @@
 
 use crate::rigid::{
     BodyId, ColliderShape, PhysicsWorld, RigidBody, circle_box_contact_xy, player_body_reach, player_body_steps,
+    unfold_steps,
 };
 use manifold_core::motion::{Body as MotionBody, try_move};
-use manifold_core::topo::{Xf, pass_link, pass_sight, unfold, unfold_within};
+use manifold_core::topo::{Xf, pass_link, unfold_within};
 use manifold_core::world::{CellId, Pose, World};
 
 /// The bodies that stop NPCs ([`RigidBody::blocks_npcs`]), gathered once
@@ -173,13 +174,7 @@ impl PhysicsWorld {
             return unmoved;
         }
         let depth = blockers.widest.map_or(2, |shape| player_body_steps(&shape, radius));
-        let unfolded = if depth > 2 {
-            let d = depth as usize;
-            unfold(world, pose.cell, depth, 2 * d * (d + 1) + 1, pass_sight)
-        } else {
-            // 1 + 4 + 12: every distinct cell two portal steps can reach.
-            unfold(world, pose.cell, 2, 17, pass_sight)
-        };
+        let unfolded = unfold_steps(world, pose.cell, depth);
         let mut push = [0.0f32; 2];
         // The deepest overlap; of equally deep ones the body added first.
         let mut deepest: Option<(BodyId, u32, f32)> = None;

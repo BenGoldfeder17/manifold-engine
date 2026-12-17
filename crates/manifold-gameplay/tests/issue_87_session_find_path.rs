@@ -59,6 +59,12 @@ fn a_session_path_goes_through_the_door_and_round_actors_and_bodies() {
     }
     let through = s.find_path(from, to, AGENT, &NavOptions::default(), None).unwrap();
     assert!((through.length - clear.length).abs() < 1e-3);
+    // A body that stops only NPCs (`blocks_npcs`) is still gone round: here the crate alone.
+    let crate_id = s.physics.bodies.iter().find(|b| b.actor_id.is_none()).map(|b| b.id).unwrap();
+    assert!(s.physics.set_body_blocks_npcs(crate_id, true));
+    let npc_wall = s.find_path(from, to, AGENT, &NavOptions::default(), None).unwrap();
+    assert!((npc_wall.length - as_guard.length).abs() < 1e-3, "{} vs {}", npc_wall.length, as_guard.length);
+    assert!(s.physics.set_body_blocks_npcs(crate_id, false));
     // The same query twice gives the same path, and bad input gives none.
     assert_eq!(s.find_path(from, to, AGENT, &NavOptions::default(), None).unwrap(), through);
     assert!(s.find_path(Pose::new(9999, 0.5, 0.5, 0.0), to, AGENT, &NavOptions::default(), None).is_none());
