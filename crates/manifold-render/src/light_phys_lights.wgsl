@@ -7,6 +7,10 @@ const PANEL_SIZE: vec2<f32> = vec2<f32>(0.52, 0.32);             // default CEIL
 const PANEL_RADIANCE: vec3<f32> = vec3<f32>(3.8, 3.648, 3.268);  // (1.0, 0.96, 0.86) * 3.8, stylised units
 const DYN_CD_PER_UNIT: f32 = 13659.84;                           // PI * STYL_TO_NITS * (1.15 / 0.65) * 4
 const MIN_LIGHT_DIST_M: f32 = 0.1;
+// A first-person view model is lit by the flashlight and by dynamic lights as if it were at
+// least this far (cells; 1.5 m) from each of them: it is unshadowed and sits centimetres from
+// lights held near the camera, where inverse-square falloff would burn it out.
+const VIEW_MODEL_MIN_LIGHT_DIST: f32 = 0.75;
 
 fn light_profile_get(prof_id: u32) -> GpuLightProfile {
   return light_profiles.p[min(prof_id, LIGHT_PROFILE_COUNT - 1u)];
@@ -404,9 +408,13 @@ fn phys_dynamic_lights(
   rough: f32,
   t: f32,
   include_shadowed: bool,
+  // Receiver-to-light distance floor in cells (0 = none; `VIEW_MODEL_MIN_LIGHT_DIST` for view models).
+  min_dist_cells: f32,
 ) -> LightAcc {
   var acc = LightAcc(vec3<f32>(0.0), vec3<f32>(0.0));
   let min_d2 = MIN_LIGHT_DIST_M * MIN_LIGHT_DIST_M;
+  let floor_m = min_dist_cells * METRES_PER_CELL;
+  let floor_d2 = max(floor_m * floor_m, min_d2);
 
   // Flashlight (analytic, unshadowed)
   if ((u.mode_flags.w & 4u) != 0u) {
@@ -416,7 +424,7 @@ fn phys_dynamic_lights(
       let d_m = t * METRES_PER_CELL;
       let win = point_window(t, max(u.sky_horizon.w, 1.0));
       let intensity = u.flash_color_cd.rgb * max(u.flash_color_cd.w, 0.0);
-      let irr = intensity * (cone * win / max(d_m * d_m, min_d2));
+      let irr = intensity * (cone * win / max(d_m * d_m, floor_d2));
       let ndl = max(dot(shade_n, view_dir), 0.0);
       acc.diff = acc.diff + irr * (ndl / PI);
       acc.spec = acc.spec + irr * brdf_spec(shade_n, view_dir, view_dir, f0, rough);
@@ -457,8 +465,11 @@ fn phys_dynamic_lights(
       point_window(dist, rad),
     );
     if (irr.x <= 0.0 && irr.y <= 0.0 && irr.z <= 0.0) { continue; }
-    acc.diff = acc.diff + irr * (ndl / PI);
-    acc.spec = acc.spec + irr * brdf_spec(shade_n, view_dir, ldir, f0, rough);
+    // `unified_light_irradiance` divides by max(d^2, MIN_LIGHT_DIST_M^2); raise that floor.
+    let d2_m = max(dist * dist * (METRES_PER_CELL * METRES_PER_CELL), min_d2);
+    let irr_f = irr * (d2_m / max(d2_m, floor_d2));
+    acc.diff = acc.diff + irr_f * (ndl / PI);
+    acc.spec = acc.spec + irr_f * brdf_spec(shade_n, view_dir, ldir, f0, rough);
   }
   return acc;
 }

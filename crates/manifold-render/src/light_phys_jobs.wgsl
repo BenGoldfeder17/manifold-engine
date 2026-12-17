@@ -631,6 +631,7 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
   if ((u.mode_flags.w & 0x00FFFF04u) != 0u) {
     let dyn_acc = phys_dynamic_lights(
       h.cell, h.pos, s.shade_n, view_dir, h.primary_dir, mat.f0, mat.rough, h.t, all_unshadowed,
+      select(0.0, VIEW_MODEL_MIN_LIGHT_DIST, hit_vm),
     );
     pp.diff = pp.diff + dyn_acc.diff;
     pp.spec = pp.spec + dyn_acc.spec;
