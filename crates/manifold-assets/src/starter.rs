@@ -357,10 +357,14 @@ pub const MAX_CUSTOM_PBR_LAYERS: usize = 3 * 128;
 /// First material id a game may define itself (`128..=254`; 255 is `mat::SKY`).
 pub const GAME_MATERIAL_FIRST: u8 = 128;
 /// Most `1024x1024` layers the large mesh texture array holds (the registry's default
-/// [`AssetRegistry::large_texture_capacity`]). The GPU array grows with use: each layer takes
-/// 4 MiB, about 5.3 MiB with its mips, so a full array is about 341 MiB. Layers beyond the
-/// capacity are stored as `256x256` layers with a warning.
-pub const LARGE_MESH_TEXTURE_LAYERS: usize = 64;
+/// [`AssetRegistry::large_texture_capacity`]; change it with
+/// [`AssetRegistry::set_large_texture_capacity`]). Equal to [`BASELINE_TEXTURE_LAYERS`], so the
+/// default fits every device. The GPU array grows with use: each layer takes 4 MiB, about
+/// 5.3 MiB with its mips, so 64 layers are about 341 MiB and a full array about 1.37 GiB (the
+/// registry's [`AssetRegistry::texture_budget`] bounds all classes together). Layers beyond the
+/// capacity are stored as `256x256` layers with a warning, or refused under
+/// [`crate::TextureOverflow::Error`].
+pub const LARGE_MESH_TEXTURE_LAYERS: usize = 256;
 /// Most `2048x2048` layers the huge mesh texture array holds by default (1.33 GiB with mips).
 pub const HUGE_MESH_TEXTURE_LAYERS: usize = 64;
 /// Default byte budget across all three mesh texture classes including mip chains (2 GiB).
@@ -709,6 +713,9 @@ pub struct AssetRegistry {
     huge_mesh_textures_revision: u64,
     huge_texture_capacity: usize,
     texture_budget: u64,
+    /// What happens when a `1024` / `2048` layer added from code finds its class full (see
+    /// [`AssetRegistry::set_texture_overflow`]).
+    pub(crate) texture_overflow: crate::TextureOverflow,
     /// Sprite kinds added from data, ids `sprite_kind::COUNT..` in this order.
     custom_sprite_kinds: Vec<CustomSpriteKind>,
     /// Decals added from data, ids `decal::COUNT..` in this order.
@@ -855,6 +862,7 @@ impl AssetRegistry {
             huge_mesh_textures_revision: 0,
             huge_texture_capacity: HUGE_MESH_TEXTURE_LAYERS,
             texture_budget: DEFAULT_TEXTURE_BUDGET,
+            texture_overflow: crate::TextureOverflow::Demote,
             custom_sprite_kinds: Vec::new(),
             custom_decals: Vec::new(),
             vfx_revision: 0,
@@ -900,6 +908,7 @@ impl AssetRegistry {
             huge_mesh_textures_revision: 0,
             huge_texture_capacity: HUGE_MESH_TEXTURE_LAYERS,
             texture_budget: DEFAULT_TEXTURE_BUDGET,
+            texture_overflow: crate::TextureOverflow::Demote,
             custom_sprite_kinds: Vec::new(),
             custom_decals: Vec::new(),
             vfx_revision: 0,
@@ -910,6 +919,28 @@ impl AssetRegistry {
     fn warn(&mut self, msg: String) {
         eprintln!("manifold-assets: warning: {msg}");
         self.warnings.push(msg);
+    }
+
+    /// Why a `1024` / `2048` layer does not fit its class array, naming the setter that raises it.
+    fn class_full_reason(&self, class: MeshTexClass) -> String {
+        match class {
+            MeshTexClass::Huge => format!(
+                "the 2048 array is full ({} layers; raise it with AssetRegistry::set_huge_texture_capacity)",
+                self.huge_texture_capacity
+            ),
+            _ => format!(
+                "the 1024 array is full ({} layers; raise it with AssetRegistry::set_large_texture_capacity)",
+                self.large_texture_capacity
+            ),
+        }
+    }
+
+    /// Why a layer does not fit [`AssetRegistry::texture_budget`], naming its setter.
+    fn budget_used_reason(&self) -> String {
+        format!(
+            "the texture budget of {} MiB is used (raise it with AssetRegistry::set_texture_budget)",
+            self.texture_budget / (1 << 20)
+        )
     }
 
     /// Load from `assets_dir`: every `.glb`/`.gltf` in `assets/meshes/` (replacing a built-in
@@ -1172,6 +1203,7 @@ impl AssetRegistry {
                     emissive,
                     scale,
                     layout,
+                    crate::TextureOverflow::Demote,
                 ) {
                     reg.warn(format!("skipped custom PBR override '{}': {e}", def.slug));
                 }
@@ -1507,7 +1539,6 @@ impl AssetRegistry {
             let base_bytes = self.texture_bytes();
             let mut pending_bytes = 0u64;
             let mut admission_warnings: Vec<String> = Vec::new();
-            let budget_mib = self.texture_budget / (1 << 20);
 
             // 2. Huge (2048) layers in order: keep within huge capacity & texture budget, else demote to 1024.
             if !mesh.huge_textures.is_empty() {
@@ -1523,9 +1554,9 @@ impl AssetRegistry {
                     } else if self.huge_mesh_textures.len() + self.custom_pbr_huge_layers.len() + new_huge.len()
                         >= self.huge_texture_capacity
                     {
-                        Some(format!("the 2048 array is full ({} layers)", self.huge_texture_capacity))
+                        Some(self.class_full_reason(MeshTexClass::Huge))
                     } else if base_bytes + pending_bytes + MeshTexClass::Huge.bytes_with_mips() > self.texture_budget {
-                        Some(format!("the texture budget of {budget_mib} MiB is used"))
+                        Some(self.budget_used_reason())
                     } else {
                         None
                     };
@@ -1567,9 +1598,9 @@ impl AssetRegistry {
                         + new_large.len()
                         >= self.large_texture_capacity
                     {
-                        Some(format!("the 1024 array is full ({} layers)", self.large_texture_capacity))
+                        Some(self.class_full_reason(MeshTexClass::Large))
                     } else if base_bytes + pending_bytes + MeshTexClass::Large.bytes_with_mips() > self.texture_budget {
-                        Some(format!("the texture budget of {budget_mib} MiB is used"))
+                        Some(self.budget_used_reason())
                     } else {
                         None
                     };
@@ -1800,8 +1831,21 @@ impl AssetRegistry {
     /// [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] set. When the large array is at
     /// [`AssetRegistry::large_texture_capacity`], the picture is reduced to a `256x256` layer
     /// instead (area filter, with a warning in [`AssetRegistry::warnings`]) and that layer's
-    /// plain index is returned. Errors: wrong byte size, or no room in either array.
+    /// plain index is returned (a new `256x256` layer of its own; test the result with
+    /// [`crate::is_large_layer`] to see which it was). Under
+    /// [`crate::TextureOverflow::Error`] ([`AssetRegistry::set_texture_overflow`]), and always
+    /// with [`AssetRegistry::try_add_large_texture_layer`], a full array or a used-up
+    /// [`AssetRegistry::texture_budget`] is an error instead and nothing is stored. Errors: wrong
+    /// byte size, or no room in either array.
     pub fn add_large_texture_layer(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        self.add_large_texture_layer_with(rgba, self.texture_overflow)
+    }
+
+    pub(crate) fn add_large_texture_layer_with(
+        &mut self,
+        rgba: Vec<u8>,
+        overflow: crate::TextureOverflow,
+    ) -> Result<u32, String> {
         if rgba.len() != LARGE_MESH_TEX_BYTES {
             return Err(format!(
                 "large texture layers must be 1024x1024 RGBA8 ({LARGE_MESH_TEX_BYTES} bytes), got {} bytes",
@@ -1819,10 +1863,13 @@ impl AssetRegistry {
         }
         let reason =
             if self.large_mesh_textures.len() + self.custom_pbr_large_layers.len() >= self.large_texture_capacity {
-                format!("the 1024 array is full ({} layers)", self.large_texture_capacity)
+                self.class_full_reason(MeshTexClass::Large)
             } else {
-                format!("the texture budget of {} MiB is used", self.texture_budget / (1 << 20))
+                self.budget_used_reason()
             };
+        if overflow == crate::TextureOverflow::Error {
+            return Err(format!("large texture layer 1024x1024 not stored: {reason}"));
+        }
         let small = resample_rgba_box(LARGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, &rgba, crate::bvh::MESH_TEX_SIZE);
         let layer = self.add_texture_layer(small)?;
         self.warn(format!("large texture layer 1024x1024 stored at 256x256 (layer {layer}): {reason}"));
@@ -1831,8 +1878,18 @@ impl AssetRegistry {
 
     /// Append one `2048x2048` RGBA8 layer to the huge mesh texture array and return its class-`11`
     /// layer word. Demotes to `1024x1024` (and `256x256` if needed) with warnings when the huge
-    /// array capacity or texture budget would be exceeded.
+    /// array capacity or texture budget would be exceeded; under
+    /// [`crate::TextureOverflow::Error`], and always with
+    /// [`AssetRegistry::try_add_huge_texture_layer`], that is an error and nothing is stored.
     pub fn add_huge_texture_layer(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        self.add_huge_texture_layer_with(rgba, self.texture_overflow)
+    }
+
+    pub(crate) fn add_huge_texture_layer_with(
+        &mut self,
+        rgba: Vec<u8>,
+        overflow: crate::TextureOverflow,
+    ) -> Result<u32, String> {
         if rgba.len() != HUGE_MESH_TEX_BYTES {
             return Err(format!(
                 "huge texture layers must be 2048x2048 RGBA8 ({HUGE_MESH_TEX_BYTES} bytes), got {} bytes",
@@ -1850,20 +1907,25 @@ impl AssetRegistry {
         }
         let reason = if self.huge_mesh_textures.len() + self.custom_pbr_huge_layers.len() >= self.huge_texture_capacity
         {
-            format!("the 2048 array is full ({} layers)", self.huge_texture_capacity)
+            self.class_full_reason(MeshTexClass::Huge)
         } else {
-            format!("the texture budget of {} MiB is used", self.texture_budget / (1 << 20))
+            self.budget_used_reason()
         };
+        if overflow == crate::TextureOverflow::Error {
+            return Err(format!("huge texture layer 2048x2048 not stored: {reason}"));
+        }
         self.warn(format!("huge texture layer 2048x2048 stored at 1024x1024: {reason}"));
         let large = resample_rgba_box(HUGE_MESH_TEX_SIZE, HUGE_MESH_TEX_SIZE, &rgba, LARGE_MESH_TEX_SIZE);
-        self.add_large_texture_layer(large)
+        self.add_large_texture_layer_with(large, overflow)
     }
 
     /// Override material `slot` (`0..=254`) with images, in this registry only (a built-in slot
     /// changes for this registry, not for other games or registries). Native sizes above `256`
     /// enter the `1024` or `2048` texture-pool class (`custom_pbr_large_layers` /
     /// `custom_pbr_huge_layers`), demoting with a warning if the class capacity or
-    /// [`AssetRegistry::texture_budget`] would be exceeded; re-setting a slot reuses its layers.
+    /// [`AssetRegistry::texture_budget`] would be exceeded (an error under
+    /// [`crate::TextureOverflow::Error`]; [`AssetRegistry::material_override_side`] tells what a
+    /// slot got); re-setting a slot reuses its layers.
     /// Overrides set on `GameSession::assets` last for that session; set them on
     /// `LevelManager::assets_mut()` to keep them across level loads. Errors: slot 255; no free
     /// layers (`MAX_CUSTOM_PBR_LAYERS`); an image with zero size or whose `rgba` length is not
@@ -1918,6 +1980,7 @@ impl AssetRegistry {
             [e[0] * s, e[1] * s, e[2] * s, 1.0],
             scale,
             layout,
+            self.texture_overflow,
         )
         .map_err(|e| format!("material slot {slot}: {e}"))
     }
@@ -2129,6 +2192,7 @@ impl AssetRegistry {
                     emissive,
                     scale,
                     layout,
+                    crate::TextureOverflow::Demote,
                 )
                 .is_ok()
             {
@@ -2188,7 +2252,8 @@ impl AssetRegistry {
     /// from the native image sizes, demoting with a warning if the class capacity or
     /// [`AssetRegistry::texture_budget`] would be exceeded, reuses the slot's own or a freed triple
     /// in that class when available, and stamps the registry and layers with one new revision. On
-    /// an error (no free layers in the standard class) nothing changes.
+    /// an error (no free layers in the standard class, or a demotion under
+    /// `TextureOverflow::Error`) nothing changes.
     #[allow(clippy::too_many_arguments)]
     fn put_override_images(
         &mut self,
@@ -2202,13 +2267,13 @@ impl AssetRegistry {
         emissive: [f32; 4],
         scale: f32,
         layout: SurfaceLayout,
+        overflow: crate::TextureOverflow,
     ) -> Result<(), String> {
         let s = slot as usize;
         let requested = override_target_class(albedo, normal, orm);
         let mut class = requested;
         let mut reuse: Option<(usize, OverrideReuse)> = None;
         let mut demote_warnings: Vec<String> = Vec::new();
-        let budget_mib = self.texture_budget / (1 << 20);
 
         if class == MeshTexClass::Huge {
             if let Some(r) = self.find_reusable_override_triple(s, MeshTexClass::Huge) {
@@ -2216,13 +2281,14 @@ impl AssetRegistry {
             } else if self.huge_mesh_textures.len() + self.custom_pbr_huge_layers.len() + 3 > self.huge_texture_capacity
             {
                 demote_warnings.push(format!(
-                    "material override '{label}': 2048x2048 stored at 1024x1024: the 2048 array is full ({} layers)",
-                    self.huge_texture_capacity
+                    "material override '{label}': 2048x2048 stored at 1024x1024: {}",
+                    self.class_full_reason(MeshTexClass::Huge)
                 ));
                 class = MeshTexClass::Large;
             } else if self.texture_bytes() + 3 * MeshTexClass::Huge.bytes_with_mips() > self.texture_budget {
                 demote_warnings.push(format!(
-                    "material override '{label}': 2048x2048 stored at 1024x1024: the texture budget of {budget_mib} MiB is used"
+                    "material override '{label}': 2048x2048 stored at 1024x1024: {}",
+                    self.budget_used_reason()
                 ));
                 class = MeshTexClass::Large;
             }
@@ -2234,16 +2300,23 @@ impl AssetRegistry {
                 > self.large_texture_capacity
             {
                 demote_warnings.push(format!(
-                    "material override '{label}': 1024x1024 stored at 256x256: the 1024 array is full ({} layers)",
-                    self.large_texture_capacity
+                    "material override '{label}': 1024x1024 stored at 256x256: {}",
+                    self.class_full_reason(MeshTexClass::Large)
                 ));
                 class = MeshTexClass::Standard;
             } else if self.texture_bytes() + 3 * MeshTexClass::Large.bytes_with_mips() > self.texture_budget {
                 demote_warnings.push(format!(
-                    "material override '{label}': 1024x1024 stored at 256x256: the texture budget of {budget_mib} MiB is used"
+                    "material override '{label}': 1024x1024 stored at 256x256: {}",
+                    self.budget_used_reason()
                 ));
                 class = MeshTexClass::Standard;
             }
+        }
+        if overflow == crate::TextureOverflow::Error
+            && let Some(first) = demote_warnings.first()
+        {
+            // "... stored at ..." names what the lenient policy would have done.
+            return Err(first.replacen(" stored at ", " does not fit (it would be stored at ", 1) + ")");
         }
         if class == MeshTexClass::Standard {
             if let Some(r) = self.find_reusable_override_triple(s, MeshTexClass::Standard) {

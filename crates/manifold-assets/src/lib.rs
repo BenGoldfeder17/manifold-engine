@@ -42,6 +42,7 @@ pub mod starter;
 pub mod starter_ext;
 pub mod starter_mega;
 pub mod tangents;
+pub mod texture_pools;
 pub mod tri_material_bits;
 mod vertex_colour_bake;
 
@@ -143,6 +144,7 @@ pub use tangents::{
     encode_tangent_angle, generate_part_tangents, generate_tangents, pack_tri_tangents, tangent_basis,
     unpack_tri_tangents,
 };
+pub use texture_pools::{TextureClassUsage, TextureOverflow, TexturePoolUsage};
 pub use tri_material_bits::pack_material_bits;
 
 #[cfg(test)]
