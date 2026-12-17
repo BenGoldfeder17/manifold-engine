@@ -28,7 +28,7 @@ fn agree_usage_mentions_meshes() {
 #[test]
 fn agree_meshes_runs() {
     if let Err(err) = manifold_render::create_headless_context(manifold_render::BackendPreference::Auto) {
-        eprintln!("skipping agree_meshes_runs: {err}");
+        manifold_render::test_support::gpu_unavailable("agree_meshes_runs", &err);
         return;
     }
 

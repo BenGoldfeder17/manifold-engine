@@ -225,7 +225,7 @@ fn a_small_textured_mesh_close_up_keeps_its_texels() {
     let ctx = match create_headless_context(BackendPreference::Auto) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     };
@@ -258,7 +258,7 @@ fn cutout_edges_do_not_take_the_colour_of_transparent_texels() {
     let ctx = match create_headless_context(BackendPreference::Auto) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     };
@@ -323,7 +323,7 @@ fn large_layer_cutouts_agree_with_the_cpu_twin_on_a_baseline_device() {
     let ctx = match create_headless_context(BackendPreference::Auto) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     };
@@ -397,7 +397,7 @@ fn growing_the_texture_arrays_keeps_the_uploaded_layers_and_their_mips_on_the_gp
     let ctx = match create_headless_context(BackendPreference::Auto) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     };
@@ -441,7 +441,7 @@ fn measure_texture_array_growth() {
     let ctx = match create_headless_context(BackendPreference::Auto) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     };

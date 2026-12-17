@@ -214,7 +214,7 @@ fn texture_arrays_go_past_256_layers_and_degrade_cleanly_on_a_256_layer_device()
     let full = match create_headless_context_with_texture_layers(BackendPreference::Auto, u32::MAX) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     };

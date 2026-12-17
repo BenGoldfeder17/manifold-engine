@@ -6,24 +6,109 @@ use crate::{
 };
 use manifold_core::view::{ExposureMode, PostEffectsState};
 
+/// Environment variable that turns every "no usable GPU" skip into a failure: with
+/// `MANIFOLD_REQUIRE_GPU=1` a GPU test that cannot get an adapter or a device fails with the reason
+/// instead of passing without running. Set it on a machine that has a GPU, so an adapter that drops
+/// (for example after a driver fault) cannot make the rest of a run pass silently. Without it
+/// (CI runners have no GPU) such tests skip, as before.
+pub const REQUIRE_GPU_ENV: &str = "MANIFOLD_REQUIRE_GPU";
+
+/// `true` when `value` (the content of [`REQUIRE_GPU_ENV`]) asks for GPU tests to fail rather than
+/// skip: exactly `1`, ignoring surrounding white space.
+pub fn require_gpu_from_value(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// [`require_gpu_from_value`] on the process environment.
+pub fn require_gpu() -> bool {
+    require_gpu_from_value(std::env::var(REQUIRE_GPU_ENV).ok().as_deref())
+}
+
+/// What a GPU test does when it cannot get a GPU: `Ok(())` to skip, `Err(message)` to fail with
+/// `message`. `require_gpu` is the content of [`REQUIRE_GPU_ENV`]. A pure function, so the decision
+/// is testable without a GPU.
+pub fn gpu_unavailable_decision(name: &str, error: &str, require_gpu: Option<&str>) -> Result<(), String> {
+    if require_gpu_from_value(require_gpu) {
+        Err(format!("{name}: no usable GPU and {REQUIRE_GPU_ENV}=1 forbids skipping: {error}"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Call when a GPU test finds no usable GPU (no adapter, a software-only machine, a device request
+/// that failed): prints `"skipping {name}: {error}"` to stderr and returns so the test can
+/// `return`, or panics with the reason when [`REQUIRE_GPU_ENV`] is `1`.
+pub fn gpu_unavailable(name: &str, error: &dyn std::fmt::Display) {
+    let error = error.to_string();
+    if let Err(message) = gpu_unavailable_decision(name, &error, std::env::var(REQUIRE_GPU_ENV).ok().as_deref()) {
+        panic!("{message}");
+    }
+    eprintln!("skipping {name}: {error}");
+}
+
+/// Call when the GPU works but lacks something the test needs (a timestamp-query feature, a
+/// texture-array layer count, a downlevel capability): prints `"skipping {name}: {reason}"` to
+/// stderr so the log shows the test did not run, and returns. Unlike [`gpu_unavailable`] this
+/// never fails: a missing capability is a property of the device, not a lost one.
+pub fn skip_unsupported(name: &str, reason: &str) {
+    eprintln!("skipping {name}: {reason}");
+}
+
+/// The text a `manifold` subcommand prints when [`create_headless_context`] fails (the CLI
+/// reports the error unchanged): the adapter request failed or only a software adapter exists
+/// (`"no usable GPU adapter for backend ..."`), or the device request failed (`"failed to request
+/// GPU device ..."`). Any other stderr, a `wgpu error:` panic or a shader compile error included,
+/// is not a missing GPU.
+pub const NO_GPU_MESSAGES: [&str; 2] = ["no usable GPU adapter for backend", "failed to request GPU device"];
+
+/// `true` when `stderr` of a failed `manifold` run says there is no usable GPU
+/// ([`NO_GPU_MESSAGES`]).
+pub fn cli_stderr_means_no_gpu(stderr: &str) -> bool {
+    NO_GPU_MESSAGES.iter().any(|m| stderr.contains(m))
+}
+
+/// `true` when `stderr` of a failed `manifold` run says the adapter cannot run physical shading
+/// (the downlevel capability `FRAGMENT_WRITABLE_STORAGE` is missing).
+pub fn cli_stderr_means_no_physical(stderr: &str) -> bool {
+    stderr.contains("FRAGMENT_WRITABLE_STORAGE")
+}
+
+/// For a failed `manifold` run in a test: returns `true` (after printing `skipping ...`) when the
+/// failure is a missing GPU or missing physical-shading support, so the test should clean up and
+/// return; returns `false` for any other failure, which the test must report. With
+/// [`REQUIRE_GPU_ENV`]=1 a missing GPU panics instead of returning `true`.
+pub fn cli_failure_is_skip(name: &str, stderr: &str) -> bool {
+    if cli_stderr_means_no_gpu(stderr) {
+        gpu_unavailable(name, &stderr);
+        return true;
+    }
+    if cli_stderr_means_no_physical(stderr) {
+        skip_unsupported(name, stderr);
+        return true;
+    }
+    false
+}
+
 /// [`create_headless_context`] with [`BackendPreference::Auto`]; on error prints
-/// `"skipping {name}: {error}"` to stderr and returns `None`.
+/// `"skipping {name}: {error}"` to stderr and returns `None`, or panics when
+/// [`REQUIRE_GPU_ENV`] is `1`.
 pub fn gpu_context_or_skip(name: &str) -> Option<GpuContext> {
     match create_headless_context(BackendPreference::Auto) {
         Ok(ctx) => Some(ctx),
         Err(error) => {
-            eprintln!("skipping {name}: {error}");
+            gpu_unavailable(name, &error);
             None
         }
     }
 }
 
 /// [`gpu_context_or_skip`], then [`physical_mode_support`]; on error prints
-/// `"skipping {name}: {err}"` to stderr and returns `None`.
+/// `"skipping {name}: {err}"` to stderr and returns `None` (physical shading missing on a working
+/// GPU is a device property and does not fail under [`REQUIRE_GPU_ENV`]).
 pub fn physical_context_or_skip(name: &str) -> Option<GpuContext> {
     let ctx = gpu_context_or_skip(name)?;
     if let Err(err) = physical_mode_support(&ctx.adapter) {
-        eprintln!("skipping {name}: {err}");
+        skip_unsupported(name, &err);
         return None;
     }
     Some(ctx)
@@ -207,4 +292,66 @@ pub fn read_env_uniforms(ctx: &GpuContext, renderer: &Renderer) -> EnvUniforms {
     drop(view);
     staging.unmap();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_gpu_is_on_only_for_exactly_one() {
+        assert!(!require_gpu_from_value(None));
+        assert!(!require_gpu_from_value(Some("")));
+        assert!(!require_gpu_from_value(Some("0")));
+        assert!(!require_gpu_from_value(Some("true")));
+        assert!(!require_gpu_from_value(Some("11")));
+        assert!(require_gpu_from_value(Some("1")));
+        assert!(require_gpu_from_value(Some(" 1 ")));
+    }
+
+    #[test]
+    fn a_missing_gpu_skips_unless_the_variable_is_one() {
+        let error = "no usable GPU adapter for backend Auto: no GPU adapter found: NotFound";
+        assert_eq!(gpu_unavailable_decision("t", error, None), Ok(()));
+        assert_eq!(gpu_unavailable_decision("t", error, Some("0")), Ok(()));
+        let Err(message) = gpu_unavailable_decision("my_test", error, Some("1")) else {
+            panic!("MANIFOLD_REQUIRE_GPU=1 must turn the skip into a failure");
+        };
+        assert!(
+            message.contains("my_test") && message.contains(error) && message.contains(REQUIRE_GPU_ENV),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn the_cli_no_gpu_match_is_exact() {
+        // What `create_headless_context` returns, as the CLI prints it.
+        assert!(cli_stderr_means_no_gpu("ERROR: no usable GPU adapter for backend Auto: no GPU adapter found: x"));
+        assert!(cli_stderr_means_no_gpu("ERROR: failed to request GPU device 'NVIDIA': device lost"));
+        // Failures that merely mention the GPU are real failures.
+        assert!(!cli_stderr_means_no_gpu("wgpu error: Validation Error\n  Caused by: gpu pipeline"));
+        assert!(!cli_stderr_means_no_gpu(
+            "error X3511: unable to unroll loop, loop does not appear to terminate (gpu)"
+        ));
+        assert!(!cli_stderr_means_no_gpu("the adapter lost the device during rendering"));
+        assert!(!cli_stderr_means_no_gpu("look-hashes failed: software shading mismatch"));
+        assert!(cli_stderr_means_no_physical(
+            "physical shading needs the downlevel capability FRAGMENT_WRITABLE_STORAGE"
+        ));
+        assert!(!cli_stderr_means_no_physical("no usable GPU adapter for backend Auto"));
+    }
+
+    #[test]
+    fn the_cli_match_follows_the_messages_in_device_rs() {
+        let source = include_str!("device.rs");
+        for message in NO_GPU_MESSAGES {
+            assert!(source.contains(message), "device.rs no longer says '{message}': update NO_GPU_MESSAGES");
+        }
+    }
+
+    #[test]
+    fn other_cli_failures_are_not_skips() {
+        assert!(!cli_failure_is_skip("t", "wgpu error: Validation Error"));
+        assert!(cli_failure_is_skip("t", "physical shading needs FRAGMENT_WRITABLE_STORAGE"));
+    }
 }

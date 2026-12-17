@@ -80,7 +80,7 @@ fn switching_models_in_the_hook_moves_the_sharpening_default() {
     let ctx = match create_headless_context(opts.backend) {
         Ok(ctx) => ctx,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     };

@@ -208,7 +208,7 @@ fn a_1024_picture_keeps_detail_the_256_path_loses_and_a_baseline_device_degrades
     let ctx = match create_headless_context(BackendPreference::Auto) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     };
@@ -255,7 +255,7 @@ fn one_large_triangle_shows_far_more_than_64_texels_along_an_edge() {
     let ctx = match create_headless_context(BackendPreference::Auto) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     };
@@ -394,7 +394,7 @@ fn large_layer_cutouts_hold_in_the_gbuffer_and_in_shadows() {
     let ctx = match create_headless_context(BackendPreference::Auto) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     };
@@ -468,7 +468,7 @@ fn large_layers_added_at_runtime_are_appended() {
     let ctx = match create_headless_context(BackendPreference::Auto) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     };

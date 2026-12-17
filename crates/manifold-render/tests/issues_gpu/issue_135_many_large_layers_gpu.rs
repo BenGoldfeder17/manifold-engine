@@ -1,6 +1,7 @@
 //! Issue #135 on the GPU: with the default capacity (256 layers) a `1024x1024` layer past the old
 //! 64-layer cap is uploaded and sampled at its native detail. Skips when no hardware GPU is
-//! available or the device only has the 256-texel fallback for large layers.
+//! available; on a device that only has the 256-texel fallback for large layers it prints a
+//! `skipping` line, and a second test checks that fallback on a device capped at 256 layers.
 
 use manifold_assets::{
     AssetRegistry, CoordSpace, LARGE_MESH_TEX_BYTES, MESH_TEX_LARGE_BIT, MeshAsset, MeshImportOptions, MeshNode,
@@ -11,8 +12,8 @@ use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
 use manifold_core::world::{Pose, World};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer, UpscaleMode,
-    create_headless_context,
+    BackendPreference, DebugView, FrameScene, GpuContext, QualityPreset, RayQuality, RenderConfig, Renderer,
+    UpscaleMode, create_headless_context, create_headless_context_with_texture_layers,
 };
 
 /// Layers added before the poster: its picture lands on layer 70, past the old cap of 64.
@@ -86,16 +87,20 @@ fn poster() -> MeshAsset {
     .with_large_textures(vec![stripes_1024()])
 }
 
-#[test]
-fn a_large_layer_past_the_old_64_cap_keeps_its_1024_detail() {
-    let _gpu = crate::gpu_lock();
-    let ctx = match create_headless_context(BackendPreference::Auto) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("skipping GPU test: {e}");
-            return;
-        }
-    };
+/// What one render of the poster showed.
+struct PosterShot {
+    /// Side the renderer stores large layers at.
+    stored_size: u32,
+    warning: Option<String>,
+    /// Most black/white changes along a pixel row of the poster.
+    flips: usize,
+    /// Standard deviation of the luminance at the poster's centre.
+    sd: f32,
+}
+
+/// Fill `FILLERS` flat large layers, add the striped poster after them (layer `FILLERS`, past the
+/// old 64-layer cap), render it face on and measure how well its one-texel stripes resolve.
+fn render_poster(ctx: &GpuContext) -> PosterShot {
     let w = world();
     let mut reg = AssetRegistry::builtin_starter();
     for k in 0..FILLERS {
@@ -123,11 +128,6 @@ fn a_large_layer_past_the_old_64_cap_keeps_its_1024_detail() {
     r.upload_cells(&ctx.device, &ctx.queue, &pack_cells(&w, &LightBake::flat(w.len(), 0.35)));
     r.upload_mesh_textures(&ctx.device, &ctx.queue, &reg.mesh_textures);
     let warning = r.upload_large_mesh_textures(&ctx.device, &ctx.queue, &reg.large_mesh_textures);
-    if r.large_mesh_texture_size() != 1024 {
-        eprintln!("skipping: this device stores large layers at {}", r.large_mesh_texture_size());
-        return;
-    }
-    assert!(warning.is_none(), "{warning:?}");
     // 0.12 cells from the poster about 130 of its 1024 texel columns fill the 640-pixel row.
     let camera = Camera {
         cell: cell_east(&w, 2),
@@ -165,5 +165,59 @@ fn a_large_layer_past_the_old_64_cap_keeps_its_1024_detail() {
     let mean = mid.iter().sum::<f32>() / mid.len() as f32;
     let sd = (mid.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / mid.len() as f32).sqrt();
     eprintln!("layer {FILLERS}: {flips} flips, mean {mean:.1}, sd {sd:.1}");
-    assert!(flips > 80 && sd > 40.0, "layer {FILLERS} does not resolve its stripes: {flips} flips, sd {sd:.1}");
+    PosterShot { stored_size: r.large_mesh_texture_size(), warning, flips, sd }
+}
+
+#[test]
+fn a_large_layer_past_the_old_64_cap_keeps_its_1024_detail() {
+    let _gpu = crate::gpu_lock();
+    let ctx = match create_headless_context(BackendPreference::Auto) {
+        Ok(c) => c,
+        Err(e) => {
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
+            return;
+        }
+    };
+    let shot = render_poster(&ctx);
+    if shot.stored_size != 1024 {
+        // The detail check below cannot run here; the 256-layer test covers this device class.
+        manifold_render::test_support::skip_unsupported(
+            "a_large_layer_past_the_old_64_cap_keeps_its_1024_detail",
+            &format!("this device stores large layers at {} texels, not 1024", shot.stored_size),
+        );
+        return;
+    }
+    assert!(shot.warning.is_none(), "{:?}", shot.warning);
+    assert!(
+        shot.flips > 80 && shot.sd > 40.0,
+        "layer {FILLERS} does not resolve its stripes: {} flips, sd {:.1}",
+        shot.flips,
+        shot.sd
+    );
+}
+
+/// The same scene on a device limited to the 256-layer baseline: large layers are stored at the
+/// standard 256 texels, the upload and render still work, and a one-texel stripe pattern shows
+/// only its average, which is what the fallback promises.
+#[test]
+fn a_256_layer_device_stores_large_layers_at_256_texels() {
+    let _gpu = crate::gpu_lock();
+    let ctx = match create_headless_context_with_texture_layers(
+        BackendPreference::Auto,
+        manifold_assets::BASELINE_TEXTURE_LAYERS as u32,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            manifold_render::test_support::gpu_unavailable("a_256_layer_device_stores_large_layers_at_256_texels", &e);
+            return;
+        }
+    };
+    assert_eq!(ctx.device.limits().max_texture_array_layers, manifold_assets::BASELINE_TEXTURE_LAYERS as u32);
+    let shot = render_poster(&ctx);
+    assert_eq!(shot.stored_size, manifold_assets::MESH_TEX_SIZE, "large layers must fall back to the 256-texel size");
+    assert!(
+        shot.flips < 80,
+        "a 256-texel layer cannot hold one-texel stripes, yet the poster shows {} flips",
+        shot.flips
+    );
 }

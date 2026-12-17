@@ -141,7 +141,7 @@ fn no_gpu(o: &AppOptions) -> bool {
     match create_headless_context(o.backend) {
         Ok(_) => false,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             true
         }
     }

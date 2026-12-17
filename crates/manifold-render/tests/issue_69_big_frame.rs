@@ -124,7 +124,7 @@ fn frame_over_the_binding_limit_renders_with_drops() {
     let ctx = match create_headless_context_with_storage_limit(BackendPreference::Auto, DEFAULT_BINDING) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     };
@@ -181,7 +181,7 @@ fn required_limits_raise_storage_limits() {
     let ctx = match create_headless_context(BackendPreference::Auto) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     };

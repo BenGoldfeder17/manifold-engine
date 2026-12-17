@@ -163,7 +163,7 @@ fn a_supersampled_shot_is_traced_larger_and_saved_at_the_requested_size() {
     o.render_config.quality_preset = QualityPreset::NativeAA;
     o.render_config.upscale_mode = UpscaleMode::TsrRcas;
     if let Err(e) = create_headless_context(o.backend) {
-        eprintln!("skipping GPU test: {e}");
+        manifold_render::test_support::gpu_unavailable("GPU test", &e);
         return;
     }
     let dir = std::env::temp_dir().join(format!("manifold-issue158-{}", std::process::id()));

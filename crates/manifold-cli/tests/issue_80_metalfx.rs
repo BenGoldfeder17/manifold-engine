@@ -80,7 +80,7 @@ fn gpu_shot_upscaler(dir: &PathBuf, upscale: &str) -> String {
 #[test]
 fn upscale_metalfx_runs_the_tsr_upscaler_on_the_gpu() {
     if let Err(e) = manifold_render::create_headless_context(manifold_render::BackendPreference::Auto) {
-        eprintln!("skipping GPU test: {e}");
+        manifold_render::test_support::gpu_unavailable("GPU test", &e);
         return;
     }
     let dir = scratch_dir("gpu");
