@@ -20,16 +20,10 @@ How to read it:
 The API lists below were produced by comparing the public items of every library crate of the
 workspace (`manifold-core`, `-procgen`, `-light`, `-assets`, `-physics`, `-ui`, `-input`,
 `-upscale`, `-render`, `-audio`, `-gameplay`, `-app`; `manifold-cli` is a binary and has no
-library API) at `7176291` and at this release with rustdoc's JSON output, including
-`#[doc(hidden)]` items. They are complete for the public API: no public function, method, trait
+library API) with rustdoc's JSON output, including `#[doc(hidden)]` items: at `7176291` against
+the final tree of this release (sections 1.1 to 1.6) and at `9ae7320` against it (1.7). They are complete for the public API: no public function, method, trait
 item or trait implementation was removed or changed its signature (see 1.6), and one enum gained
 variants (1.1).
-
-> **Sections marked "LIGHTS LANE" and "RENDER LANE" are not final.** Two follow-up fix lanes
-> (lights and render) were still being revised when this guide was written and are not yet merged
-> into the branch it describes. Their entries are written from their lane reports. Whoever merges
-> them must re-check those entries (the markers `<!-- LANE:lights -->` and `<!-- LANE:render -->`
-> find them).
 
 ---
 
@@ -127,7 +121,7 @@ them.
 | `manifold_gameplay::FrameStats` | `shading: ShadingModel` (`Stylised`) |
 | `manifold_render::DynamicLightInput` | `stylised_intensity: f32` (0.0) |
 | `manifold_render::FlashlightState` | `color: [f32; 3]` (`[1.0, 0.94, 0.82]`), `candela: f32` (2000.0). See 2.2. |
-| `manifold_render::RenderConfig` | `physical: PhysicalOptions` (default), `fog_shafts: bool` (**`true`**, see 2.2), `view_range: f32` (0.0 = engine default), `sun_shadow_reach: f32` (0.0 = 96 cells) |
+| `manifold_render::RenderConfig` | `physical: PhysicalOptions` (default), `fog_shafts: bool` (**`true`**, see 2.1), `view_range: f32` (0.0 = engine default), `sun_shadow_reach: f32` (0.0 = 96 cells), `rcas_sharpness_explicit: bool` (`false`: the sharpening follows the shading model, see 2.9) |
 | `manifold_render::reference::scene::RefCellWorldUv` | `macro_hue` (0.0), `anti_tiling` (0.0), `triplanar` (false) |
 | `manifold_ui::UiRenderContext` | `hurt_alpha: f32` (0.0), `hurt_angle: Option<f32>` (`None`) |
 
@@ -186,12 +180,14 @@ These APIs were added by pull request 175, so they cannot break code written aga
   `require_gpu`, `require_gpu_from_value`, `gpu_unavailable_decision`, `gpu_unavailable`,
   `skip_unsupported`, `NO_GPU_MESSAGES`, `cli_stderr_means_no_gpu`, `cli_stderr_means_no_physical`
   and `cli_failure_is_skip`.
-
-<!-- LANE:render -->
-**RENDER LANE (not merged into this guide's branch yet).** It adds the `#[doc(hidden)]` method
-`Renderer::fog_shafts_pipeline_ready()` and a private function in `manifold-app`; neither can
-break code. Re-run the API comparison after merging.
-<!-- /LANE:render -->
+- `RenderConfig` gained the public field `rcas_sharpness_explicit: bool` (default `false`,
+  `#[serde(default)]`, so saved settings load unchanged) and the methods
+  `set_rcas_sharpness(&mut self, f32)` and `with_rcas_sharpness(self, f32)`; a
+  `RenderConfig { .. }` literal written without `..Default::default()` needs the field (it is in
+  the table in 1.4). `RenderConfig::for_shading`, `default_rcas_sharpness` and
+  `effective_rcas_sharpness` keep their signatures.
+- `Renderer::fog_shafts_pipeline_ready()` is a new `#[doc(hidden)]` method (a test hook). A
+  private function in `manifold-app` also changed. Neither can break code.
 
 ---
 
@@ -277,9 +273,16 @@ mesh checks (2.3, 3.2).
   walls and trees stops glowing and shafts form. The pass runs only when all of these hold:
   physical shading, `RenderConfig::fog_shafts` (default `true`), ray quality `High` or `Ultra`,
   no debug view, an enabled sky, a fog density above 0 (`sky.height_fog.density`, else the
-  level's `fog_density`), `height_fog.phase_g` not 0, and the sun or moon up. It costs about
-  1 to 2.6 ms at 1280x720 and fog in shade renders darker. The glow seen in reflections and
-  indirect light is still unshadowed. **Old look:** `config.fog_shafts = false`.
+  level's `fog_density`), `height_fog.phase_g` not 0, and a direct light (the sun, or the moon
+  once it has taken over) with lux above 0 that is more than 0.01 above the horizon (about
+  0.57 degrees). It costs about 1 to 2.6 ms at 1280x720 and fog in shade renders darker. The glow
+  seen in reflections and indirect light is still unshadowed. Because nothing about the fog is
+  known when the physical renderer is prepared, the shaft shader is built then, for every
+  physical renderer with `fog_shafts` on at `High` or `Ultra` (not for stylised ones), so the
+  first fog frame does not stall: this adds about 40 ms to `prepare_physical` with a warm driver
+  cache and about 1.0 s once with a cold one (measured at 256x144, High), and shows in
+  `compile_times.physical_*`. Pictures are identical either way. **Old look and old start-up
+  time:** `config.fog_shafts = false`, which a game without fog may as well set.
 - **Glass and smooth surfaces under open sky at `RayQuality::Low` (all games, physical shading,
   `--quality low` or reflections off).** They now reflect the prefiltered sky map along the
   mirror direction (smooth floors, water materials and metal change colour and brightness toward
@@ -333,10 +336,18 @@ mesh checks (2.3, 3.2).
   they look lit and glossier than before (no fill light is added: under a dark sky a held tool is
   as dark as the scene, and a view model still casts no shadow). A view model can be attached to another
   (`Actor::view_model_parent`, `ViewModelAttach`), opt-in.
-- **Spot lights in lumens use the point-light conversion (opt-in).** `LightUnits::Lumens` on a
-  spot divides the flux by 4 pi as for a point light, so narrowing the cone does not change the
-  beam's brightness (the "masked point light" convention of Filament and Unreal). For a beam of
-  a given flux use candela: about `lm / (2 pi (1 - spot_cos))`.
+- **Spot lights in lumens keep the candela of the unspotted light (opt-in).** A
+  `LightUnits::Lumens` light divides its flux by the divisor of its shape whatever the cone
+  (4 pi lm per cd for a point or sphere, pi for a one-sided rectangle or disc, 2 pi for a
+  two-sided one), so narrowing the cone keeps the beam as bright and drops the light outside it:
+  the beam carries only part of the stated lumens (the "masked point light" convention of
+  Filament and Unreal; this is a documented convention, not a change from 7176291). The shader
+  ramps a spot with cone cosine `c` up from `c` to `c2 = min(c + 0.12, 0.999)`, smoothly in the
+  cosine. Far from the source a point or sphere spot's beam carries `(2 - c - c2) / 4` of its
+  lumens, so a beam of flux `F` needs `F / (pi (2 - c - c2))` cd, which is
+  `F / (2 pi (0.94 - c))` for `c` up to 0.879 (use `LightUnits::Candela` with that value). For a
+  rectangle or disc spot, with `k = 1 - c2^2 + (c2 - c)(c + 0.7 (c2 - c))`, the beam carries `k`
+  of the lumens (`k / 2` two-sided) and a beam of flux `F` needs `F / (pi k)` cd.
 - **Stacked transmissive cards are seen through (all games with glass or flame cards).** Up to
   six stacked thin panes or flame cards are seen through in physical shading, each tinting what
   is behind it and adding its own glow; before, everything behind the first card was drawn
@@ -344,32 +355,47 @@ mesh checks (2.3, 3.2).
 - **Rough transmissive glass shadows take per-vertex colour (all games that use vertex-coloured
   glass).** A physical glass shadow of a vertex-coloured pane is coloured per vertex (was one flat
   colour per triangle).
+- **Glowing meshes are fitted with a light by a rule that only adds lights (all games with
+  glowing meshes, physical shading; the pull request's "crossed or double-sided flame cards
+  now always light the scene" is not exactly what the code does).** Every mesh placement with
+  triangles brighter than `EMISSIVE_MESH_THRESHOLD_NITS` is fitted with one sphere light unless
+  it is judged a hollow enclosure (a sphere light at the centre of a furnace lining would light
+  its cavity twice). The judgement:
+  1. The faces vote by their winding, as in the pull request: each glowing triangle votes the
+     cosine between its normal and its offset from the flux centre, weighted by its light, and a
+     mean below -0.25 means hollow. This vote is unchanged from the previous release.
+  2. A hollow verdict stands only if the faces that voted inward block more than half of the
+     directions from the centre. One flat face never does.
+  3. For a shape too small to hold a standing player (its circumscribing radius about the
+     centre below `emissive_room_min_radius()`, 0.494 cells: the smallest sphere round the
+     character's collision cylinder), a hollow verdict is checked again with its double-sided
+     faces left out. If the single-sided faces alone do not say hollow, or there are none, the
+     shape gets its light. The size is the mesh's own after import sizing, not a placement's
+     `scale`.
 
-<!-- LANE:lights -->
-**LIGHTS LANE (not merged into this guide's branch yet; written from `fixes/lights.md`).**
-Update this block after the merge.
-
-- **Flame cards (`#111`) are judged differently from the pull request text (all games with
-  glowing meshes, physical shading).** The pull request says crossed or double-sided flame
-  cards "now always" light the scene. After the lane's fix, emissive extraction decides by
-  coverage from the glow's centroid, as follows.
-  - A mesh that used to give no light now gives one sphere light: crossed flame cards over an
-    ember quad facing up (or any glowing part under the cards that faces the centroid), and open
-    arrangements of double-sided faces authored facing inward (a ring of cards, an A-frame, a
-    teepee, a double-sided open box).
-  - A mesh that used to give one sphere light now gives none: a closed double-sided shell of mixed
-    winding with no clear majority (the flux-weighted mean cosine of the faces' authored normals
-    against their offsets from the centroid is below +0.25). Recalculate the normals outward or
-    make the glow material single-sided.
-  - Unchanged: closed double-sided shells wound outward (bulbs, orbs: a sphere light) or inward
-    (furnace linings: none), every single-sided shell.
-  - Meshes that reach the hollow test cost a little more at extraction (256 directions per
-    inward-looking triangle's polar band).
+  **Guarantee: against the previous release this can only add a light, never remove one.**
+  Both repairs only turn a hollow verdict into a light, so a mesh the winding vote lights is
+  always lit; the engine's furnace energy tests give identical values.
+  - Gain a light: crossed flame cards over an ember quad facing up, at any size; and small
+    (below 0.494 cells) double-sided shapes authored facing inward: rings, A-frames and teepees
+    of flame cards (separate or welded), a double-sided ember quad under cards, small closed
+    shells, domes, open boxes and tori wound inward (a bulb exported with flipped normals).
+  - Lose a light: nothing.
+  - Unchanged: every room-sized emitter (linings, panel rooms, large shells, the furnaces),
+    every single-sided shell, double-sided shells wound outward.
+  - Limits. A **large** fire of double-sided cards authored facing inward stays unlit: wind its
+    cards outward. A **small** double-sided inward niche set into a wall now gets a light, which
+    lights what is in front of it; set `emits_light = false` on it to turn that off. A
+    **room-sized closed double-sided shell of mixed winding** (some faces in, some out, which
+    does not show on a double-sided material) keeps its sphere light, which lights its cavity a
+    second time: recalculate its normals (outward for an object, inward for a room lining) or set
+    `emits_light = false`.
+  - Extraction costs a little more for an emitter the vote calls hollow: about 1.8 to 2 ms per
+    fit at 50,000 triangles for the enclosure check (a small emitter also pays a second pass over
+    its triangles); every other emitter costs what it did.
 - **`CpuMeshHit::albedo`** (the result of `cpu_ray_mesh_in_cell*` and `cpu_ray_view_model*`) is
-  the interpolated vertex colour for vertex-coloured triangles (was the triangle's flat mean
+  the interpolated per-vertex colour for vertex-coloured triangles (was the triangle's flat mean
   colour). `manifold shot --cpu` does not draw meshes, so it never showed the difference.
-<!-- /LANE:lights -->
-
 - **Translucent sheets keep their energy (all games with `translucency` above 0, which includes
   the realism kit's foliage; physical shading).** The lit side now reflects `1 - translucency` of
   the light on it for direct light (sun, local lights, flashlight), sky and bounce light,
@@ -481,8 +507,10 @@ Update this block after the merge.
   `manifold validate --physical`, for each stylised-only sky or fog value a level set without its
   physical counterpart (for example a dim stylised "moon" that would otherwise be a 100,000 lux
   sun); `SkySettings` gains lux constants, `lux_from_stylised` and `with_physical_from_stylised`
-  (opt-in). A game that sets `sky.height_fog.density` is not told `fog_color` is ignored
-  <!-- LANE:render --> (RENDER LANE: that last rule is not merged yet)<!-- /LANE:render -->.
+  (opt-in). A game that sets `sky.height_fog.density` (to any value, on or off) is no longer
+  told that `fog_color` is ignored, so `manifold validate --physical` and
+  `Renderer::sky_notes()` drop that note for such levels (a game that supports both shading
+  models sets both sets of values once and leaves them).
 - **Moon, stars, clouds, backdrop, environment map (opt-in).** `sky.moon`, `sky.night`,
   `sky.clouds`, `session.set_backdrop`, `session.sky_backdrop`, `session.sky_environment`.
   Cloud coverage 0 (the default) renders exactly the old sky. `replace_world` keeps the backdrop,
@@ -496,6 +524,18 @@ Update this block after the merge.
   blocking mode costs the full build per frame.
 - **Physical sun shadow reach.** `RenderConfig::sun_shadow_reach` (0 = 96 cells, 4 to 96) is new
   (opt-in); shortening it loses the shadows of occluders farther than the reach.
+- **The CPU reference sun follows the renderer's rules (opt-in: code and tests that use the
+  reference integrator, `ref_sun_from_settings` and `ref_sun_from_sky_frame`).** The reference
+  now takes the light the renderer takes: the moon takes the direct light when the sun is at or
+  below `z = 0.01` (0.573 degrees) or gives no light (before, only below the horizon), and the
+  light is dimmed by cloud cover as the renderer dims it; a sun or moon at or below `z = 0.01`
+  is `None` (before it was returned although the light shaders drop it); the angular radius is
+  clamped to `1e-4..=0.2` for the physical sun and the moon and to `1e-4..=0.5` for the gradient
+  sun (before `0.1` everywhere, and `RefSun::validate` now accepts `(0, 0.5]`), so a pose whose
+  sun radius is above 0.1 no longer makes `ref_scene_from_pose*` return an error: the radius is
+  clamped and a warning is added; a negative or non-finite lux is the default lux (before: no
+  sun); a zero or non-finite physical `sun_dir` is the default direction (before: straight up
+  for zero). No expected value or tolerance of an existing reference test changed.
 
 ### 2.5 Terrain and water
 
@@ -566,8 +606,9 @@ Update this block after the merge.
   2.3 to 2.5 ms in the buffer where they cross a block edge (16 beds 3.4 to 4.2 ms, against under
   0.25 ms decoded). A compressed clip can keep up to 182 decoded blocks (about 6 MB in stereo)
   while that many places play it at once, and its setup header holds 130 to 370 KB per link that
-  `memory_bytes` does not count. **Do:** decode stems that play in sync (register them with
-  `register_sound`).
+  `memory_bytes` does not count. **Do:** with small device buffers, or many stems that play in
+  sync, decode the stems once instead (`decode_ogg` and `register_sound_with`), or keep each file
+  under 10 s.
 - **Resampled playback is not bit-identical (all games).** Clips are resampled with a 4-point
   Hermite read at or below their native step and a windowed-sinc low-pass when pitched up or when
   the clip's rate is above the device's, instead of linear interpolation. Aliases are strongly
@@ -579,7 +620,8 @@ Update this block after the merge.
 - **`decode_ogg` trims every clip to the stream's final granule (all games with Ogg).** Clips
   that used to carry junk samples past the end are shorter, loops wrap without a click, and the
   lead-in frames of a stream whose first page holds more frames than its granule are dropped. A
-  game no longer needs its own granule trim.
+  game no longer needs its own granule trim. A first-page granule of 2^63 or more is ignored
+  (it panicked in debug builds and wrapped silently in release builds).
 - **Damaged Ogg files load (all games with damaged Ogg).** An unreadable or empty Vorbis packet
   is skipped as libvorbis does (a warning, in `AudioCenter::load_warnings` and
   `manifold audio list`/`validate`), where the whole file failed; a broken page keeps the audio
@@ -597,6 +639,9 @@ Update this block after the merge.
 
 ### 2.8 Asset loading and importing
 
+- **`fbm2_periodic_xy` is finite for non-finite input (opt-in: the realism kit's noise).**
+  `value_noise2_periodic_xy`, and so `fbm2_periodic_xy`, treat a NaN or infinite coordinate as 0
+  like the other new noises (it returned NaN before).
 - **Imported `.glb` with bad values (all games that import glTF).** Non-finite vertex attributes,
   node transforms and animation key values are replaced and reported in the import report (a
   non-finite key value takes the previous key's value, the identity for the first key; a
@@ -621,9 +666,21 @@ Update this block after the merge.
   manifest; only sounds registered within the first 4 headless frames are exported
   automatically, later ones with `export_game_audio` or `export_sounds`) and
   `--headless-timing measured|<ms>`. `--quality medium` is new (see 2.1). `--target-fps` decides
-  every 1.5 s.
-  <!-- LANE:render -->RENDER LANE: an explicit `--sharpness` is kept wherever `--shading` stands
-  (it used to be overwritten by `--shading stylised`); not merged yet.<!-- /LANE:render -->
+  every 1.5 s. The `AGENTS.md` list of command-line flags now names every entry of `APP_FLAGS`
+  (`--shading`, `--simulate` and `--headless-timing` were missing from it).
+- **`--sharpness` is kept exactly as given (all games that pass it; also `manifold shot`).**
+  `--sharpness <v>` (in the app and in `manifold shot`) calls the new
+  `RenderConfig::set_rcas_sharpness`, which sets `rcas_sharpness_explicit`: the value is then
+  the one every frame uses, on either shading model, at any value (`0.45` and `0.15` too), and
+  `set_shading` leaves it alone, so `--sharpness 0.15 --shading stylised` and
+  `--shading stylised --sharpness 0.15` agree (the first gave 0.45 before, because 0.15 equals
+  the physical default and was read as "not set"; `--sharpness 0.45 --shading physical` gave
+  0.15). Without the flag, sharpening follows the model: 0.45 stylised, 0.15 physical, as before.
+  A game that assigns `config.rcas_sharpness` directly sees no change: the value is used as
+  given, except that a physical frame reads exactly 0.45 as "not set" and uses 0.15; call
+  `set_rcas_sharpness` / `with_rcas_sharpness` for a value that must be kept. A game that
+  switches models by assigning `config.shading` in `adjust_render_config` gets the new model's
+  default when it leaves the sharpness alone.
 - **`manifold` CLI.** `manifold audio list|preview|validate|score|timeline` take `--dir` once per
   folder (`--dir games/<slug>/assets --dir assets --dir games/<slug>/out/game_audio`);
   `manifold realism-demo --strict` exits non-zero only for failures that are new or worse than
@@ -717,6 +774,10 @@ Each gives the advice the engine's documentation gives.
   red, 2.2 for marble red). Use `skin`, `wax` and `marble` on rounded forms, not large flat
   surfaces at grazing light. Capping the response at the cosine would keep 86 to 95 % of the
   brightness and remove the soft terminator.
+- **Glowing meshes: large inward double-sided fires and room-sized mixed-winding shells (#111).**
+  A large fire of double-sided flame cards authored facing inward stays unlit (wind its cards
+  outward), and a room-sized closed double-sided shell of mixed winding keeps a sphere light that
+  lights its cavity a second time (recalculate its normals or set `emits_light = false`); see 2.2.
 - **No rough refraction (#157), no water refraction (#131), no decals on meshes (#158).**
   Reflections in deep water seen at grazing angles are shifted; swimming needs a
   `water_buoyancy` force field. An object above the surface seen from below gets no tint.
@@ -743,8 +804,11 @@ Each gives the advice the engine's documentation gives.
 - **Vertex colours are stored at 7 bits per channel**, and triangles with vertex tangents or
   textured cut-outs keep one flat colour. The stylised secondary path reads the flat colour of a
   vertex-coloured transmissive triangle.
-- **The CPU reference integrator** clamps a physical sun's angular radius to 0.1 where the
-  renderer clamps to 0.2.
+- **The sun disc and the CPU reference.** The physical sky shader draws the sun disc whenever
+  the sun is enabled, whatever its height, while the light shaders drop a direct light at or
+  below `z = 0.01` (0.573 degrees); the CPU reference treats such a sun as absent for both
+  light and disc. The effect is limited to a sun lower than 0.573 degrees and was not measured
+  against the GPU.
 
 ### 4.2 Physics, navigation and gameplay
 
@@ -770,8 +834,8 @@ Each gives the advice the engine's documentation gives.
 
 - **Rest-pose sizing is not written on glTF export.** A mesh sized with
   `MeshBuilder::rest_pose_bounds()` and a clip that leaves the rest box re-imports sized over the
-  animation, so its scale and grounding differ. Re-import with the import options, or call
-  `refresh` after setting `sizing_bounds`.
+  animation, so its scale and grounding differ from the mesh you exported. After re-importing, set
+  `sizing_bounds` again and call `refresh()`.
 - **`needs_refresh` does not notice edited skin weights or joints, nodes or parts.** Call
   `refresh()` after changing them by hand. `add_mesh` of a mesh whose skin has fewer entries than
   it has parts is accepted without a warning.
@@ -781,8 +845,9 @@ Each gives the advice the engine's documentation gives.
 ### 4.4 Audio
 
 - **Compressed audio is decoded on the audio callback.** See 2.7 for the cost. Moving the decode
-  to another thread is not done. Decode stems that must start together; compressed beds that
-  start apart do not stack.
+  to another thread is not done. With small device buffers, or many stems that play in sync,
+  decode the stems once instead (`decode_ogg` and `register_sound_with`), or keep each file under
+  10 s.
 - **Setup-header memory** of a compressed clip (130 to 370 KB per link) is not in
   `memory_bytes`.
 - **The resampler's kernel is full length up to a step of 6** (48 taps); above that (a clip rate
@@ -810,7 +875,10 @@ Each gives the advice the engine's documentation gives.
   (`gpu_context_or_skip`, `gpu_unavailable`, `cli_failure_is_skip`); do not print your own
   `skipping` line. A device that works but lacks a capability the test needs (timestamp
   queries, 1,024-texel layers, physical shading) still prints `skipping` through `skip_unsupported`
-  and does not fail. `MANIFOLD_SOFTWARE_GPU=allow|force` selects a software adapter.
+  and does not fail. `MANIFOLD_SOFTWARE_GPU=allow|force` selects a software adapter. A test that
+  runs the `manifold` CLI as a subprocess skips only on the CLI's own "no usable GPU adapter" or
+  "failed to request GPU device" message; any other failure of the subprocess (a wgpu error, a
+  shader compile error) now fails the test instead of counting as a skip.
 - **Where issue tests go:** a new test for an issue goes in the crate's `tests/issues/` folder
   (CPU) or `tests/issues_gpu/` folder (creates a GPU device), as a module `issue_<n>_<what>.rs`
   listed in that folder's `main.rs`. Every `#[test]` in `issues_gpu` starts with
