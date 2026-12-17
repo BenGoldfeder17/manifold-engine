@@ -11,8 +11,9 @@
 //!   agent (0.2 cells by default) that goes round walls, pillars, props and whatever the
 //!   game's `blocked` test reports (trees, crates, other agents), through doors and across
 //!   turned, mirrored and lifted links. It returns waypoints to steer at with
-//!   [`crate::motion::try_move`]; [`direction_to`] gives the heading to a waypoint in another
-//!   cell's chart.
+//!   [`crate::motion::try_move`]; a [`PathFollower`] gives the heading to the next waypoint
+//!   every frame, however many cells away it is and along the path's own way through portals
+//!   ([`direction_to`] is the one-off form, for a point a few cells away).
 //!
 //! What it is not: a nav mesh. Paths are shortest on the grid (8 directions, then straightened
 //! where a straight walk is clear), agents are circles, routes never use jumps or drops beyond
@@ -179,13 +180,20 @@ impl NavOptions {
     }
 }
 
-/// A path from [`find_path`].
+/// A path from [`find_path`]. Walk it with a [`PathFollower`].
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct NavPath {
     /// Waypoints from the start (first) to the goal or, for a partial path, to the reachable
     /// node nearest it (last), each in its own cell's chart. The agent can walk straight from
-    /// each to the next ([`walk_clear`]).
+    /// each to the next ([`walk_clear`]). With [`NavOptions::smooth`] two neighbours can be many
+    /// cells apart.
     pub points: Vec<NavPoint>,
+    /// One per leg (`points.len() - 1` of them): `legs[k]` is the straight walk from
+    /// `points[k]` to `points[k + 1]` as an offset in `points[k]`'s chart, along the way the
+    /// path takes through the cell edges. So `points[k].pos + legs[k]` is where the next
+    /// waypoint lies for an agent standing at `points[k]`, with no search for its cell.
+    pub legs: Vec<V2>,
     /// Walking length of the path in cells.
     pub length: f32,
     /// True when the path stops short of the goal (only with [`NavOptions::allow_partial`]).
@@ -241,14 +249,21 @@ pub fn walk_clear(world: &World, from: NavPoint, to_in_from_chart: V2, agent: Bo
 }
 
 /// Unit direction from `from` towards `to`, in `from.cell`'s chart: where to steer to walk at
-/// a waypoint that is in another cell. `to`'s cell is looked for within `max_depth` walkable
+/// a point that is in another cell. `to`'s cell is looked for within `max_depth` walkable
 /// or crawlable cell steps of `from`'s cell and placed by the first (shortest) way there, so
-/// across a portal the direction leads through the portal. `None` when the cell is not found,
-/// the two points coincide, or an input is non-finite or outside the world.
+/// across a portal the direction leads through the portal.
 ///
-/// In an impossible space a cell several steps away can be reachable two ways with different
-/// directions; this picks the one with fewer steps, which is the way a path leg goes unless
-/// the leg is long. With [`NavOptions::smooth`] off, legs are one grid step and never ambiguous.
+/// `None` means one of three things, and none of them is "arrived" unless you know the cells
+/// are near: `to`'s cell is more than `max_depth` steps away (or not reachable at all), the
+/// two points coincide, or an input is non-finite or outside the world. Every call floods the
+/// cells within `max_depth` steps, so this is for a one-off heading to something a few cells
+/// away.
+///
+/// To walk a [`find_path`] path use a [`PathFollower`] instead. A smoothed leg can span the
+/// whole search window ([`NavOptions::max_cells`], 18 steps by default), so a small
+/// `max_depth` gives `None` for it; and in an impossible space a cell several steps away can
+/// be reachable two ways with different directions, of which this picks the one with fewer
+/// steps, not necessarily the leg's own. The follower needs no flood and has neither problem.
 pub fn direction_to(world: &World, from: NavPoint, to: NavPoint, max_depth: u32) -> Option<V2> {
     let finite = [from.pos[0], from.pos[1], to.pos[0], to.pos[1]];
     if finite.iter().any(|v| !v.is_finite()) || (from.cell as usize) >= world.len() || (to.cell as usize) >= world.len()
@@ -266,6 +281,112 @@ pub fn direction_to(world: &World, from: NavPoint, to: NavPoint, max_depth: u32)
     let d = [p[0] - from.pos[0], p[1] - from.pos[1]];
     let len = d[0].hypot(d[1]);
     (len > 1.0e-6).then(|| [d[0] / len, d[1] / len])
+}
+
+/// What [`PathFollower::steer`] says to do this frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NavSteer {
+    /// Walk along `dir` (a unit vector in the agent's own cell's chart); the waypoint aimed at
+    /// is `dist` cells away, so move `min(speed * dt, dist)`.
+    Toward { dir: V2, dist: f32 },
+    /// The last waypoint is reached (or the path has no legs).
+    Arrived,
+    /// The agent is in a cell the follower was not told about ([`PathFollower::moved`]) and
+    /// that is not the next waypoint's cell: it was teleported or carried off. Plan again.
+    Lost,
+}
+
+/// Walks an agent along a [`NavPath`]: keeps the next waypoint in the agent's current chart,
+/// carried through every cell edge the agent crosses, so steering is a subtraction whatever
+/// the distance and follows the path's own way through portals.
+///
+/// Each frame: [`PathFollower::steer`], move the agent with [`try_move`] along the direction
+/// it gives, then tell the follower with [`PathFollower::moved`]. It is `Copy` and holds no
+/// reference to the path; pass the same path every time and make a new follower for a new path.
+/// An agent pushed aside inside the path's cells is steered back at the waypoint. A follower
+/// cannot see an agent that is stuck (something new in the way): watch for no progress and
+/// plan again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PathFollower {
+    /// Index in `path.points` of the waypoint aimed at.
+    next: usize,
+    /// The cell the agent is believed to be in.
+    cell: CellId,
+    /// The waypoint aimed at, in `cell`'s chart.
+    target: V2,
+}
+
+impl PathFollower {
+    /// A follower for an agent standing at `path.points[0]`.
+    pub fn new(path: &NavPath) -> Self {
+        let (cell, target) = match (path.points.first(), path.legs.first()) {
+            (Some(p), Some(leg)) => (p.cell, [p.pos[0] + leg[0], p.pos[1] + leg[1]]),
+            (Some(p), None) => (p.cell, p.pos),
+            (None, _) => (0, [0.0, 0.0]),
+        };
+        Self { next: 1, cell, target }
+    }
+
+    /// Index in `path.points` of the waypoint aimed at; `path.points.len()` once arrived.
+    pub fn next_index(&self) -> usize {
+        self.next
+    }
+
+    /// The waypoint aimed at, in the chart of the cell the agent is in (it can lie outside
+    /// `0..1`: the waypoint is then in another cell).
+    pub fn target(&self) -> V2 {
+        self.target
+    }
+
+    /// Where to walk from `here` (the agent's cell and position now). A waypoint counts as
+    /// reached within `arrive` cells of it (at least 0.0001; 0.05 is a good value for a
+    /// walking agent), once the agent is in the waypoint's cell (the last waypoint: in any
+    /// cell), and the follower then aims at the next one.
+    pub fn steer(&mut self, path: &NavPath, here: NavPoint, arrive: f32) -> NavSteer {
+        if !(here.pos[0].is_finite() && here.pos[1].is_finite()) {
+            return NavSteer::Lost;
+        }
+        let arrive = if arrive.is_finite() { arrive.max(1.0e-4) } else { 1.0e-4 };
+        loop {
+            let Some(&aim) = path.points.get(self.next) else {
+                return NavSteer::Arrived;
+            };
+            let in_cell = here.cell == aim.cell;
+            if here.cell != self.cell {
+                if !in_cell {
+                    return NavSteer::Lost;
+                }
+                // Carried into the waypoint's own cell unseen: its place there is known exactly.
+                // (Not otherwise: in a cell linked to itself the path's way to the waypoint can
+                // go out over an edge, and the carried target keeps to that way.)
+                (self.cell, self.target) = (aim.cell, aim.pos);
+            }
+            let d = [self.target[0] - here.pos[0], self.target[1] - here.pos[1]];
+            let dist = d[0].hypot(d[1]);
+            if dist <= arrive && (in_cell || self.next + 1 == path.points.len()) {
+                self.next += 1;
+                if let Some(leg) = path.legs.get(self.next - 1).filter(|_| in_cell) {
+                    self.target = [aim.pos[0] + leg[0], aim.pos[1] + leg[1]];
+                }
+                continue;
+            }
+            if dist <= 1.0e-6 {
+                // On the waypoint's spot but not in its cell: the charts no longer agree.
+                return NavSteer::Lost;
+            }
+            return NavSteer::Toward { dir: [d[0] / dist, d[1] / dist], dist };
+        }
+    }
+
+    /// Tell the follower the agent moved: `cell` is the cell it is in now and `xf` the chart
+    /// transform of the move (`Moved::cell` and `Moved::xf` of [`try_move`]; the identity for a
+    /// move inside one cell). Call it once after every move, or [`PathFollower::steer`] reports
+    /// [`NavSteer::Lost`] when the agent turns up in a cell it was not followed into.
+    pub fn moved(&mut self, cell: CellId, xf: Xf) {
+        // Also within one cell: a move over an edge of a cell linked to itself changes the chart.
+        self.target = xf.point(self.target);
+        self.cell = cell;
+    }
 }
 
 /// Most cell steps a search window or [`direction_to`] looks out (a flat grid has 16,381 cells
@@ -602,11 +723,16 @@ fn search<F: Fn(CellId, V2) -> bool>(
 /// [`walk_clear`]; with [`NavOptions::smooth`] the legs are as long as a straight walk allows
 /// (and `blocked` is false along them).
 ///
-/// The first point is `start` and, for a complete path, the last is `goal` exactly. Start and
+/// The first point is `start` and, for a complete path, the last is `goal` exactly; no two
+/// neighbouring points are the same place (a path whose start is its goal is those two points
+/// with a zero leg). Start and
 /// goal must each be within a step and a half of a free node (in their cell or just over one
 /// of its edges) with a clear walk between them and it; otherwise, and when
 /// the goal is walled off or [`NavOptions::max_nodes`] runs out, the result is `None`, or with
 /// [`NavOptions::allow_partial`] the path to the free node nearest the goal.
+///
+/// Walk the result with a [`PathFollower`]. With [`NavOptions::smooth`] a leg can cross many
+/// cells, so do not look for the next waypoint's cell with a short [`direction_to`] flood.
 ///
 /// The path is the shortest on the grid in ordinary (Euclidean) layouts. Across portals the
 /// search is guided by where the goal lies along the first way found to its cell, which keeps
@@ -653,8 +779,8 @@ pub fn find_path(
 
     // A grid move is judged by its two ends; the walk test below is the last word. A move
     // that fails it is struck out and the search run again (rare: a few tries at most).
-    for _ in 0..8 {
-        let Found { nodes, reached, first, last } = search(&mut grid, start, goal, goal_unfolded, opts)?;
+    for attempt in 0..SEARCH_TRIES {
+        let Found { nodes, mut reached, first, last } = search(&mut grid, start, goal, goal_unfolded, opts)?;
         // The raw path: every point with the transform from its chart into the next one's.
         let mut raw: Vec<(NavPoint, Xf)> = vec![(start, first)];
         let mut bad_move = false;
@@ -681,17 +807,49 @@ pub fn find_path(
             raw.push((p, Xf::IDENTITY));
         }
         if bad_move {
-            continue;
+            if attempt + 1 < SEARCH_TRIES || !opts.allow_partial {
+                continue;
+            }
+            // Out of tries: the part that did pass the walk test is a partial path.
+            reached = false;
         }
         if reached {
             raw.last_mut().expect("the start is in").1 = last;
             raw.push((goal, Xf::IDENTITY));
         }
-        let points = if opts.smooth { straighten(&grid, &raw) } else { legs(&raw) };
+        let points = without_repeats(if opts.smooth { straighten(&grid, &raw) } else { legs(&raw) });
         let length = points.iter().map(|(_, leg)| leg[0].hypot(leg[1])).sum();
-        return Some(NavPath { points: points.into_iter().map(|(p, _)| p).collect(), length, partial: !reached });
+        return Some(NavPath {
+            legs: points.iter().skip(1).map(|&(_, leg)| leg).collect(),
+            points: points.into_iter().map(|(p, _)| p).collect(),
+            length,
+            partial: !reached,
+        });
     }
     None
+}
+
+/// Searches [`find_path`] runs before it gives up striking out grid moves that fail the walk
+/// test.
+const SEARCH_TRIES: usize = 8;
+
+/// Drop the points that repeat the one before (a start or goal that is itself a grid node
+/// centre), keeping the first and the last point as given. A path of nothing but one place
+/// keeps its two ends.
+fn without_repeats(points: Vec<(NavPoint, V2)>) -> Vec<(NavPoint, V2)> {
+    let last = points.len().saturating_sub(1);
+    let mut out: Vec<(NavPoint, V2)> = Vec::with_capacity(points.len());
+    for (k, (p, leg)) in points.into_iter().enumerate() {
+        let repeat = out.last().is_some_and(|(prev, _)| prev.cell == p.cell && leg[0].hypot(leg[1]) < 1.0e-6);
+        if !repeat || (k == last && out.len() == 1) {
+            out.push((p, leg));
+        } else if out.len() > 1 {
+            // The same place as the point before: keep this one (it may be the goal itself)
+            // with the leg that led to that one.
+            out.last_mut().expect("not empty").0 = p;
+        }
+    }
+    out
 }
 
 /// Where the points after `raw[from]` lie in `raw[from]`'s chart, following the path's own

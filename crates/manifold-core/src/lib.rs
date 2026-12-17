@@ -12,7 +12,8 @@
 //! - **Portal-Aware Collision (`motion`)**: Sliding cylinder movement that seamlessly transports
 //!   headings, velocities, and handedness across portals.
 //! - **Navigation (`nav`)**: Path queries for agents a game moves itself: cell routes
-//!   ([`cell_path`]) and sub-cell grid paths round obstacles and through portals ([`find_path`]).
+//!   ([`cell_path`]) and sub-cell grid paths round obstacles and through portals ([`find_path`],
+//!   walked with a [`PathFollower`]).
 //! - **Declarative Blueprints (`blueprint`) & Validator (`validate`)**: Author levels in Rust or
 //!   `.toml`/`.ron`/`.json` blueprints and lint topological, collision, and reachability invariants.
 
@@ -45,7 +46,8 @@ pub use gpu::{GpuCell, LIGHTS_PER_CELL, LightBake, LightRef, pack_cell, pack_cel
 pub use march::{Hit, Surf, clear_line, is_open_sky_cell, march, march_physical};
 pub use motion::{Body, Moved, can_stand, try_move};
 pub use nav::{
-    NavOptions, NavPath, NavPoint, cell_path, direction_to, door_point, find_path, next_step_edge, walk_clear,
+    NavOptions, NavPath, NavPoint, NavSteer, PathFollower, cell_path, direction_to, door_point, find_path,
+    next_step_edge, walk_clear,
 };
 pub use portal::{GlueHandle, RuntimePortal};
 pub use rng::Rng;
