@@ -1201,10 +1201,18 @@ impl MeshAsset {
 
     /// BVH of the rest pose ([`MeshAsset::rest_triangles`]). The public `rest_bvh` field of an
     /// animated mesh holds clip 0 at time 0 instead, so it is not the rest pose there.
+    ///
+    /// The triangles of the result carry opacity micromaps, for static and animated meshes
+    /// alike (it is a fixed pose). A static mesh returns a copy of its cached BVH; an animated
+    /// mesh builds a new one on every call, so keep the result instead of calling this per frame.
     pub fn rest_pose_bvh(&self) -> BuiltBvh {
         match self.rest_bvh_ref() {
             Some(rest) => rest.clone(),
-            None => build_bvh(&self.rest_triangles()),
+            None => {
+                let mut tris = self.rest_triangles();
+                pack_opacity_micromap(&mut tris, self);
+                build_bvh(&tris)
+            }
         }
     }
 
