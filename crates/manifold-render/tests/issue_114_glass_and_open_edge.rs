@@ -115,8 +115,8 @@ fn glass_under_open_sky_reflects_the_sky_at_low() {
     let glass = mesh_pixels(&g, |c| s.is_yard(c));
     assert!(glass.len() > 300, "glass pixels: {}", glass.len());
 
-    // Low traces no reflection ray; the term adds the sky's reflection to the glass on top of
-    // what it transmits.
+    // Low traces no reflection ray; the term puts the sky's reflection into the glass's
+    // reflection, on top of what it transmits.
     assert!(on.spec.iter().all(|p| p[3] < 0.0), "Low traces no reflection ray");
     let changed = glass.iter().filter(|&&i| on.spec[i].map(f32::to_bits) != off.spec[i].map(f32::to_bits)).count();
     assert!(changed > glass.len() * 9 / 10, "{changed} of {} glass pixels changed", glass.len());
@@ -127,13 +127,13 @@ fn glass_under_open_sky_reflects_the_sky_at_low() {
         blue(&off.spec),
         blue(&on.spec)
     );
+    // Without the term, glass that traces no reflection ray already reflects the probes' light
+    // along its mirror direction (issue 157). The term moves that reflection toward the sky map,
+    // as it does on opaque surfaces, instead of adding the sky on top of it (the probes already
+    // hold the sky's light): the glass gets brighter and bluer on average, while a channel the
+    // probes hold more of than the sky (red, from the sunlit yard) may drop on single pixels.
     assert!(l_on > l_off * 1.02, "the glass reflects the sky: {l_off} -> {l_on}");
     assert!(blue(&on.spec) > blue(&off.spec), "the reflection is the blue sky's");
-    for &i in &glass {
-        for ch in 0..3 {
-            assert!(on.spec[i][ch] >= off.spec[i][ch], "pixel {i}: the term only adds light");
-        }
-    }
     // Nothing but the glass's (and the smooth floor's) specular moved.
     assert!(bits_equal(&on.diff, &off.diff), "the sky term changes specular only");
 
