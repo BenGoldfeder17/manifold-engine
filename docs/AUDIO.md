@@ -457,7 +457,8 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
   when the mixer reaches them, into a few cached blocks. It plays exactly like the decoded clip,
   sample for sample (music stems, the ambience deck, emitters and one-shot voices, at any pitch;
   many voices of one clip at different places are fine), for some CPU in the audio callback
-  while it plays (about 0.2 % of real time for one stereo bed in a debug build). The Audio
+  while it plays (measured in a debug build: about 0.2 % of real time for one 22.05 kHz stereo
+  bed, so well under 1 % at 44.1 kHz). The Audio
   Center keeps every `.ogg` file of at least `COMPRESSED_MIN_SECS` (10 s) compressed; shorter
   files are decoded once. From code:
 

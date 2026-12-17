@@ -989,13 +989,9 @@ impl AudioCenter {
     /// registered (`sound '<slug>' not registered: ...`: what `register_sound` refuses, an
     /// option out of range, or no free clip id); nothing is added to the runtime warnings.
     /// Registering a slug again replaces its clip and every option.
-    pub fn register_sound_with(
-        &mut self,
-        slug: &str,
-        mut clip: AudioClip,
-        options: &SoundOptions,
-    ) -> Result<u16, String> {
+    pub fn register_sound_with(&mut self, slug: &str, clip: AudioClip, options: &SoundOptions) -> Result<u16, String> {
         options.check_sound(slug, &clip).map_err(|why| format!("sound '{slug}' not registered: {why}"))?;
+        let mut clip = clip;
         clip.compact();
         self.register_stored_sound(slug, clip.into(), options)
     }
