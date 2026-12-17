@@ -715,7 +715,7 @@ pub struct ExtraMesh {
     ///
     /// Give each moving entry its own non-zero key, the same every frame and unique among the
     /// frame's entries. The engine assigns no keys itself (actors, NPCs and avatars are untracked),
-    /// so only a game's own keys can clash; keep the top bit clear (reserved for the engine). Two
+    /// so only a game's own keys can clash. Two
     /// entries with one key are told apart only by mesh and, for the same mesh in one cell, by the
     /// nearest previous position, and animated copies of one mesh under one key share one previous
     /// shape: a clash gives wrong motion vectors (smearing), never a crash. A keyed animated entry
