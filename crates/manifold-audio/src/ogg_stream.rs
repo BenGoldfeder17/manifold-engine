@@ -276,8 +276,7 @@ pub(crate) fn decode_stream(input: &[u8]) -> Result<OggDecode, StreamError> {
         } else {
             packets += 1;
             let nominal = get_decoded_sample_count(&ident, &setup, &pck.data).ok().map(|e| e as u64);
-            let n = match read_audio_packet_generic::<InterleavedSamples<i16>>(&ident, &setup, &pck.data, &mut pwr)
-            {
+            let n = match read_audio_packet_generic::<InterleavedSamples<i16>>(&ident, &setup, &pck.data, &mut pwr) {
                 Ok(dec) => {
                     let channels = dec.channel_count.max(1);
                     for frame in dec.samples.chunks_exact(channels) {
