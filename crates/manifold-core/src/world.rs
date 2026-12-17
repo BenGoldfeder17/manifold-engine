@@ -187,6 +187,14 @@ impl Plane {
     pub fn at(&self, x: f32, y: f32) -> f32 {
         self.z + self.gx * (x - 0.5) + self.gy * (y - 0.5)
     }
+
+    /// The plane fitted to four corner heights of a cell (south-west `(0, 0)`, south-east `(1, 0)`,
+    /// north-west `(0, 1)`, north-east `(1, 1)`): the mean height at the centre with the mean
+    /// slopes. Exact where the corners lie in a plane; for a twisted quad the four edge midpoints
+    /// are still exact.
+    pub fn from_corners(sw: f32, se: f32, nw: f32, ne: f32) -> Self {
+        Self::sloped((sw + se + nw + ne) * 0.25, ((se - sw) + (ne - nw)) * 0.5, ((nw - sw) + (ne - se)) * 0.5)
+    }
 }
 
 /// Emissive ceiling area-light state of a cell.
@@ -231,10 +239,24 @@ pub struct Cell {
     /// only: physics and footsteps use `floor_mat`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor_blend: Option<FloorBlend>,
+    /// Optional extra floor materials weighted at the cell's corners, with irregular borders that
+    /// do not follow the cell grid, or a corner layer under a straight line layer (a road's edge,
+    /// a strip narrower than a cell); drawn only, like `floor_blend`, which a valid splat replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_splat: Option<FloorSplat>,
+    /// Optional water surface over the cell: a plane that everything below it is seen through
+    /// (drawn only; see [`WaterSurface`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water: Option<WaterSurface>,
     /// Where this cell sits in its patch's continuous texture space (filled by `WorldBuilder::grid`).
     #[serde(default, skip_serializing_if = "UvOrigin::is_zero")]
     pub uv_origin: UvOrigin,
     pub ceil_mat: u8,
+    /// Material of the cell's walls, pillars and box-mapped props, and also of its step faces:
+    /// a riser (where a neighbour's floor is lower at a shared edge, drawn with the HIGHER cell's
+    /// `wall_mat`) and a soffit (a ceiling step). Per-edge `EdgeVisuals::wall_mat` applies to wall
+    /// slabs and exit panels only. Terrain should set it to the ground material
+    /// (`WorldBuilder::match_wall_mats_to_floor`), or its steps show the default `mat::PLASTER`.
     pub wall_mat: u8,
     /// Bitmask for corners `0=SE, 1=NE, 2=NW, 3=SW`.
     pub pillars: u8,
@@ -258,6 +280,8 @@ impl Default for Cell {
             ceil: Plane::flat(CEIL),
             floor_mat: mat::CONCRETE,
             floor_blend: None,
+            floor_splat: None,
+            water: None,
             uv_origin: UvOrigin::ZERO,
             ceil_mat: mat::CEIL_TILE,
             wall_mat: mat::PLASTER,
@@ -273,6 +297,9 @@ impl Default for Cell {
         }
     }
 }
+
+pub use crate::splat::{FloorLine, FloorSplat};
+pub use crate::water::WaterSurface;
 
 /// Second floor material of a cell on one side of a straight line (`Cell::floor_blend`).
 /// With `n = (cos angle, sin angle)` and `d = dot(p - (0.5, 0.5), n) - offset` for a cell-local
@@ -1411,6 +1438,20 @@ pub struct World {
 impl World {
     pub fn len(&self) -> usize {
         self.cells.len()
+    }
+
+    /// The floor materials drawn at cell-local point `p` of `cell` with their weights
+    /// ([`Cell::floor_material_weights`]): `floor_mat`, then splat layers or the blend material.
+    /// `None` for a cell outside the world.
+    pub fn floor_material_weights(&self, cell: CellId, p: [f32; 2]) -> Option<[(u8, f32); 3]> {
+        self.cells.get(cell as usize).map(|c| c.floor_material_weights(p))
+    }
+
+    /// The floor material drawn at cell-local point `p` of `cell` (the heaviest where several
+    /// mix): what the player sees underfoot at `(pose.x, pose.y)`, unlike `floor_mat`, which a
+    /// floor blend or splat may cover. `None` for a cell outside the world.
+    pub fn floor_material_at(&self, cell: CellId, p: [f32; 2]) -> Option<u8> {
+        self.cells.get(cell as usize).map(|c| c.floor_material_at(p))
     }
 
     pub fn is_empty(&self) -> bool {

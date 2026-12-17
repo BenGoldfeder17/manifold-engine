@@ -433,6 +433,11 @@ pub struct SurfaceLayout {
     /// noise as `macro_strength` with its own seed shifts red by up to +-30 % and blue the
     /// opposite way, so large surfaces vary in hue and not only in brightness. Both shading models.
     pub macro_hue: f32,
+    /// `true` (world-UV slots only): floors and ceilings blend up to three projections by their
+    /// slope (from above and from the two sides along the texture axes) instead of projecting
+    /// from above only, so steep terrain does not stretch the image. Level and gently sloped
+    /// surfaces (gradient below about 0.48) are unchanged. Both shading models.
+    pub triplanar: bool,
 }
 
 const DEFAULT_LAYOUT: SurfaceLayout = SurfaceLayout {
@@ -443,6 +448,7 @@ const DEFAULT_LAYOUT: SurfaceLayout = SurfaceLayout {
     anti_tiling: 0.0,
     scroll: [0.0; 2],
     macro_hue: 0.0,
+    triplanar: false,
 };
 
 pub(crate) const CUSTOM_SLOT_META_KEYS: &[&str] = &[
@@ -457,6 +463,7 @@ pub(crate) const CUSTOM_SLOT_META_KEYS: &[&str] = &[
     "anti_tiling",
     "scroll",
     "macro_hue",
+    "triplanar",
 ];
 
 /// Side-car metadata of a custom PBR slot override, stored next to its maps as
@@ -496,6 +503,9 @@ pub struct CustomSlotMeta {
     /// Slow warm / cool colour variation in `0..=1` (world-UV slots only).
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub macro_hue: f32,
+    /// `true` to blend three projections on steep floors and ceilings (world-UV slots only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub triplanar: bool,
 }
 
 fn is_zero_scroll(v: &[f32; 2]) -> bool {
@@ -646,6 +656,7 @@ impl Default for CustomSlotMeta {
             anti_tiling: 0.0,
             scroll: [0.0; 2],
             macro_hue: 0.0,
+            triplanar: false,
         }
     }
 }
@@ -697,6 +708,10 @@ pub struct MaterialOverride {
     pub scroll: [f32; 2],
     /// Slow warm / cool colour variation in `0..=1` (world-UV slots only; default `0.0`).
     pub macro_hue: f32,
+    /// `true` to blend three projections on steep floors and ceilings, so cliffs do not stretch
+    /// the image (see [`SurfaceLayout::triplanar`]; needs `world_uv`, otherwise
+    /// [`AssetRegistry::set_material_override`] returns an error; default `false`).
+    pub triplanar: bool,
 }
 
 impl MaterialOverride {
@@ -716,6 +731,7 @@ impl MaterialOverride {
             anti_tiling: 0.0,
             scroll: [0.0; 2],
             macro_hue: 0.0,
+            triplanar: false,
         }
     }
 
@@ -783,6 +799,13 @@ impl MaterialOverride {
         self
     }
 
+    /// Blend three projections on steep floors and ceilings (world-UV slots only; see
+    /// [`SurfaceLayout::triplanar`]).
+    pub fn with_triplanar(mut self, triplanar: bool) -> Self {
+        self.triplanar = triplanar;
+        self
+    }
+
     /// Set the normal map convention and the image layout explicitly.
     pub fn with_conventions(mut self, normal_convention: NormalConvention, image_upright: bool) -> Self {
         self.normal_convention = normal_convention;
@@ -837,7 +860,7 @@ pub struct AssetRegistry {
     pub custom_pbr_scale: [f32; 256],
     /// Per material id `0..=254`: how its override images are laid on surfaces (side-car keys
     /// `normal_convention`, `image_upright`, `world_uv`, `macro_strength`, `anti_tiling`,
-    /// `scroll`, `macro_hue`; `MaterialOverride` fields). Uploaded with the overrides.
+    /// `scroll`, `macro_hue`, `triplanar`; `MaterialOverride` fields). Uploaded with the overrides.
     pub custom_pbr_layout: [SurfaceLayout; 256],
     /// Per material id: `tex_layer` word of the three layers
     /// [`AssetRegistry::set_material_override`] gave the slot, kept after a clear so the layers
@@ -1373,6 +1396,9 @@ impl AssetRegistry {
                         [0.0; 2]
                     }
                 };
+                if meta.as_ref().is_some_and(|m| m.triplanar) && !world_uv {
+                    reg.warn(format!("'{}': triplanar needs world_uv", meta_path.display()));
+                }
                 let layout = meta
                     .as_ref()
                     .map(|m| SurfaceLayout {
@@ -1383,6 +1409,7 @@ impl AssetRegistry {
                         anti_tiling,
                         scroll,
                         macro_hue,
+                        triplanar: m.triplanar && world_uv,
                     })
                     .unwrap_or(DEFAULT_LAYOUT);
                 let (e, s) = meta.map(|m| (m.emissive, m.emissive_strength)).unwrap_or(([0.0; 3], 1.0));
@@ -2158,6 +2185,9 @@ impl AssetRegistry {
         let anti_tiling = checked_anti_tiling(o.anti_tiling)?;
         let scroll = checked_scroll(o.scroll)?;
         let macro_hue = checked_macro_hue(o.macro_hue)?;
+        if o.triplanar && !o.world_uv {
+            return Err("triplanar needs world_uv".into());
+        }
         let own = self.materials.iter().find(|d| d.id == slot && slot < GAME_MATERIAL_FIRST);
         let (default_rough, default_metal) = own.map(|d| (d.roughness, d.metallic)).unwrap_or((0.8, 0.0));
         let (e, s) = (o.emissive, o.emissive_strength);
@@ -2169,6 +2199,7 @@ impl AssetRegistry {
             anti_tiling,
             scroll,
             macro_hue,
+            triplanar: o.triplanar,
         };
         let label = format!("slot {slot}");
         self.put_override_images(

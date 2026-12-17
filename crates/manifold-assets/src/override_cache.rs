@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 const MAGIC: &[u8; 4] = b"MFOC";
 /// Bumped whenever the file layout or the set of stored [`MaterialOverride`] fields changes;
 /// files of another version are ignored.
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 /// Largest side of a stored map (texels). The registry keeps at most `2048x2048` anyway; a larger
 /// map is not stored (the bake still is used, and `set_material_override_cached` warns).
 const MAX_SIDE: u32 = 4096;
@@ -251,6 +251,7 @@ fn encode(key: u64, o: &MaterialOverride) -> Result<Vec<u8>, String> {
         anti_tiling,
         scroll,
         macro_hue,
+        triplanar,
     } = o;
     let maps = [Some(albedo), normal.as_ref(), orm.as_ref()];
     let mut payload = 0usize;
@@ -275,6 +276,7 @@ fn encode(key: u64, o: &MaterialOverride) -> Result<Vec<u8>, String> {
     out.push(u8::from(*normal_convention == NormalConvention::OpenGl));
     out.push(u8::from(*image_upright));
     out.push(u8::from(*world_uv));
+    out.push(u8::from(*triplanar));
     for img in maps {
         match img {
             Some(img) => {
@@ -364,7 +366,7 @@ fn decode(file: &[u8], key: u64) -> Option<MaterialOverride> {
     let scroll = [r.f32()?, r.f32()?];
     let macro_hue = r.f32()?;
     let normal_convention = if r.flag()? { NormalConvention::OpenGl } else { NormalConvention::DirectX };
-    let (image_upright, world_uv) = (r.flag()?, r.flag()?);
+    let (image_upright, world_uv, triplanar) = (r.flag()?, r.flag()?, r.flag()?);
     let albedo = r.image()??;
     let (normal, orm) = (r.image()?, r.image()?);
     if !r.bytes.is_empty() {
@@ -384,6 +386,7 @@ fn decode(file: &[u8], key: u64) -> Option<MaterialOverride> {
         anti_tiling,
         scroll,
         macro_hue,
+        triplanar,
     })
 }
 
@@ -402,7 +405,8 @@ mod tests {
         for v in [0.0f32, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
             body.extend_from_slice(&v.to_le_bytes());
         }
-        body.extend_from_slice(&[0, 0, 0, 1]);
+        // normal_convention, image_upright, world_uv, triplanar, then the albedo's presence flag
+        body.extend_from_slice(&[0, 0, 0, 0, 1]);
         body.extend_from_slice(&width.to_le_bytes());
         body.extend_from_slice(&height.to_le_bytes());
         let sum = checksum(&body);

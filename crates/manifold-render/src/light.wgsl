@@ -110,6 +110,7 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
   } else {
     ps = shade_cell_primary(h, c);
   }
+  if (hit_surf != SURF_SPRITE) { ps = apply_water_primary(ps, h, c); }
   var albedo = ps.albedo;
   var rough = ps.rough;
   var gloss = ps.gloss;

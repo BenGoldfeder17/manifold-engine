@@ -38,6 +38,7 @@ fn full_override(side: u32) -> MaterialOverride {
         .with_anti_tiling(0.625)
         .with_scroll([0.75, -1.5])
         .with_macro_hue(0.125)
+        .with_triplanar(true)
 }
 
 #[test]

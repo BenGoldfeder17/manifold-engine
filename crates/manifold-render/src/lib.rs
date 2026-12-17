@@ -554,8 +554,8 @@ struct CustomPbrUniform {
     /// default), 1 = OpenGL (+Y) (R18a); `z` = image upright, 0 = today's orientation,
     /// 1 = upright (R18a); `w` = image drift along `u` in image repeats per second (0 = still).
     params: [[f32; 4]; 256],
-    /// Secondary per-slot parameters (world-UV scale, macro strength and hue, anti-tiling,
-    /// image drift along `v`); see [`surface_params`].
+    /// Secondary per-slot parameters (world-UV scale, macro strength and hue, anti-tiling and
+    /// the triplanar flag, image drift along `v`); see [`surface_params`].
     params2: [[f32; 4]; 256],
     /// Mean linear base colour (rgb, exact sRGB EOTF) and mean roughness (a) for probe shading.
     mean: [[f32; 4]; 256],

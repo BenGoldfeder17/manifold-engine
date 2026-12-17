@@ -46,7 +46,9 @@ fn cell_override_texels(base_layer: u32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec
 // Procedural material plus the optional image override of one cell surface (primary hits).
 // `tex_footprint` is the true pixel footprint in cells and `cos_view` the view cosine in the
 // hit chart, both for the override's mip level. The only place primary hits on cell surfaces
-// evaluate a material (shade_cell_primary calls it once, or twice inside a floor blend's band).
+// evaluate a material (shade_cell_primary calls it once, or once per floor material where a
+// floor blend or floor splat mixes two or three).
+// An image override is sampled once, or up to three times on a steep triplanar floor.
 fn eval_cell_surface(
   mi: MatIn,
   m_surf: u32,
@@ -76,38 +78,79 @@ fn eval_cell_surface(
     if (cell_override_present(base_layer)) {
       // Physical mode samples anisotropically via analytic ray differentials (s_aniso, binding 28);
       // stylised mode keeps isotropic trilinear LOD from the pixel footprint and view cosine.
-      let uvs = slot_uv_at(c, surf, pos, frame_n, hit_index, mi.uv, mi.mat, mi.time);
-      var ddx = vec2<f32>(0.0);
-      var ddy = vec2<f32>(0.0);
+      // A triplanar slot's floor or ceiling (slot_triplanar) blends up to three projections by
+      // the normal; every other surface runs the loop once, from above, with weight 1.
+      var tri_w = vec3<f32>(0.0, 0.0, 1.0);
+      var n_tex = vec3<f32>(0.0, 0.0, 1.0);
+      if ((surf == SURF_FLOOR || surf == SURF_CEIL) && slot_triplanar(mi.mat)) {
+        n_tex = slot_tri_normal(c, frame_n);
+        tri_w = slot_tri_weights(n_tex);
+      }
+      let p2 = custom_pbr_slots.params2[mi.mat];
+      let tiled = p2.x > 0.0 && slot_anti_tiling(mi.mat) > 0.0;
       var lod = 0.0;
-      if (PHYSICAL) {
-        let uvg = cell_slot_uv_grads(c, surf, frame_n, hit_index, mi.mat, dp);
-        ddx = uvg.ddx;
-        ddy = uvg.ddy;
-      } else {
+      if (!PHYSICAL) {
         let sc = custom_pbr_scale(mi.mat);
         let tdim = mesh_word_dim(base_layer);
         lod = custom_pbr_lod(sc, tex_footprint, cos_view, tdim);
       }
-      let p2 = custom_pbr_slots.params2[mi.mat];
-      var tx: OverrideTexels;
-      if (p2.x > 0.0 && p2.z > 0.0) {
-        // Stochastic tiling: three shifted copies blended over the triangle grid, which drifts
-        // with the image (a shift does not change the gradients).
-        let tl = slot_tiles_at(slot_world_coords(c, surf, pos, hit_index, mi.uv), mi.mat, mi.time);
-        let t0 = cell_override_texels(base_layer, uvs + tl.o0, ddx, ddy, lod);
-        let t1 = cell_override_texels(base_layer, uvs + tl.o1, ddx, ddy, lod);
-        let t2 = cell_override_texels(base_layer, uvs + tl.o2, ddx, ddy, lod);
-        tx.alb = t0.alb * tl.wt.x + t1.alb * tl.wt.y + t2.alb * tl.wt.z;
-        tx.nrm = t0.nrm * tl.wt.x + t1.nrm * tl.wt.y + t2.nrm * tl.wt.z;
-        tx.orm = t0.orm * tl.wt.x + t1.orm * tl.wt.y + t2.orm * tl.wt.z;
-      } else {
-        tx = cell_override_texels(base_layer, uvs, ddx, ddy, lod);
+      var c_alb = vec3<f32>(0.0);
+      var c_orm4 = vec4<f32>(0.0);
+      var c_bump = vec3<f32>(0.0);
+      for (var proj = 0u; proj < 3u; proj = proj + 1u) {
+        // proj 0 = from above (the only one off triplanar), 1 and 2 = the two side projections.
+        let wp = select(select(tri_w.y, tri_w.x, proj == 1u), tri_w.z, proj == 0u);
+        if (wp <= 0.0) { continue; }
+        // Sampling coordinates (drifting with the image) and the unscaled texture-space point at
+        // which the stochastic tiling grid is evaluated.
+        var uvs: vec2<f32>;
+        var w_tile: vec2<f32>;
+        if (proj == 0u) {
+          uvs = slot_uv_at(c, surf, pos, frame_n, hit_index, mi.uv, mi.mat, mi.time);
+          w_tile = slot_world_coords(c, surf, pos, hit_index, mi.uv);
+        } else {
+          uvs = slot_tri_uv_at(c, pos, n_tex, proj, mi.mat, mi.time);
+          w_tile = slot_tri_coords(c, pos, n_tex, proj);
+        }
+        var ddx = vec2<f32>(0.0);
+        var ddy = vec2<f32>(0.0);
+        if (PHYSICAL) {
+          var uvg: UvGrads;
+          if (proj == 0u) {
+            uvg = cell_slot_uv_grads(c, surf, frame_n, hit_index, mi.mat, dp);
+          } else {
+            uvg = cell_slot_tri_uv_grads(c, n_tex, proj, mi.mat, dp);
+          }
+          ddx = uvg.ddx;
+          ddy = uvg.ddy;
+        }
+        var tx: OverrideTexels;
+        if (tiled) {
+          // Stochastic tiling: three shifted copies blended over the triangle grid, which drifts
+          // with the image (a shift does not change the gradients).
+          let tl = slot_tiles_at(w_tile, mi.mat, mi.time);
+          let t0 = cell_override_texels(base_layer, uvs + tl.o0, ddx, ddy, lod);
+          let t1 = cell_override_texels(base_layer, uvs + tl.o1, ddx, ddy, lod);
+          let t2 = cell_override_texels(base_layer, uvs + tl.o2, ddx, ddy, lod);
+          tx.alb = t0.alb * tl.wt.x + t1.alb * tl.wt.y + t2.alb * tl.wt.z;
+          tx.nrm = t0.nrm * tl.wt.x + t1.nrm * tl.wt.y + t2.nrm * tl.wt.z;
+          tx.orm = t0.orm * tl.wt.x + t1.orm * tl.wt.y + t2.orm * tl.wt.z;
+        } else {
+          tx = cell_override_texels(base_layer, uvs, ddx, ddy, lod);
+        }
+        let p_nrm = tx.nrm * 2.0 - vec3<f32>(1.0);
+        var p_bump = normalize(vec3<f32>(p_nrm.x, p_nrm.y, max(p_nrm.z, 0.25)));
+        if (PHYSICAL) {
+          if (proj == 0u) {
+            p_bump = phys_override_bump(tx.nrm, c, surf, pos, frame_n, hit_index, mi.mat);
+          } else {
+            p_bump = phys_tri_bump(tx.nrm, c, frame_n, n_tex, proj, mi.mat);
+          }
+        }
+        c_alb = c_alb + tx.alb * wp;
+        c_orm4 = c_orm4 + tx.orm * wp;
+        c_bump = c_bump + p_bump * wp;
       }
-      let c_alb = tx.alb;
-      let c_nrm_raw = tx.nrm;
-      let c_orm4 = tx.orm;
-      let c_nrm = c_nrm_raw * 2.0 - vec3<f32>(1.0);
       let c_orm = c_orm4.rgb;
       o.albedo = select(
         clamp(c_alb * mix(0.60, 1.0, c_orm.r), vec3<f32>(0.02), vec3<f32>(0.98)),
@@ -126,11 +169,7 @@ fn eval_cell_surface(
         }
       }
       o.gloss = clamp(mix((1.0 - o.rough) * 0.48, 0.94, o.metallic), 0.02, 0.96);
-      o.bump = select(
-        normalize(vec3<f32>(c_nrm.x, c_nrm.y, max(c_nrm.z, 0.25))),
-        phys_override_bump(c_nrm_raw, c, surf, pos, frame_n, hit_index, mi.mat),
-        PHYSICAL
-      );
+      o.bump = c_bump;
       o.occlusion = c_orm.r;
       o.authored = 1.0;
       // The override's own emission replaces the procedural material's (a neon slot overridden
@@ -174,10 +213,13 @@ fn shade_cell_primary(h: PrimaryHit, c: Cell) -> PrimarySurface {
   let d_hit = dir_in_hit_chart(h.primary_dir, h.rot_code, h.view_flip);
   let cos_view_o = abs(dot(h.geom_n, normalize(d_hit)));
   let tex_fp = h.tex_footprint;
-  // Inside a floor blend's band (`Cell::floor_blend`) the two floor materials are evaluated and
+  // Where a floor shows more than one material (inside a floor blend's band, `Cell::floor_blend`,
+  // or where the layers of a floor splat mix, `Cell::floor_splat`) each is evaluated and they are
   // mixed by weight; everywhere else this runs once with `min_in` as it is.
-  let bt = select(0.0, cell_floor_blend_t(c, h.pos.xy), h.surf == SURF_FLOOR);
-  let two = bt > 0.0 && bt < 1.0;
+  var fl: FloorLayers;
+  fl.w = vec3<f32>(1.0, 0.0, 0.0);
+  if (h.surf == SURF_FLOOR) { fl = cell_floor_layers(c, h.pos.xy); }
+  let mixed = max(fl.w.x, max(fl.w.y, fl.w.z)) < 1.0;
   var frame_n = h.geom_n;
   var smoothed = false;
   if (PHYSICAL && h.surf == SURF_FLOOR) {
@@ -186,12 +228,13 @@ fn shade_cell_primary(h: PrimaryHit, c: Cell) -> PrimarySurface {
   }
   let dp = primary_surface_diffs(h);
   var acc: CellSurfMat;
-  for (var k = 0u; k < select(1u, 2u, two); k = k + 1u) {
+  for (var k = 0u; k < select(1u, 3u, mixed); k = k + 1u) {
     var mi = min_in;
     var wk = 1.0;
-    if (two) {
-      mi.mat = select(cell_floor_mat(c), cell_floor_blend_mat(c), k == 1u);
-      wk = select(1.0 - bt, bt, k == 1u);
+    if (mixed) {
+      wk = fl.w[k];
+      if (wk <= 0.0) { continue; }
+      mi.mat = fl.mats[k];
     }
     let sm = eval_cell_surface(mi, m_surf, tex_fp, cos_view_o, c, h.surf, h.pos, frame_n, h.index, dp);
     acc.albedo = acc.albedo + sm.albedo * wk;
@@ -332,5 +375,33 @@ fn shade_cell_primary(h: PrimaryHit, c: Cell) -> PrimarySurface {
   ps.occlusion = acc.occlusion;
   ps.flags = ps.flags | select(0u, PS_FLAG_AUTHORED, acc.authored >= 0.5) | select(0u, PS_FLAG_SMOOTH_FLOOR, smoothed);
   ps.material = min_in.mat;
+  return ps;
+}
+
+// Water over a primary hit (`Cell::water`): a cell-surface or mesh point below the cell's water
+// plane is tinted toward the water colour by the length of the view ray's path under the surface
+// (so the bank fades in along the true waterline), and where the ray came down through the
+// surface it takes the surface's gloss and rippled normal, which the reflection ray and the BRDF
+// turn into reflections and Fresnel. `c` is the hit's cell.
+fn apply_water_primary(ps_in: PrimarySurface, h: PrimaryHit, c: Cell) -> PrimarySurface {
+  var ps = ps_in;
+  if (!cell_water_on(c) || (ps.flags & PS_FLAG_VIEW_MODEL) != 0u) { return ps; }
+  let d_hit = normalize(dir_in_hit_chart(h.primary_dir, h.rot_code, h.view_flip));
+  let wh = water_hit(c, h.pos, d_hit, h.t);
+  if (wh.cover <= 0.0) { return ps; }
+  // The albedo is sRGB-encoded here (decoded in resolve); the mean table is linear.
+  let col = pow(water_colour_lin(c), vec3<f32>(1.0 / 2.2));
+  // A wet bed is darker than a dry one.
+  ps.albedo = mix(ps.albedo * mix(1.0, 0.8, wh.surface), col, wh.cover);
+  ps.emissive = ps.emissive * (1.0 - wh.cover);
+  ps.emission = vec4<f32>(ps.emission.rgb * (1.0 - wh.cover), ps.emission.a);
+  ps.rough = mix(ps.rough, 0.04, wh.surface);
+  ps.gloss = mix(ps.gloss, 0.85, wh.surface);
+  ps.metallic = mix(ps.metallic, 0.0, wh.surface);
+  ps.occlusion = mix(ps.occlusion, 1.0, wh.surface);
+  // Ripples fade out before a pixel is as wide as their finest waves, so they never alias.
+  let amp = cell_water_ripple(c) * clamp(1.0 - h.tex_footprint / 0.06, 0.0, 1.0);
+  let nw = water_normal(c, wh.entry.xy, amp, u.light_time.w);
+  ps.shade_n = normalize(mix(ps.shade_n, nw, wh.surface));
   return ps;
 }

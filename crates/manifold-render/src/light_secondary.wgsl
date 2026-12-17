@@ -31,7 +31,8 @@ fn secondary_radiance_styl(
     let mc = srgb_to_lin(unpack_rgba8_wgsl(tri.rgba).rgb);
     let me = (f32((tri.rough_emit >> 16u) & 0xFFFFu) / 65535.0) * 4.0;
     let amb2 = eval_corner_ambient(sec_c, pos.xy) * 1.1;
-    sec_rad = mc * (amb2 + me * 1.35);
+    // A submerged mesh is seen through the water straight above it, as cell surfaces are.
+    sec_rad = water_secondary(sec_c, pos, vec4<f32>(mc, 1.0)).rgb * amb2 + mc * (me * 1.35);
   } else {
     let uvm2 = surface_uv_and_mat(sec_c, step.surf, pos, step.n, step.index);
     let mat2 = u32(uvm2.z);
@@ -74,12 +75,10 @@ fn secondary_radiance_styl(
     if (mat2 < 255u && step.surf != SURF_EXIT_PANEL) {
       let base2 = custom_pbr_slots.slots[mat2 >> 2u][mat2 & 3u];
       if (cell_override_present(base2)) {
-        var uvs2 = slot_uv_at(sec_c, step.surf, pos, step.n, step.index, uvm2.xy, mat2, u.light_time.w);
-        let p2s = custom_pbr_slots.params2[mat2];
-        if (p2s.x > 0.0 && p2s.z > 0.0) {
-          uvs2 = uvs2 + slot_tiles_nearest(
-            slot_tiles_at(slot_world_coords(sec_c, step.surf, pos, step.index, uvm2.xy), mat2, u.light_time.w)
-          );
+        let sp2 = slot_dominant_at(sec_c, step.surf, pos, step.n, step.index, uvm2.xy, mat2, u.light_time.w);
+        var uvs2 = sp2.uv;
+        if (custom_pbr_slots.params2[mat2].x > 0.0 && slot_anti_tiling(mat2) > 0.0) {
+          uvs2 = uvs2 + slot_tiles_nearest(slot_tiles_at(sp2.w, mat2, u.light_time.w));
         }
         let orm2 = mesh_word_load0(base2 + 2u, uvs2);
         alb2 = clamp(mesh_word_load0(base2, uvs2).rgb * mix(0.60, 1.0, orm2.r), vec3<f32>(0.02), vec3<f32>(0.98));
@@ -89,7 +88,7 @@ fn secondary_radiance_styl(
         }
       }
     }
-    sec_rad = srgb_to_lin(alb2) * sec_irrad + em2;
+    sec_rad = water_secondary(sec_c, pos, vec4<f32>(srgb_to_lin(alb2), 1.0)).rgb * sec_irrad + em2;
     if (step.surf == SURF_WALL && step.index < 4u) {
       // Emissive frame tint around this edge's opening (linear light), as seen in reflections and GI.
       let tint2 = edge_frame_tint(sec_c, step.index);

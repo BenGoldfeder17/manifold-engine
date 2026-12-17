@@ -117,6 +117,41 @@ fn cell_slot_uv_grads(
   );
 }
 
+// phys_override_bump for side projection proj (1 or 2) of a triplanar slot (slot_tri_uv): u runs
+// along the in-plane axis of the projection and v up, both made orthogonal to n.
+fn phys_tri_bump(raw: vec3<f32>, c: Cell, n: vec3<f32>, n_tex: vec3<f32>, proj: u32, m: u32) -> vec3<f32> {
+  var tn = raw * 2.0 - vec3<f32>(1.0);
+  if (custom_pbr_slots.params[m].y > 0.5) {
+    tn.y = -tn.y;
+  }
+  let sg = slot_tri_sign(m);
+  let du = vec3<f32>(uv_d4_inv(cell_uv_code(c), slot_tri_u_tex(c, n_tex, proj)), 0.0) * sg;
+  let dv = vec3<f32>(0.0, 0.0, sg);
+  let t = du - n * dot(n, du);
+  let b = dv - n * dot(n, dv);
+  let t2 = dot(t, t);
+  let b2 = dot(b, b);
+  let ok = t2 > 1.0e-4 && b2 > 1.0e-4;
+  let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n.z) < 0.9);
+  let lt = normalize(cross(up, n));
+  let lb = cross(n, lt);
+  let ft = select(lt, t * inverseSqrt(max(t2, 1.0e-8)), ok);
+  let fb = select(lb, b * inverseSqrt(max(b2, 1.0e-8)), ok);
+  let ns = normalize(ft * tn.x + fb * tn.y + n * max(tn.z, 0.05));
+  return vec3<f32>(dot(ns, lt), dot(ns, lb), dot(ns, n));
+}
+
+// cell_slot_uv_grads for side projection proj (1 or 2) of a triplanar slot (slot_tri_uv).
+fn cell_slot_tri_uv_grads(c: Cell, n_tex: vec3<f32>, proj: u32, m: u32, dp: PrimaryDiffs) -> UvGrads {
+  let code = cell_uv_code(c);
+  let axis = slot_tri_u_tex(c, n_tex, proj);
+  let k = slot_tri_sign(m) * ANISO_LOD_BIAS_SCALE / max(custom_pbr_slots.params[m].x, 1.0e-3);
+  return UvGrads(
+    vec2<f32>(dot(uv_d4(code, dp.dx.xy), axis), dp.dx.z) * k,
+    vec2<f32>(dot(uv_d4(code, dp.dy.xy), axis), dp.dy.z) * k,
+  );
+}
+
 // Largest floor-height mismatch at a shared edge's midpoint (cells) that still counts as one
 // continuous floor; a step (riser) above it is never smoothed across.
 const SMOOTH_FLOOR_MAX_STEP: f32 = 0.02;

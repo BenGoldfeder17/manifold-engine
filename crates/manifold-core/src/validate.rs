@@ -186,7 +186,9 @@ fn list_text(values: &[f32]) -> String {
 /// placement, one readable message each (at most 200): cell floor/ceiling planes (`z`, `gx`,
 /// `gy`), edge lifts `dz` and floor blends (a blend that fails
 /// [`FloorBlend::check`](crate::world::FloorBlend::check), which the GPU would draw as no blend:
-/// a non-finite `angle`, `offset` or `width`, or a `width` outside `0..=0.5`); the spawn pose (`x`, `y`, `yaw`); actor, NPC (and NPC waypoint)
+/// a non-finite `angle`, `offset` or `width`, or a `width` outside `0..=0.5`) and floor splats
+/// (a `sharpness` or `noise` that is not finite or outside `0..=1`) and water surfaces (a
+/// non-finite plane, a `clarity` outside `0.02..=8`, a `ripple` outside `0..=1`); the spawn pose (`x`, `y`, `yaw`); actor, NPC (and NPC waypoint)
 /// poses with `z_offset`, `scale`, `pitch`, `roll`; dynamic light `pos`, `color`, `intensity`,
 /// `radius`, `flicker`, `spot_dir`, `spot_cos`; trigger `pos`/`radius`; force field
 /// `pos`/`radius`/`height`/`strength`/`direction`; constraint `anchor_pos`; `kill_z`; every
@@ -219,6 +221,16 @@ pub fn non_finite_values(world: &World) -> Vec<String> {
         }
         if let Some(blend) = &c.floor_blend
             && let Err(msg) = blend.check()
+        {
+            push(format!("cell {ci}: {msg}"));
+        }
+        if let Some(splat) = &c.floor_splat
+            && let Err(msg) = splat.check()
+        {
+            push(format!("cell {ci}: {msg}"));
+        }
+        if let Some(water) = &c.water
+            && let Err(msg) = water.check()
         {
             push(format!("cell {ci}: {msg}"));
         }
@@ -431,6 +443,13 @@ pub fn validate(world: &World) -> Report {
 
     if !r.errors.is_empty() {
         return r;
+    }
+
+    let both = world.cells.iter().filter(|c| c.floor_splat.is_some() && c.floor_blend.is_some()).count();
+    if both > 0 {
+        r.warnings.push(format!(
+            "{both} cell(s) have both a floor splat and a floor blend: the splat is drawn and the blend is ignored"
+        ));
     }
 
     let mut bare = 0usize;

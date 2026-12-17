@@ -702,6 +702,8 @@ pub struct RefCellWorldUv {
     /// Stochastic tiling strength (`0.0` = off; `[0, 1]`). Image drift (`scroll`) has no twin:
     /// the reference renders every slot at time 0.
     pub anti_tiling: f32,
+    /// Blend three projections on steep floors and ceilings (`SurfaceLayout::triplanar`).
+    pub triplanar: bool,
 }
 
 impl RefCellWorldUv {

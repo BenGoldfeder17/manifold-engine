@@ -276,7 +276,8 @@ pub fn ref_world_uv_from_registry(reg: &AssetRegistry) -> Vec<RefCellWorldUv> {
     p2.iter()
         .map(|v| {
             let (macro_strength, macro_hue) = crate::surface_params::unpack_macro(v[1]);
-            RefCellWorldUv { world_uv_scale: v[0], macro_strength, macro_hue, anti_tiling: v[2] }
+            let (anti_tiling, triplanar) = crate::surface_params::unpack_tiling(v[2]);
+            RefCellWorldUv { world_uv_scale: v[0], macro_strength, macro_hue, anti_tiling, triplanar }
         })
         .collect()
 }
