@@ -111,8 +111,10 @@ pub struct MeshMaterial {
     /// Fresnel weight at every roughness, and the ray through it goes straight (thin) or is
     /// refracted once (solid): this is not a microfacet transmission lobe. Above roughness `0.06`
     /// both fade into the blurred light the light probes hold for the same directions, fully at
-    /// roughness `0.6`, so frosted glass shows a soft, steady glow of what is behind it rather
-    /// than a blurred image.
+    /// roughness `0.6` (and from there on, where no reflection ray is traced), so frosted glass
+    /// shows a soft, steady glow of what is behind it rather than a blurred image. That blur is
+    /// wider than a real rough lobe: a frosted pane in front of a dark surface in a bright room reads
+    /// brighter than the surface.
     pub transmission: f32,
     /// Index of refraction (`KHR_materials_ior`, default `1.5`).
     pub ior: f32,

@@ -14,9 +14,12 @@ use manifold_core::consts::mat;
 use manifold_core::gpu::{LightBake, pack_cells};
 use manifold_core::view::Camera;
 use manifold_core::world::{GeometryMode, LevelMeta, Pose, SkySettings};
-use manifold_render::test_support::{manual_exposure, physical_context_or_skip, renderer_for};
+use manifold_render::test_support::{
+    manual_exposure, physical_context_or_skip, read_resolved_linear, render_frames, renderer_for,
+};
 use manifold_render::{
     DebugView, FrameScene, GpuContext, QualityPreset, RayQuality, RenderConfig, ShadingModel, UpscaleMode,
+    ev100_to_exposure,
 };
 
 const W: u32 = 320;
@@ -187,4 +190,99 @@ fn rough_glass_is_as_steady_as_smooth_glass() {
     }
     println!("#157 glass pane, frame-to-frame luminance deviation in 8-bit steps: {report}");
     assert!(failures.is_empty(), "rough glass sparkles: {failures:?} against smooth {:.2}", smooth.flicker);
+}
+
+/// Mean linear luminance (cd/m2) of the middle of the pane at `roughness`, traced at the output
+/// size (no upscaler): the room of `pane_steadiness` with bright walls, no lamp and the sun behind
+/// the pane, so the probes (which a frosted reflection reads) hold bright light on the camera's side.
+fn pane_luminance(ctx: &GpuContext, roughness: f32) -> f32 {
+    let mut wb = WorldBuilder::new();
+    let room = wb.euclidean_room(3, 3, 0.0, 3.0, MAT_FLOOR, MAT_WALL, mat::SKY, false, 0);
+    let sky = SkySettings {
+        enabled: true,
+        zenith_color: [0.0; 3],
+        horizon_color: [0.0; 3],
+        sun_intensity: 0.0,
+        // The sun behind the pane: it lights the wall behind the camera, which the pane reflects,
+        // and leaves the wall seen through the pane in shade.
+        sun_dir: [0.5, 0.0, 0.866_025_4],
+        sun_color: [1.0, 1.0, 1.0],
+        sun_illuminance_lux: 100_000.0,
+        ..SkySettings::default()
+    };
+    let world = wb.finish(LevelMeta {
+        name: "issue157_glass_limit".into(),
+        geometry_mode: GeometryMode::Euclidean,
+        sky,
+        fog_density: 0.0,
+        ..LevelMeta::default()
+    });
+    let packed = pack_cells(&world, &LightBake::flat(world.len(), 0.0));
+    let mut reg = AssetRegistry::empty();
+    reg.set_material_override(MAT_FLOOR, grey_override([0.2, 0.2, 0.2])).expect("floor");
+    reg.set_material_override(MAT_WALL, grey_override([0.8, 0.8, 0.8])).expect("wall");
+    let glass =
+        MeshMaterial { name: "glass".into(), double_sided: true, transmission: 0.92, ior: 1.5, ..Default::default() }
+            .with_surface(roughness, 0.0);
+    reg.add_mesh(quad_mesh("pane", 0.6, 0.0, 1.4, roughness, glass), false).expect("pane");
+    let places =
+        [MeshPlacement { mesh_id: "pane", pose: Pose::new(room.at(1, 1), 0.30, 0.50, 0.0), ..Default::default() }];
+    let frame = reg.build_gpu_frame(&world, &places);
+    let cfg = RenderConfig {
+        quality: RayQuality::High,
+        upscale_mode: UpscaleMode::Bilinear,
+        quality_preset: QualityPreset::NativeAA,
+        output_size: (W, H),
+        debug_view: DebugView::None,
+        shading: ShadingModel::Physical,
+        ..RenderConfig::default()
+    };
+    let mut r = renderer_for(ctx, cfg);
+    r.upload_cells(&ctx.device, &ctx.queue, &packed);
+    r.upload_material_overrides(&ctx.device, &ctx.queue, &reg);
+    r.upload_mesh_assets(&ctx.device, &ctx.queue, &reg);
+    let ev100 = 13.0;
+    let cam = Camera { cell: room.at(0, 1), pos: [0.65, 0.50, 0.75], yaw: 0.0, pitch: 0.0, ..Camera::default() };
+    let _ = render_frames(ctx, &mut r, 24, |reset| FrameScene {
+        world: Some(&world),
+        camera: cam,
+        meshes: Some(&frame),
+        sky,
+        fog_density: 0.0,
+        post: manual_exposure(ev100),
+        reset_history: reset,
+        ..FrameScene::default()
+    });
+    let lin = read_resolved_linear(ctx, &r);
+    let (rw, rh) = r.render_size();
+    let p_exp = ev100_to_exposure(ev100);
+    let mut sum = 0.0f64;
+    let mut n = 0usize;
+    for y in (rh * 3 / 8)..(rh * 5 / 8) {
+        for x in (rw * 3 / 8)..(rw * 5 / 8) {
+            let c = lin[(y * rw + x) as usize];
+            sum += f64::from(0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / f64::from(p_exp);
+            n += 1;
+        }
+    }
+    (sum / n as f64) as f32
+}
+
+/// At roughness 0.6 and above no reflection ray is traced; such glass must still reflect what the
+/// fully frosted reflection just below 0.6 shows (the probes' light along the mirror direction),
+/// not drop its reflection: the pane looks the same just below and just above the limit.
+#[test]
+fn glass_keeps_its_reflection_past_the_reflection_ray_limit() {
+    let Some(ctx) = physical_context_or_skip("glass_keeps_its_reflection_past_the_reflection_ray_limit") else {
+        return;
+    };
+    let below = pane_luminance(&ctx, 0.58);
+    let above = pane_luminance(&ctx, 0.62);
+    let far = pane_luminance(&ctx, 0.9);
+    println!("#157 glass pane luminance (cd/m2): roughness 0.58 {below:.1}, 0.62 {above:.1}, 0.9 {far:.1}");
+    assert!(below > 0.0);
+    // Below the limit the frost is 0.99, so a sliver of the sharp reflection is left: within 3 %.
+    // Before the fix the reflection vanished at 0.6 and this pane lost 44 % of its light.
+    assert!((above / below - 1.0).abs() < 0.03, "no jump at roughness 0.6: {below} -> {above}");
+    assert!((far / above - 1.0).abs() < 0.01, "rougher glass looks the same: {above} -> {far}");
 }

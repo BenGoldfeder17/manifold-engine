@@ -1503,6 +1503,21 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
   let h_pos = textureLoad(t_g_pos_t, ip, 0).xyz;
   let shade_n = decode_oct_normal(unpack2x16snorm((*pp).shade_n_oct));
   let occlusion = unpack2x16unorm((*pp).occ_gi_pad).x;
+
+  // Glass whose reflection ray was never started (roughness at or above REFLECT_MAX_ROUGHNESS,
+  // where the frost is complete, or ray quality below High) reflects what a fully frosted
+  // reflection would: the probes' light along the mirror direction, by the Fresnel weight. Without
+  // it such glass reflected nothing, a jump at roughness 0.6.
+  if (is_glass && st_a == SLOT_EMPTY && ((*pp).hit_meta & PP_META_SMOOTH_GLASS) != 0u) {
+    let g_view = decode_oct_normal(unpack2x16snorm((*pp).view_dir_oct));
+    let g_ndv = dot(shade_n, g_view);
+    if (g_ndv > 1.0e-4) {
+      let gm = mesh_materials.m[pp_material(pp)];
+      let g_ior = select(1.5, gm.params.w, gm.params.w >= 1.0001);
+      let g_refl = probe_radiance_dir(h_cell, h_pos, reflect(-g_view, shade_n));
+      (*pp).spec = (*pp).spec + g_refl * fresnel_dielectric(g_ndv, 1.0 / g_ior);
+    }
+  }
   var diff_out = vec3<f32>(0.0);
   if (!is_glass) {
     let primary_sh = probe_atlas_sh(h_cell, h_pos, shade_n, true);
