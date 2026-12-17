@@ -816,10 +816,13 @@ pub struct ExtraMesh {
     /// Casts shadows from area lights and the sun (default `true`). `false` lets shadow rays pass
     /// through it (foliage cards, small clutter); camera, reflection and GI rays still see it.
     pub casts_shadow: bool,
-    /// Which rays see this mesh (default [`manifold_assets::bvh::RayMask::ALL`]). `casts_shadow:
-    /// false` and `ray_mask.shadow: false` both disable shadows. `secondary: false`
+    /// Which rays see this mesh (default [`manifold_assets::bvh::RayMask::ALL`]). The three ray
+    /// kinds are independent: each bit hides the mesh from its own rays only. `casts_shadow:
+    /// false` and `ray_mask.shadow: false` both disable shadows; `secondary: false`
     /// (`RayMask::NO_SECONDARY`) hides it from reflection, GI and probe rays; `primary: false`
-    /// leaves a shadow-only proxy; a mask with every ray off draws nothing.
+    /// hides it from the camera only (`RayMask::NO_PRIMARY`: shadow and secondary rays still see
+    /// it). A shadow-only stand-in is `RayMask::SHADOW_ONLY` (primary and secondary off), and a
+    /// mask with every ray off draws nothing. See *Ray masks and cheap stand-ins* in AGENTS.md.
     pub ray_mask: manifold_assets::bvh::RayMask,
     /// The mesh's glowing parts light the scene (default `true`). `false`: in physical shading
     /// no area light is fitted from this mesh and its glow adds no bounce light; it is still
