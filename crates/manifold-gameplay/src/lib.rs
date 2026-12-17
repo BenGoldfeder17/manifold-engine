@@ -4220,6 +4220,15 @@ impl GameSession {
                 continue;
             }
 
+            // Nobody is left to hunt (the last player is down while the session keeps `Playing`,
+            // `death_ends_game` off): it gives up and patrols until somebody stands again.
+            let nobody_to_hunt = if t.player == 0 { self.player.down } else { self.guests[t.player - 1].down };
+            if nobody_to_hunt && actor.ai_state != AiBehaviorState::Patrol {
+                actor.ai_state = AiBehaviorState::Patrol;
+                actor.ai_target_cell = None;
+                actor.lost_sight_secs = 0.0;
+            }
+
             let graph_d = dist_to_player.get(actor.pose.cell as usize).copied().unwrap_or(u32::MAX);
             let threat_cells = actor.stalker.threat_cells;
             if threat_cells > 0 && graph_d < threat_cells {
@@ -4264,7 +4273,7 @@ impl GameSession {
                     actor.ai_state = AiBehaviorState::Investigate;
                 }
             }
-            let omniscient = actor.stalker.omniscient;
+            let omniscient = actor.stalker.omniscient && !nobody_to_hunt;
 
             // The player is pushed out of the stalker's hitbox, so "caught" means touching it.
             let stalker_r =
