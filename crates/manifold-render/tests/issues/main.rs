@@ -4,6 +4,7 @@
 
 mod issue_100_reference_splat;
 mod issue_107_twilight;
+mod issue_109_spot_lumens;
 mod issue_113_quality_cycle;
 mod issue_118_sharpening_switch;
 mod issue_124_known_failures;
