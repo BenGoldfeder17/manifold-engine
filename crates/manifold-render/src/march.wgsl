@@ -42,6 +42,9 @@ const INST_FLAG_NO_SECONDARY: u32 = 64u;
 const INST_FLAG_SAMPLED_EMITTER: u32 = 128u;
 // `manifold_assets::INST_FLAG_NO_PRIMARY`: skipped by camera rays only.
 const INST_FLAG_NO_PRIMARY: u32 = 4096u;
+// `manifold_assets::INST_FLAG_ORDERED_BVH`: the instance's nodes are 8 direction-ordered copies of
+// its BVH (`mesh_bvh_entry`).
+const INST_FLAG_ORDERED_BVH: u32 = 8192u;
 // `manifold_assets::INST_CUTOUT_LEVEL_SHIFT` / `_MASK`: 4-bit cutout mip level in meta.z (bits 8..11).
 const INST_CUTOUT_LEVEL_SHIFT: u32 = 8u;
 const INST_CUTOUT_LEVEL_MASK: u32 = 15u;
@@ -100,6 +103,19 @@ struct GpuMeshInst {
   // `GpuMeshInst::extra`: x = packed tint and opacity (`manifold_assets::inst_tint`; 0 = none),
   // yzw reserved (zero).
   inst_extra: vec4<u32>,
+}
+
+// Node at which a walk of `inst`'s mesh BVH starts for a ray whose direction in mesh space is
+// `local_d` (`manifold_assets::bvh_ordered::ordered_bvh_entry`). A direction-ordered BVH is eight
+// copies of one tree, `inst_info.y / 8` nodes each, in which every inner node is followed by the
+// child lying first along a direction of that copy's octant (bit a of the octant: `local_d[a] < 0`),
+// so the fixed-order skip-pointer walk goes front to back and prunes boxes behind the first hit.
+fn mesh_bvh_entry(inst: GpuMeshInst, local_d: vec3<f32>) -> u32 {
+  if ((inst.inst_info.z & INST_FLAG_ORDERED_BVH) == 0u) {
+    return inst.bvh_root;
+  }
+  let octant = u32(local_d.x < 0.0) | (u32(local_d.y < 0.0) << 1u) | (u32(local_d.z < 0.0) << 2u);
+  return inst.bvh_root + octant * (inst.inst_info.y >> 3u);
 }
 
 // Tint of an instance: the multiplier for a triangle's sRGB-encoded base colour (1 = unchanged;

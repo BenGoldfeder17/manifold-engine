@@ -343,7 +343,7 @@ fn trace_meshes_in_cell(
             ])
         };
 
-        let mut node_idx = inst.bvh_root;
+        let mut node_idx = manifold_assets::bvh_ordered::ordered_bvh_entry(inst, ld);
         while node_idx != BVH_SENTINEL && (node_idx as usize) < meshes.node_count() {
             let Some(node) = meshes.node(node_idx) else {
                 break;

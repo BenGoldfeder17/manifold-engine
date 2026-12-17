@@ -335,7 +335,6 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
         inst_cursor = inst_cursor + 1u;
         if (is_vm == vm_phase && inst_passes_filter(inst, JOB_KIND_PRIMARY) && ray_aabb_overlap(o, d, inst.cell_aabb_min, inst.cell_aabb_max, cur_step.best_t)) {
           active_inst = idx;
-          bvh_node = inst.bvh_root;
           local_o = vec3<f32>(
             dot(inst.c2l_row0.xyz, o) + inst.c2l_row0.w,
             dot(inst.c2l_row1.xyz, o) + inst.c2l_row1.w,
@@ -346,6 +345,7 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
             dot(inst.c2l_row1.xyz, d),
             dot(inst.c2l_row2.xyz, d),
           );
+          bvh_node = mesh_bvh_entry(inst, local_d);
           state = WALK_MESH_BVH;
           found_inst = true;
           break;

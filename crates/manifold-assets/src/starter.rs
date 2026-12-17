@@ -225,6 +225,11 @@ pub struct MeshManifestEntry {
     /// ([`AssetRegistry::set_secondary_proxy`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary_proxy: Option<String>,
+    /// Force the direction-ordered BVH on or off for this mesh
+    /// ([`AssetRegistry::set_ordered_bvh`]); without the key, meshes with alpha cut-out
+    /// triangles get one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordered_bvh: Option<bool>,
 }
 
 impl Default for MeshManifestEntry {
@@ -247,6 +252,7 @@ impl Default for MeshManifestEntry {
             lods: Vec::new(),
             shadow_proxy: None,
             secondary_proxy: None,
+            ordered_bvh: None,
         }
     }
 }
@@ -674,6 +680,8 @@ pub struct AssetRegistry {
     secondary_proxies: HashMap<usize, usize>,
     /// Mesh index -> its LOD chain as `(distance, mesh index)`, distances ascending.
     mesh_lods: HashMap<usize, Vec<(f32, usize)>>,
+    /// Mesh index -> direction-ordered BVH forced on or off ([`AssetRegistry::set_ordered_bvh`]).
+    ordered_bvh: HashMap<usize, bool>,
     /// GPU mesh texture array layers (each mesh's own layers start at its `tex_base`, shared with
     /// [`MeshAsset::textures`] via `Arc`).
     pub mesh_textures: Vec<Arc<[u8]>>,
@@ -890,6 +898,7 @@ impl AssetRegistry {
             shadow_proxies: HashMap::new(),
             secondary_proxies: HashMap::new(),
             mesh_lods: HashMap::new(),
+            ordered_bvh: HashMap::new(),
             mesh_textures: Vec::new(),
             materials: builtin_material_defs(),
             custom_pbr_layers: Vec::new(),
@@ -938,6 +947,7 @@ impl AssetRegistry {
             shadow_proxies: HashMap::new(),
             secondary_proxies: HashMap::new(),
             mesh_lods: HashMap::new(),
+            ordered_bvh: HashMap::new(),
             mesh_textures: Vec::new(),
             materials: Vec::new(),
             custom_pbr_layers: Vec::new(),
@@ -1265,7 +1275,9 @@ impl AssetRegistry {
         // (in id order, so the warnings come out the same every run).
         let mut linked: Vec<&MeshManifestEntry> = manifest_mesh_meta
             .values()
-            .filter(|e| !e.lods.is_empty() || e.shadow_proxy.is_some() || e.secondary_proxy.is_some())
+            .filter(|e| {
+                !e.lods.is_empty() || e.shadow_proxy.is_some() || e.secondary_proxy.is_some() || e.ordered_bvh.is_some()
+            })
             .collect();
         linked.sort_by(|a, b| a.id.cmp(&b.id));
         for entry in linked {
@@ -1278,6 +1290,9 @@ impl AssetRegistry {
             }
             if let Some(proxy) = entry.secondary_proxy.as_deref() {
                 problems.extend(reg.set_secondary_proxy(&entry.id, Some(proxy)).err());
+            }
+            if entry.ordered_bvh.is_some() {
+                problems.extend(reg.set_ordered_bvh(&entry.id, entry.ordered_bvh).err());
             }
             for problem in problems {
                 reg.warn(format!("assets.toml: mesh '{}': {problem} (key ignored)", entry.id));
@@ -1955,6 +1970,37 @@ impl AssetRegistry {
         crate::mesh_lod::lod_level(chain.iter().map(|&(d, _)| d), distance)
             .and_then(|level| self.meshes.get(chain[level].1))
             .unwrap_or(mesh)
+    }
+
+    /// Direction-ordered BVH of `mesh_id` ([`crate::bvh_ordered`]): `Some(true)` / `Some(false)`
+    /// force it on or off, `None` restores the default, which orders the BVH of a static mesh
+    /// that has alpha cut-out triangles (foliage cards), where rays cross many overlapping boxes.
+    /// An ordered BVH lets a ray reach the near side of the mesh first whatever its direction,
+    /// for eight times the mesh's BVH nodes in memory (32 bytes each); animated meshes and trees
+    /// with more than [`crate::bvh_ordered::ORDERED_BVH_MAX_NODES`] nodes are never ordered.
+    /// Takes effect in the next frame built. Error: an unknown id.
+    pub fn set_ordered_bvh(&mut self, mesh_id: &str, ordered: Option<bool>) -> Result<(), String> {
+        let Some(&idx) = self.mesh_lookup.get(mesh_id) else {
+            return Err(format!("unknown mesh '{mesh_id}'"));
+        };
+        let before = self.ordered_bvh.get(&idx).copied();
+        match ordered {
+            Some(on) => self.ordered_bvh.insert(idx, on),
+            None => self.ordered_bvh.remove(&idx),
+        };
+        if before != ordered {
+            // The pooled copy of the mesh's nodes has the old layout.
+            self.invalidate_mesh_geometry(idx);
+        }
+        Ok(())
+    }
+
+    /// Whether the rest BVH `bvh` of mesh `idx` goes into the pool direction-ordered.
+    fn wants_ordered_bvh(&self, idx: usize, bvh: &crate::bvh::BuiltBvh) -> bool {
+        match self.ordered_bvh.get(&idx) {
+            Some(&forced) => forced,
+            None => bvh.tris.iter().any(|t| t.alpha_cutoff() > 0.0),
+        }
     }
 
     /// Whether `mesh` has a LOD chain.
@@ -2973,10 +3019,16 @@ impl AssetRegistry {
                 stats.pool_compactions += 1;
             }
             for idx in to_insert {
-                if let Some(bvh) = self.meshes[idx].rest_bvh_ref()
-                    && pool.insert(idx, bvh).is_some()
-                {
-                    stats.pool_appends += 1;
+                if let Some(bvh) = self.meshes[idx].rest_bvh_ref() {
+                    // Foliage-like meshes enter the pool with their nodes in eight
+                    // direction-ordered copies (same triangles).
+                    let ordered = self
+                        .wants_ordered_bvh(idx, bvh)
+                        .then(|| crate::bvh_ordered::order_bvh_by_octant(bvh))
+                        .flatten();
+                    if pool.insert(idx, ordered.as_ref().unwrap_or(bvh)).is_some() {
+                        stats.pool_appends += 1;
+                    }
                 }
             }
         }
@@ -3203,6 +3255,16 @@ impl AssetRegistry {
             }
             let asset = &self.meshes[idx];
             let pool_entry = if asset.rest_bvh_ref().is_some() { state.pool.entry(idx) } else { None };
+            // A pool entry with eight times the rest BVH's nodes is direction-ordered.
+            let ordered_flag = match (pool_entry, asset.rest_bvh_ref()) {
+                (Some(entry), Some(rest))
+                    if entry.node_count as usize
+                        == rest.nodes.len() * crate::bvh_ordered::BVH_ORDER_VARIANTS as usize =>
+                {
+                    crate::bvh::INST_FLAG_ORDERED_BVH
+                }
+                _ => 0,
+            };
             let (from_pool, root, count, first_tri, tri_count, aabb_min, aabb_max) = match pool_entry {
                 Some(entry) => (
                     true,
@@ -3243,9 +3305,10 @@ impl AssetRegistry {
                     frame.instance_motion_keys.resize(frame.instances.len(), 0);
                 }
                 let tint_word = crate::inst_tint::pack_inst_tint(p.tint, p.opacity);
-                if tint_word != 0 {
+                if tint_word != 0 || ordered_flag != 0 {
                     for inst in &mut frame.instances[first_inst..] {
                         inst.extra[0] = tint_word;
+                        inst.meta[2] |= ordered_flag;
                     }
                 }
                 continue;
@@ -3334,9 +3397,10 @@ impl AssetRegistry {
             // Stamped after the instance cache, like the mask bits, so a changing tint does not
             // miss the cache (cached instances always hold `extra[0] == 0`).
             let tint_word = crate::inst_tint::pack_inst_tint(p.tint, p.opacity);
-            if tint_word != 0 {
+            if tint_word != 0 || ordered_flag != 0 {
                 for inst in &mut frame.instances[first_inst..] {
                     inst.extra[0] = tint_word;
+                    inst.meta[2] |= ordered_flag;
                 }
             }
             if p.ray_mask.primary && p.ray_mask.secondary && first_inst < frame.instances.len() {

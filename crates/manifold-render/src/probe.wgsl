@@ -353,7 +353,6 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
         if (inst_passes_filter(inst, job_kind)
             && ray_aabb_overlap(r_o, r_d, inst.cell_aabb_min, inst.cell_aabb_max, limit_t)) {
           active_inst = idx;
-          bvh_node = inst.bvh_root;
           local_o = vec3<f32>(
             dot(inst.c2l_row0.xyz, r_o) + inst.c2l_row0.w,
             dot(inst.c2l_row1.xyz, r_o) + inst.c2l_row1.w,
@@ -364,6 +363,7 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
             dot(inst.c2l_row1.xyz, r_d),
             dot(inst.c2l_row2.xyz, r_d),
           );
+          bvh_node = mesh_bvh_entry(inst, local_d);
           w_state = WALK_MESH_BVH;
           found_inst = true;
           break;

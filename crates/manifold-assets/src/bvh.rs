@@ -33,10 +33,14 @@ pub const INST_FLAG_SAMPLED_EMITTER: u32 = 1 << 7;
 /// The instance is skipped by camera (G-buffer) rays (`INST_FLAG_NO_PRIMARY` in `march.wgsl`) and
 /// by nothing else: shadow, reflection and GI rays still test it unless their own bit says otherwise.
 pub const INST_FLAG_NO_PRIMARY: u32 = 1 << 12;
+/// The instance's BVH is direction-ordered (`INST_FLAG_ORDERED_BVH` in `march.wgsl`): its
+/// `meta[1]` nodes are [`crate::bvh_ordered::BVH_ORDER_VARIANTS`] copies of one tree, and a walk
+/// enters the copy for the ray's octant ([`crate::bvh_ordered::ordered_bvh_entry`]).
+pub const INST_FLAG_ORDERED_BVH: u32 = 1 << 13;
 /// Shift of the 4-bit cutout mip level inside `GpuMeshInst::meta[2]` (bits 8-11; bit 12 is
-/// [`INST_FLAG_NO_PRIMARY`]; bits 13-31 free).
+/// [`INST_FLAG_NO_PRIMARY`], bit 13 [`INST_FLAG_ORDERED_BVH`]; bits 14-31 free).
 pub const INST_CUTOUT_LEVEL_SHIFT: u32 = 8;
-/// Mask of the 4-bit cutout mip level after shifting (`GpuMeshInst::meta[2]`; bits 12-31 free).
+/// Mask of the 4-bit cutout mip level after shifting (`GpuMeshInst::meta[2]`; bits 14-31 free).
 pub const INST_CUTOUT_LEVEL_MASK: u32 = 0xF;
 /// Instance-flag bits a placement's ray mask and `casts_shadow` own (4-6 and 12). The frame
 /// builder assigns exactly these bits on every instance of a world placement.
@@ -679,6 +683,10 @@ impl MeshGpuFrame {
                             leaf_end = leaf_end.max((n.leaf_info & 0x00FF_FFFF) as usize + leaf);
                             leaf_tris += leaf;
                         }
+                    }
+                    if inst.meta[2] & INST_FLAG_ORDERED_BVH != 0 {
+                        // Every direction-ordered copy of the tree names each leaf once.
+                        leaf_tris /= crate::bvh_ordered::BVH_ORDER_VARIANTS as usize;
                     }
                     leaf_end.max(inst.meta[3] as usize + leaf_tris) <= max_tris
                 });
@@ -2101,7 +2109,7 @@ fn cpu_ray_instances(
             ])
         };
 
-        let mut node_idx = inst.bvh_root;
+        let mut node_idx = crate::bvh_ordered::ordered_bvh_entry(inst, ld);
         while node_idx != BVH_SENTINEL && (node_idx as usize) < frame.node_count() {
             let Some(node) = frame.node(node_idx) else {
                 break;
