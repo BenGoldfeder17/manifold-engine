@@ -2830,7 +2830,7 @@ impl AssetRegistry {
         let mut rebuild_marked: std::collections::HashSet<(usize, u32)> = std::collections::HashSet::new();
         for &(ji, _) in &work {
             let job = &mut jobs[ji];
-            if !meshes[job.mesh].is_skinned() {
+            if !meshes[job.mesh].is_animated() {
                 continue;
             }
             let is_current = st
@@ -2857,7 +2857,7 @@ impl AssetRegistry {
         let mut claim_order: Vec<usize> = (0..work.len()).collect();
         let cost = |wi: usize| {
             let job = &jobs[work[wi].0];
-            let heavy = job.rebuild || !meshes[job.mesh].is_skinned();
+            let heavy = job.rebuild || !meshes[job.mesh].is_animated();
             work_tris(work[wi].0) * if heavy { 8 } else { 1 }
         };
         claim_order.sort_by_key(|&wi| std::cmp::Reverse(cost(wi)));
@@ -2884,7 +2884,7 @@ impl AssetRegistry {
             });
         }
 
-        // Keep this build's poses for the next one and update per-clip skinned topologies (in job
+        // Keep this build's poses for the next one and update per-clip refit topologies (in job
         // order: the first rebuilt pose of a clip becomes its topology).
         let mut kinds: Vec<crate::gltf_mesh::PoseKind> = Vec::with_capacity(work.len());
         for (&(ji, signature), output) in work.iter().zip(outputs) {
@@ -2903,7 +2903,7 @@ impl AssetRegistry {
                     crate::gltf_mesh::PoseKind::Rebuilt => stats.poses_rebuilt += 1,
                 },
             }
-            if !meshes[job.mesh].is_skinned() {
+            if !meshes[job.mesh].is_animated() {
                 continue;
             }
             let rebuilt =

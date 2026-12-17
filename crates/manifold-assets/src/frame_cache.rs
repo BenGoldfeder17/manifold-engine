@@ -16,7 +16,7 @@ pub const CACHE_KEEP_BUILDS: u64 = 8;
 /// triangles, fitting inside `wgpu::Limits::default()`'s 128 MiB storage binding).
 pub const DEFAULT_MESH_POOL_BUDGET_TRIS: usize = 1 << 20;
 
-/// Builds after which a skinned mesh's cached BVH topology is rebuilt from the current pose.
+/// Builds after which an animated mesh's cached BVH topology is rebuilt from the current pose.
 pub const TOPOLOGY_MAX_AGE_BUILDS: u64 = 30;
 
 /// Below this many triangles across the animated poses a build has to evaluate, posing stays on
@@ -28,7 +28,7 @@ pub const POSE_PARALLEL_MIN_TRIS: usize = 16_384;
 /// [`crate::POSE_MIN_TRIS_PER_THREAD`]).
 pub const MAX_POSE_THREADS: usize = 8;
 
-/// A skinned `(mesh, clip)`'s current BVH topology used for refits across frames.
+/// An animated `(mesh, clip)`'s current BVH topology used for refits across frames.
 pub(crate) struct PoseTopology {
     pub(crate) bvh: BuiltBvh,
     pub(crate) built_at: u64,
@@ -58,11 +58,12 @@ pub struct FrameBuildStats {
     /// Distinct animated/tail poses in this frame: the ones this build evaluated and the ones it
     /// reused (`poses_reused`).
     pub poses: usize,
-    /// Skinned poses whose BVH was refit from a cached topology (or rest BVH).
+    /// Animated poses (skinned or node-animated) whose BVH was refit from a cached topology (or
+    /// the rest BVH).
     pub poses_refit: usize,
-    /// Skinned poses rebuilt with the SAH (new topology, periodic refresh, or area doubling).
+    /// Animated poses rebuilt with the SAH (new topology, periodic refresh, or area doubling).
     pub poses_rebuilt: usize,
-    /// Rigid node-animated (or pool-refused static) poses built for this frame.
+    /// Meshes without animation that the static pool refused, appended from their rest BVH.
     pub poses_rigid: usize,
     /// Number of threads used for posing in this build (`1` when run inline on the calling thread).
     pub pose_threads: usize,
@@ -220,7 +221,7 @@ pub(crate) struct FrameState {
     pub(crate) instance_cache: InstanceCache,
     pub(crate) pool_budget_tris: usize,
     pub(crate) warned_pool_budget: bool,
-    /// Per `(mesh_idx, pose_clip_key)` cached SAH topology for skinned refits.
+    /// Per `(mesh_idx, pose_clip_key)` cached SAH topology for refits of animated meshes.
     pub(crate) topologies: HashMap<(usize, u32), PoseTopology>,
     /// Posed BVHs of the last builds and spare posing buffers.
     pub(crate) pose_cache: crate::pose_pool::PoseCache,

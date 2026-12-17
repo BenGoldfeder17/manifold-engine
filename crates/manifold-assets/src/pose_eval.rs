@@ -95,13 +95,26 @@ fn corner_tangent(n_enc: u32, t: [f32; 4]) -> u32 {
     if (ox * ox + oy * oy + oz * oz) > 1.0e-12 { encode_tangent_angle(n, tv) } else { TANGENT_INVALID }
 }
 
+/// A posed raw normal as it is stored, and whether it is one at all (a vertex without a normal
+/// takes its triangle's face normal instead).
+#[inline]
+fn encode_normal(n_raw: [f32; 3]) -> (u32, bool) {
+    let ok = (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]) > 1e-12;
+    (if ok { oct_encode_snorm16(normalize3(n_raw)) } else { 0 }, ok)
+}
+
 impl PoseScratch {
     /// Record one posed vertex: position, raw (unnormalised) normal and, with `tangent`, its posed
     /// tangent.
     #[inline]
     fn push_vertex(&mut self, pos: [f32; 3], n_raw: [f32; 3], tangent: Option<[f32; 4]>) {
-        let ok = (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]) > 1e-12;
-        let enc = if ok { oct_encode_snorm16(normalize3(n_raw)) } else { 0 };
+        let (enc, ok) = encode_normal(n_raw);
+        self.push_encoded(pos, enc, ok, tangent);
+    }
+
+    /// [`PoseScratch::push_vertex`] with the normal already encoded by [`encode_normal`].
+    #[inline]
+    fn push_encoded(&mut self, pos: [f32; 3], enc: u32, ok: bool, tangent: Option<[f32; 4]>) {
         self.pos.push(pos);
         self.nrm_enc.push(enc);
         self.nrm_ok.push(ok);
@@ -221,17 +234,25 @@ impl MeshAsset {
             } else {
                 let m = scratch.world.get(part.node_idx).copied().unwrap_or(MAT4_IDENTITY);
                 let nmat = normal_matrix(&m);
+                // One matrix for the whole part, so consecutive vertices with the same normal (a
+                // flat face) share its encoding.
+                let mut last: Option<([u32; 3], (u32, bool))> = None;
                 for (vi, v) in part.vertices.iter().enumerate() {
                     let tangent = has_tangents.then(|| {
                         let t = part.surface.tangents[vi];
                         let td = map_p(mat4_transform_dir(&m, [t[0], t[1], t[2]]));
                         [td[0], td[1], td[2], t[3]]
                     });
-                    scratch.push_vertex(
-                        map_p(mat4_transform_point(&m, v.pos)),
-                        map_p(mat3_mul_vec(&nmat, v.normal)),
-                        tangent,
-                    );
+                    let normal_bits = v.normal.map(f32::to_bits);
+                    let (enc, ok) = match last {
+                        Some((bits, encoded)) if bits == normal_bits => encoded,
+                        _ => {
+                            let encoded = encode_normal(map_p(mat3_mul_vec(&nmat, v.normal)));
+                            last = Some((normal_bits, encoded));
+                            encoded
+                        }
+                    };
+                    scratch.push_encoded(map_p(mat4_transform_point(&m, v.pos)), enc, ok, tangent);
                 }
             }
 
@@ -296,11 +317,11 @@ impl MeshAsset {
         }
     }
 
-    /// Frame builder posing, written into `out` (whose allocations are reused): rigid animated
-    /// meshes are rebuilt with the SAH (as [`MeshAsset::pose_bvh_clip`]); a skinned mesh refits
-    /// `topology` (or its rest BVH when `None`) unless `rebuild` is set or the refit root grows
-    /// past [`crate::REFIT_MAX_AREA_GROWTH`] times the topology's own half area, in which case it
-    /// is rebuilt with the SAH.
+    /// Frame builder posing, written into `out` (whose allocations are reused): an animated mesh,
+    /// skinned or moved by its nodes, refits `topology` (or its rest BVH when `None`) unless
+    /// `rebuild` is set or the refit root grows past [`crate::REFIT_MAX_AREA_GROWTH`] times the
+    /// topology's own half area, in which case it is rebuilt with the SAH. A mesh without
+    /// animation is built with the SAH ([`PoseKind::Rigid`]).
     pub(crate) fn pose_for_frame_into(
         &self,
         clip: usize,
@@ -313,7 +334,7 @@ impl MeshAsset {
         let clip = self.playable_clip(clip);
         let mut tris = std::mem::take(&mut scratch.tris);
         self.evaluate_posed_into(clip, time_secs, true, scratch, &mut tris);
-        let kind = if !self.is_skinned() {
+        let kind = if !self.is_animated() {
             *out = build_bvh(&tris);
             PoseKind::Rigid
         } else if !rebuild
