@@ -49,8 +49,12 @@ fn is_zero(v: &f32) -> bool {
 /// cell grid, and is irregular. Layer 0 lies over the cell's `floor_mat` and layer 1 over both:
 /// with layer weights `a` and `b` the floor is `(1 - a)(1 - b)` `floor_mat`, `a (1 - b)`
 /// `mats[0]` and `b` `mats[1]`. Neighbouring cells that give a shared corner the same weight
-/// meet without a jump, whichever layer each keeps the material in (the border noise is seeded by
-/// the layer's material, not its slot). The one exception is the three-material limit: a cell
+/// meet without a jump when they stack their materials in the same order, whichever slot a
+/// material sits in (the border noise is seeded by the layer's material, not its slot):
+/// `paint_floor_splat` always stacks two painted materials in the same order on both sides. Two
+/// cells that hold the same two materials in opposite orders (only hand-built or loaded
+/// `floor_splat` values can) do not meet, because layer 1 lies over layer 0. The other exception
+/// is the three-material limit: a cell
 /// holds two layers, and when a third material is painted each cell drops the lighter of its two
 /// by its own corner weights, so neighbours can drop different materials and the dropped one,
 /// where it still has weight on the shared edge, ends there in a seam on the cell grid. Keep to
