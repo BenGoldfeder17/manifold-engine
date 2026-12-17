@@ -697,6 +697,8 @@ pub struct RefCellWorldUv {
     pub world_uv_scale: f32,
     /// Periodic macro-noise variation strength (`0.0` = off; `[0, 1]`).
     pub macro_strength: f32,
+    /// Blend three projections on steep floors and ceilings (`SurfaceLayout::triplanar`).
+    pub triplanar: bool,
 }
 
 impl RefCellWorldUv {

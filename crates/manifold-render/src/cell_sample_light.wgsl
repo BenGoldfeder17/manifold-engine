@@ -90,7 +90,7 @@ fn cell_surface_sample(cell: u32, surf: u32, pos: vec3<f32>, n: vec3<f32>, index
     let base2 = custom_pbr_slots.slots[mat2 >> 2u][mat2 & 3u];
     if (cell_override_present(base2)) {
       let sc2 = custom_pbr_scale(mat2);
-      let uvs2 = slot_uv(sec_c, surf, pos, n, index, uvm2.xy, mat2);
+      let uvs2 = slot_uv_dominant(sec_c, surf, pos, n, index, uvm2.xy, mat2);
       let tdim2 = mesh_word_dim(base2);
       let lod2 = custom_pbr_lod(sc2, max(level, 0.0), 1.0, tdim2);
       let c_alb2 = mesh_word_sample(base2, uvs2, lod2).rgb;

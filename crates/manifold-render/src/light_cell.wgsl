@@ -25,6 +25,7 @@ struct CellSurfMat {
 // `tex_footprint` is the true pixel footprint in cells and `cos_view` the view cosine in the
 // hit chart, both for the override's mip level. The only place primary hits on cell surfaces
 // evaluate a material (shade_cell_primary calls it once, or twice inside a floor blend's band).
+// An image override is sampled once, or up to three times on a steep triplanar floor.
 fn eval_cell_surface(
   mi: MatIn,
   m_surf: u32,
@@ -54,24 +55,61 @@ fn eval_cell_surface(
     if (cell_override_present(base_layer)) {
       // Physical mode samples anisotropically via analytic ray differentials (s_aniso, binding 28);
       // stylised mode keeps isotropic trilinear LOD from the pixel footprint and view cosine.
-      let uvs = slot_uv(c, surf, pos, frame_n, hit_index, mi.uv, mi.mat);
-      var c_alb: vec3<f32>;
-      var c_nrm_raw: vec3<f32>;
-      var c_orm4: vec4<f32>;
-      if (PHYSICAL) {
-        let uvg = cell_slot_uv_grads(c, surf, frame_n, hit_index, mi.mat, dp);
-        c_alb = mesh_word_sample_aniso(base_layer, uvs, uvg.ddx, uvg.ddy).rgb;
-        c_nrm_raw = mesh_word_sample_aniso(base_layer + 1u, uvs, uvg.ddx, uvg.ddy).rgb;
-        c_orm4 = mesh_word_sample_aniso(base_layer + 2u, uvs, uvg.ddx, uvg.ddy);
-      } else {
-        let sc = custom_pbr_scale(mi.mat);
-        let tdim = mesh_word_dim(base_layer);
-        let lod = custom_pbr_lod(sc, tex_footprint, cos_view, tdim);
-        c_alb = mesh_word_sample(base_layer, uvs, lod).rgb;
-        c_nrm_raw = mesh_word_sample(base_layer + 1u, uvs, lod).rgb;
-        c_orm4 = mesh_word_sample(base_layer + 2u, uvs, lod);
+      // A triplanar slot's floor or ceiling (slot_triplanar) blends up to three projections by
+      // the normal; every other surface runs the loop once, from above, with weight 1.
+      var tri_w = vec3<f32>(0.0, 0.0, 1.0);
+      var n_tex = vec3<f32>(0.0, 0.0, 1.0);
+      if ((surf == SURF_FLOOR || surf == SURF_CEIL) && slot_triplanar(mi.mat)) {
+        n_tex = slot_tri_normal(c, frame_n);
+        tri_w = slot_tri_weights(n_tex);
       }
-      let c_nrm = c_nrm_raw * 2.0 - vec3<f32>(1.0);
+      var c_alb = vec3<f32>(0.0);
+      var c_orm4 = vec4<f32>(0.0);
+      var c_bump = vec3<f32>(0.0);
+      for (var proj = 0u; proj < 3u; proj = proj + 1u) {
+        // proj 0 = from above (the only one off triplanar), 1 and 2 = the two side projections.
+        let wp = select(select(tri_w.y, tri_w.x, proj == 1u), tri_w.z, proj == 0u);
+        if (wp <= 0.0) { continue; }
+        var uvs: vec2<f32>;
+        if (proj == 0u) {
+          uvs = slot_uv(c, surf, pos, frame_n, hit_index, mi.uv, mi.mat);
+        } else {
+          uvs = slot_tri_uv(c, pos, n_tex, proj, mi.mat);
+        }
+        var p_alb: vec3<f32>;
+        var p_nrm_raw: vec3<f32>;
+        var p_orm4: vec4<f32>;
+        if (PHYSICAL) {
+          var uvg: UvGrads;
+          if (proj == 0u) {
+            uvg = cell_slot_uv_grads(c, surf, frame_n, hit_index, mi.mat, dp);
+          } else {
+            uvg = cell_slot_tri_uv_grads(c, n_tex, proj, mi.mat, dp);
+          }
+          p_alb = mesh_word_sample_aniso(base_layer, uvs, uvg.ddx, uvg.ddy).rgb;
+          p_nrm_raw = mesh_word_sample_aniso(base_layer + 1u, uvs, uvg.ddx, uvg.ddy).rgb;
+          p_orm4 = mesh_word_sample_aniso(base_layer + 2u, uvs, uvg.ddx, uvg.ddy);
+        } else {
+          let sc = custom_pbr_scale(mi.mat);
+          let tdim = mesh_word_dim(base_layer);
+          let lod = custom_pbr_lod(sc, tex_footprint, cos_view, tdim);
+          p_alb = mesh_word_sample(base_layer, uvs, lod).rgb;
+          p_nrm_raw = mesh_word_sample(base_layer + 1u, uvs, lod).rgb;
+          p_orm4 = mesh_word_sample(base_layer + 2u, uvs, lod);
+        }
+        let p_nrm = p_nrm_raw * 2.0 - vec3<f32>(1.0);
+        var p_bump = normalize(vec3<f32>(p_nrm.x, p_nrm.y, max(p_nrm.z, 0.25)));
+        if (PHYSICAL) {
+          if (proj == 0u) {
+            p_bump = phys_override_bump(p_nrm_raw, c, surf, pos, frame_n, hit_index, mi.mat);
+          } else {
+            p_bump = phys_tri_bump(p_nrm_raw, c, frame_n, n_tex, proj, mi.mat);
+          }
+        }
+        c_alb = c_alb + p_alb * wp;
+        c_orm4 = c_orm4 + p_orm4 * wp;
+        c_bump = c_bump + p_bump * wp;
+      }
       let c_orm = c_orm4.rgb;
       o.albedo = select(
         clamp(c_alb * mix(0.60, 1.0, c_orm.r), vec3<f32>(0.02), vec3<f32>(0.98)),
@@ -87,11 +125,7 @@ fn eval_cell_surface(
         o.rough = clamp(o.rough + p2.y * 0.2 * world_macro_noise(w, 0x5247u), 0.04, 1.0);
       }
       o.gloss = clamp(mix((1.0 - o.rough) * 0.48, 0.94, o.metallic), 0.02, 0.96);
-      o.bump = select(
-        normalize(vec3<f32>(c_nrm.x, c_nrm.y, max(c_nrm.z, 0.25))),
-        phys_override_bump(c_nrm_raw, c, surf, pos, frame_n, hit_index, mi.mat),
-        PHYSICAL
-      );
+      o.bump = c_bump;
       o.occlusion = c_orm.r;
       o.authored = 1.0;
       // The override's own emission replaces the procedural material's (a neon slot overridden

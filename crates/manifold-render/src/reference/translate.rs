@@ -273,7 +273,7 @@ pub fn ref_textures_from_registry(reg: &AssetRegistry) -> RefTextures<'_> {
 /// Extract the 256-entry R19 world-UV and macro-variation table from an [`AssetRegistry`].
 pub fn ref_world_uv_from_registry(reg: &AssetRegistry) -> Vec<RefCellWorldUv> {
     let p2 = crate::surface_params::params2(reg);
-    p2.iter().map(|v| RefCellWorldUv { world_uv_scale: v[0], macro_strength: v[1] }).collect()
+    p2.iter().map(|v| RefCellWorldUv { world_uv_scale: v[0], macro_strength: v[1], triplanar: v[2] > 0.5 }).collect()
 }
 
 /// Translate the registry's custom PBR cell material overrides into a 256-entry [`RefCellOverride`] table.

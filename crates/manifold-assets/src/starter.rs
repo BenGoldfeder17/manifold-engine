@@ -407,6 +407,11 @@ pub struct SurfaceLayout {
     /// Two-octave slow variation on texture-space coordinates (`0..=1`, world-UV slots only):
     /// shifts albedo by up to +-25 % and roughness by up to +-0.1. Both shading models.
     pub macro_strength: f32,
+    /// `true` (world-UV slots only): floors and ceilings blend up to three projections by their
+    /// slope (from above and from the two sides along the texture axes) instead of projecting
+    /// from above only, so steep terrain does not stretch the image. Level and gently sloped
+    /// surfaces (gradient below about 0.48) are unchanged. Both shading models.
+    pub triplanar: bool,
 }
 
 const DEFAULT_LAYOUT: SurfaceLayout = SurfaceLayout {
@@ -414,6 +419,7 @@ const DEFAULT_LAYOUT: SurfaceLayout = SurfaceLayout {
     image_upright: false,
     world_uv: false,
     macro_strength: 0.0,
+    triplanar: false,
 };
 
 pub(crate) const CUSTOM_SLOT_META_KEYS: &[&str] = &[
@@ -425,6 +431,7 @@ pub(crate) const CUSTOM_SLOT_META_KEYS: &[&str] = &[
     "image_upright",
     "world_uv",
     "macro_strength",
+    "triplanar",
 ];
 
 /// Side-car metadata of a custom PBR slot override, stored next to its maps as
@@ -455,6 +462,9 @@ pub struct CustomSlotMeta {
     /// Two-octave slow albedo/roughness variation in `0..=1` (world-UV slots only).
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub macro_strength: f32,
+    /// `true` to blend three projections on steep floors and ceilings (world-UV slots only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub triplanar: bool,
 }
 
 fn default_emissive_strength() -> f32 {
@@ -561,6 +571,7 @@ impl Default for CustomSlotMeta {
             image_upright: false,
             world_uv: false,
             macro_strength: 0.0,
+            triplanar: false,
         }
     }
 }
@@ -598,6 +609,10 @@ pub struct MaterialOverride {
     pub world_uv: bool,
     /// Two-octave slow albedo/roughness variation in `0..=1` (world-UV slots only; default `0.0`).
     pub macro_strength: f32,
+    /// `true` to blend three projections on steep floors and ceilings, so cliffs do not stretch
+    /// the image (see [`SurfaceLayout::triplanar`]; needs `world_uv`, otherwise
+    /// [`AssetRegistry::set_material_override`] returns an error; default `false`).
+    pub triplanar: bool,
 }
 
 impl MaterialOverride {
@@ -614,6 +629,7 @@ impl MaterialOverride {
             image_upright: false,
             world_uv: false,
             macro_strength: 0.0,
+            triplanar: false,
         }
     }
 }
@@ -663,7 +679,7 @@ pub struct AssetRegistry {
     /// value outside the range as 1.0.
     pub custom_pbr_scale: [f32; 256],
     /// Per material id `0..=254`: how its override images are laid on surfaces (side-car keys
-    /// `normal_convention`, `image_upright`, `world_uv`, `macro_strength`; `MaterialOverride`
+    /// `normal_convention`, `image_upright`, `world_uv`, `macro_strength`, `triplanar`; `MaterialOverride`
     /// fields). Uploaded with the overrides.
     pub custom_pbr_layout: [SurfaceLayout; 256],
     /// Per material id: `tex_layer` word of the three layers
@@ -1150,6 +1166,9 @@ impl AssetRegistry {
                         0.0
                     }
                 };
+                if meta.as_ref().is_some_and(|m| m.triplanar) && !world_uv {
+                    reg.warn(format!("'{}': triplanar needs world_uv", meta_path.display()));
+                }
                 let layout = meta
                     .as_ref()
                     .map(|m| SurfaceLayout {
@@ -1157,6 +1176,7 @@ impl AssetRegistry {
                         image_upright: m.image_upright,
                         world_uv: m.world_uv,
                         macro_strength,
+                        triplanar: m.triplanar && world_uv,
                     })
                     .unwrap_or(DEFAULT_LAYOUT);
                 let (e, s) = meta.map(|m| (m.emissive, m.emissive_strength)).unwrap_or(([0.0; 3], 1.0));
@@ -1895,6 +1915,9 @@ impl AssetRegistry {
         }
         let scale = checked_slot_scale(o.scale, o.world_uv)?;
         let macro_strength = checked_macro_strength(o.macro_strength)?;
+        if o.triplanar && !o.world_uv {
+            return Err("triplanar needs world_uv".into());
+        }
         let own = self.materials.iter().find(|d| d.id == slot && slot < GAME_MATERIAL_FIRST);
         let (default_rough, default_metal) = own.map(|d| (d.roughness, d.metallic)).unwrap_or((0.8, 0.0));
         let (e, s) = (o.emissive, o.emissive_strength);
@@ -1903,6 +1926,7 @@ impl AssetRegistry {
             image_upright: o.image_upright,
             world_uv: o.world_uv,
             macro_strength,
+            triplanar: o.triplanar,
         };
         let label = format!("slot {slot}");
         self.put_override_images(

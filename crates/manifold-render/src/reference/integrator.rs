@@ -257,6 +257,13 @@ fn eval_cell_override(
     pos: [f32; 3],
     ng: [f32; 3],
 ) -> RefSurfacePoint {
+    if wuv.triplanar
+        && wuv.world_uv_scale > 0.0
+        && matches!(surf, Surf::Floor | Surf::Ceil)
+        && let Some(sp) = eval_cell_override_triplanar(ov, wuv, cell, surf, pos, ng)
+    {
+        return sp;
+    }
     let ([u, v], mut dp_du, mut dp_dv) = cell_surface_uv_and_basis(cell, surf, index, pos, ng);
     let (uv, world_coords) = if wuv.world_uv_scale > 0.0 {
         let w = match surf {
@@ -332,6 +339,101 @@ fn eval_cell_override(
         material_fallback: false,
         missing_layers: 0,
     }
+}
+
+/// Floors and ceilings of a triplanar slot (`SurfaceLayout::triplanar`) where a side projection
+/// has weight: the CPU twin of the projection loop in WGSL `eval_cell_surface`, with the weights
+/// taken from the geometric normal. `None` where the surface is drawn from above only.
+fn eval_cell_override_triplanar(
+    ov: &RefCellOverride<'_>,
+    wuv: RefCellWorldUv,
+    cell: &Cell,
+    surf: Surf,
+    pos: [f32; 3],
+    ng: [f32; 3],
+) -> Option<RefSurfacePoint> {
+    let m = cell.uv_origin.matrix();
+    let n_tex = [m[0][0] * ng[0] + m[0][1] * ng[1], m[1][0] * ng[0] + m[1][1] * ng[1], ng[2]];
+    let tw = crate::surface_params::tri_weights(n_tex);
+    if tw[0] <= 0.0 && tw[1] <= 0.0 {
+        return None;
+    }
+    let w = cell.uv_origin.apply([pos[0], pos[1]]);
+    let sc = ov.scale.max(1.0e-3);
+    let g = if surf == Surf::Floor { [cell.floor.gx, cell.floor.gy] } else { [cell.ceil.gx, cell.ceil.gy] };
+    let hand = if cell.uv_origin.mirror { -1.0 } else { 1.0 };
+    let side = if ov.upright { -1.0 } else { 1.0 };
+    let mut alb = [0.0f32; 3];
+    let mut orm = [0.0f32; 4];
+    let mut ns = [0.0f32; 3];
+    for (proj, wp) in [(0, tw[2]), (1, tw[0]), (2, tw[1])] {
+        if wp <= 0.0 {
+            continue;
+        }
+        let (coords, dp_du, dp_dv) = if proj == 0 {
+            let sg = slot_upright_signs(surf, ng, ov.upright);
+            // The inverse of the orthogonal matrix `m` is its transpose.
+            let (du, dv) = ([m[0][0], m[0][1]], [m[1][0], m[1][1]]);
+            (
+                [w[0] * sg[0], w[1] * sg[1]],
+                [du[0] * sg[0], du[1] * sg[0], (g[0] * du[0] + g[1] * du[1]) * sg[0]],
+                [dv[0] * sg[1], dv[1] * sg[1], (g[0] * dv[0] + g[1] * dv[1]) * sg[1]],
+            )
+        } else {
+            // WGSL `slot_tri_u_tex`: the texture-space axis u runs along, as on a wall facing the same way.
+            let (sx, sy) = (if n_tex[0] >= 0.0 { 1.0 } else { -1.0 }, if n_tex[1] >= 0.0 { 1.0 } else { -1.0 });
+            let axis = if proj == 1 { [0.0, -sx * hand] } else { [sy * hand, 0.0] };
+            let chart = [m[0][0] * axis[0] + m[1][0] * axis[1], m[0][1] * axis[0] + m[1][1] * axis[1]];
+            (
+                [(w[0] * axis[0] + w[1] * axis[1]) * side, pos[2] * side],
+                [chart[0] * side, chart[1] * side, 0.0],
+                [0.0, 0.0, side],
+            )
+        };
+        let (ou, ov_v) = (coords[0] / sc, coords[1] / sc);
+        let uv = [ou - ou.floor(), ov_v - ov_v.floor()];
+        let a = sample_bilinear(ov.albedo, ov.side, uv, Encoding::Linear);
+        let o = sample_bilinear(ov.orm, ov.side, uv, Encoding::Linear);
+        let ntex = sample_bilinear(ov.normal, ov.side, uv, Encoding::Linear);
+        let n_ts = [ntex[0] * 2.0 - 1.0, ntex[1] * 2.0 - 1.0, ntex[2] * 2.0 - 1.0];
+        let n_p = apply_tangent_normal(ng, ng, dp_du, dp_dv, n_ts, ov.normal_y_down);
+        for k in 0..3 {
+            alb[k] += a[k] * wp;
+            ns[k] += n_p[k] * wp;
+        }
+        for k in 0..4 {
+            orm[k] += o[k] * wp;
+        }
+    }
+    // Macro variation stays on the from-above coordinates, as in the shader.
+    let (mul, rough_shift) = if wuv.macro_strength > 0.0 {
+        (
+            1.0 + wuv.macro_strength * 0.5 * world_macro_noise(w, 0x4D41),
+            wuv.macro_strength * 0.2 * world_macro_noise(w, 0x5247),
+        )
+    } else {
+        (1.0, 0.0)
+    };
+    let base = [0, 1, 2].map(|k| srgb_to_linear((alb[k] * mul).clamp(0.02, 0.98)));
+    let ns = if dot3(ns, ns) > 1.0e-8 { normalize3(ns) } else { ng };
+    Some(RefSurfacePoint {
+        brdf: BrdfInput {
+            base,
+            roughness: (orm[1] + rough_shift).clamp(0.04, 1.0),
+            metallic: orm[2].clamp(0.0, 1.0),
+            model: BsdfModel::Physical,
+        },
+        emission: [ov.emission[0] * orm[3], ov.emission[1] * orm[3], ov.emission[2] * orm[3]],
+        occlusion: orm[0].clamp(0.0, 1.0),
+        ng,
+        ns,
+        glass: None,
+        translucency: 0.0,
+        unsupported: false,
+        aov_unsupported: false,
+        material_fallback: false,
+        missing_layers: 0,
+    })
 }
 
 fn eval_cell_material_id(
@@ -1565,5 +1667,60 @@ fn eval_nee_at_vertex(
         for &idx in &chosen {
             eval_one(idx, rng);
         }
+    }
+}
+
+#[cfg(test)]
+mod triplanar_tests {
+    use super::*;
+    use manifold_core::world::Plane;
+
+    /// 8 x 8 maps: albedo rows alternate light and dark (the colour depends on v only).
+    fn maps() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let albedo = (0..64).flat_map(|i| if (i / 8) % 2 == 0 { [230u8, 230, 230, 255] } else { [20u8, 20, 20, 255] });
+        (albedo.collect(), [128u8, 128, 255, 255].repeat(64), [255u8, 200, 0, 255].repeat(64))
+    }
+
+    #[test]
+    fn a_cliff_is_sampled_from_the_side() {
+        let (albedo, normal, orm) = maps();
+        let ov = RefCellOverride {
+            albedo: &albedo,
+            normal: &normal,
+            orm: &orm,
+            side: 8,
+            scale: 1.0,
+            emission: [0.0; 3],
+            normal_y_down: true,
+            upright: false,
+        };
+        let cell = Cell { floor: Plane::sloped(1.5, 3.0, 0.0), ..Cell::default() };
+        let ng = normalize3([-3.0, 0.0, 1.0]);
+        let at = |x: f32, y: f32| [x, y, cell.floor.at(x, y)];
+        let light = |wuv: RefCellWorldUv, p: [f32; 3]| eval_cell_override(&ov, wuv, &cell, Surf::Floor, 255, p, ng);
+        let top = RefCellWorldUv { world_uv_scale: 1.0, macro_strength: 0.0, triplanar: false };
+        let tri = RefCellWorldUv { triplanar: true, ..top };
+
+        // From above v is the plan y: the colour does not change up the slope.
+        let (a, b) = (light(top, at(0.52, 0.3)), light(top, at(0.56, 0.3)));
+        assert!((a.brdf.base[0] - b.brdf.base[0]).abs() < 1e-4, "{:?} {:?}", a.brdf.base, b.brdf.base);
+        // Triplanar: v is the height, so 0.04 cells along x (0.12 up) crosses into the next row.
+        // Heights 1.56 and 1.68 are rows 4 (light) and 5 (dark) of 8.
+        let (a, b) = (light(tri, at(0.52, 0.3)), light(tri, at(0.56, 0.3)));
+        assert!(a.brdf.base[0] > 0.6 && b.brdf.base[0] < 0.05, "{:?} {:?}", a.brdf.base, b.brdf.base);
+        // ... and the plan y no longer matters.
+        let c = light(tri, at(0.52, 0.8));
+        assert!((a.brdf.base[0] - c.brdf.base[0]).abs() < 1e-4);
+        // The shading normal stays the surface normal under a flat normal map.
+        assert!(dot3(a.ns, ng) > 0.999, "{:?}", a.ns);
+
+        // A level floor of a triplanar slot takes the ordinary path, bit for bit.
+        let flat = Cell::default();
+        let up = [0.0, 0.0, 1.0];
+        let (p, q) = (
+            eval_cell_override(&ov, top, &flat, Surf::Floor, 255, [0.3, 0.7, 0.0], up),
+            eval_cell_override(&ov, tri, &flat, Surf::Floor, 255, [0.3, 0.7, 0.0], up),
+        );
+        assert_eq!((p.brdf.base, p.brdf.roughness, p.ns), (q.brdf.base, q.brdf.roughness, q.ns));
     }
 }

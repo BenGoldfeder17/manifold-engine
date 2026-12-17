@@ -2273,6 +2273,8 @@ pub struct MaterialImport {
     pub world_uv: bool,
     /// Two-octave slow albedo/roughness variation in `0..=1` (world-UV slots only).
     pub macro_strength: f32,
+    /// `true` to blend three projections on steep floors and ceilings (needs `world_uv`).
+    pub triplanar: bool,
     /// Replace existing `textures/custom/<slot>_*` files.
     pub force: bool,
 }
@@ -2378,6 +2380,9 @@ pub fn import_material_maps(assets_dir: &Path, req: &MaterialImport) -> Result<M
     }
     let scale = crate::starter::checked_slot_scale(req.scale, req.world_uv)?;
     let macro_strength = crate::starter::checked_macro_strength(req.macro_strength)?;
+    if req.triplanar && !req.world_uv {
+        return Err("triplanar needs world_uv (pass --world-uv)".into());
+    }
 
     let custom_dir = assets_dir.join("textures/custom");
     let dst_albedo = custom_dir.join(format!("{slug}_albedo.png"));
@@ -2556,6 +2561,7 @@ pub fn import_material_maps(assets_dir: &Path, req: &MaterialImport) -> Result<M
     meta.image_upright = req.image_upright;
     meta.world_uv = req.world_uv;
     meta.macro_strength = macro_strength;
+    meta.triplanar = req.triplanar;
     let meta_toml = toml::to_string_pretty(&meta).map_err(|e| e.to_string())?;
 
     // 5. Stage all four files in `custom_dir`, then rename into place once every write succeeds.

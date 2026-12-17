@@ -108,6 +108,67 @@ fn slot_world_coords(c: Cell, surf: u32, pos: vec3<f32>, hit_index: u32, uv_loca
   return uv_local;
 }
 
+// Triplanar projection of world-UV override slots on floors and ceilings (params2[m].z; issue
+// #129). A steep floor seen only from above stretches its image down the slope, so such a slot
+// blends up to three projections by the surface normal: from above (cell_world_uv, as without the
+// flag) and from the two sides along the texture-space axes (u = texture y or x, v = chart height:
+// the mapping walls and risers of the slot use, so a cliff meets a wall without a jump).
+fn slot_triplanar(m: u32) -> bool {
+  let p2 = custom_pbr_slots.params2[m];
+  return p2.x > 0.0 && p2.z > 0.5;
+}
+
+// Share of each projection that is dropped, so gentle slopes (gradient below about 0.48) are
+// drawn from above only and cost one sample set.
+const TRI_CUTOFF: f32 = 0.05;
+
+// Normal n of a cell surface with xy turned into texture space (uv_d4 is orthogonal).
+fn slot_tri_normal(c: Cell, n: vec3<f32>) -> vec3<f32> {
+  return vec3<f32>(uv_d4(cell_uv_code(c), n.xy), n.z);
+}
+
+// Weights of the three projections for texture-space normal n_tex: x = the side projection along
+// texture x, y = along texture y, z = from above. They sum to 1; (0, 0, 1) for a level surface.
+fn slot_tri_weights(n_tex: vec3<f32>) -> vec3<f32> {
+  let a2 = n_tex * n_tex;
+  let p = a2 * a2;
+  let s = p / max(p.x + p.y + p.z, 1.0e-6);
+  let w = max(s - vec3<f32>(TRI_CUTOFF), vec3<f32>(0.0));
+  return w / max(w.x + w.y + w.z, 1.0e-6);
+}
+
+// Texture-space axis along which u of side projection proj (1 = along texture x, 2 = along
+// texture y) grows: the direction a wall facing the same way runs its u (counter-clockwise seen
+// from above in the chart, so mirrored patches flip it).
+fn slot_tri_u_tex(c: Cell, n_tex: vec3<f32>, proj: u32) -> vec2<f32> {
+  let hand = select(1.0, -1.0, (cell_uv_code(c) & 4u) != 0u);
+  let sx = select(-1.0, 1.0, n_tex.x >= 0.0);
+  let sy = select(-1.0, 1.0, n_tex.y >= 0.0);
+  return select(vec2<f32>(sy * hand, 0.0), vec2<f32>(0.0, -sx * hand), proj == 1u);
+}
+
+// Sign of both axes of a side projection: as on walls, upright slots run u and v the other way.
+fn slot_tri_sign(m: u32) -> f32 { return select(1.0, -1.0, custom_pbr_slots.params[m].z > 0.5); }
+
+// Sampling coordinates of triplanar slot m for side projection proj (1 or 2) at pos.
+fn slot_tri_uv(c: Cell, pos: vec3<f32>, n_tex: vec3<f32>, proj: u32, m: u32) -> vec2<f32> {
+  let u_side = dot(cell_world_uv(c, pos.xy), slot_tri_u_tex(c, n_tex, proj));
+  return vec2<f32>(u_side, pos.z) * (slot_tri_sign(m) / max(custom_pbr_slots.params[m].x, 1.0e-3));
+}
+
+// slot_uv for rays that take one sample (reflections, glass): a triplanar slot's floor or ceiling
+// uses its heaviest projection.
+fn slot_uv_dominant(c: Cell, surf: u32, pos: vec3<f32>, n: vec3<f32>, hit_index: u32, uv_local: vec2<f32>, m: u32) -> vec2<f32> {
+  if ((surf == SURF_FLOOR || surf == SURF_CEIL) && slot_triplanar(m)) {
+    let nt = slot_tri_normal(c, n);
+    let w = slot_tri_weights(nt);
+    if (max(w.x, w.y) > w.z) {
+      return slot_tri_uv(c, pos, nt, select(2u, 1u, w.x >= w.y), m);
+    }
+  }
+  return slot_uv(c, surf, pos, n, hit_index, uv_local, m);
+}
+
 // Periodic value noise in 0..1 on texture-space coordinates (cells): lattice spacing `spacing`
 // (must divide 256, so n = 256 / spacing is a power of two), period 256 cells.
 fn world_vnoise(w: vec2<f32>, spacing: f32, seed: u32) -> f32 {
