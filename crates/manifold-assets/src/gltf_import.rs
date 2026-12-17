@@ -1798,6 +1798,7 @@ fn read_primitive(
     if tris.is_empty() {
         return Ok(PrimitiveRead::NoTriangles);
     }
+    sanitize_unused_positions(cx, node, prim, &mut vertices, &tris);
     let mut part = MeshPart { node_idx: node.index(), vertices, tris, surface: PartSurface::default() };
     read_surface_attributes(cx, node, prim, material, &mut part)?;
     read_skin_attributes(cx, node, prim, &part, skins)?;
@@ -1807,7 +1808,8 @@ fn read_primitive(
 /// Replace NaN and infinite texture coordinates (with `(0, 0)`) and colours (with white) and
 /// say so in the report: `AssetRegistry::add_mesh` refuses such values ([`MeshAsset::validate`]),
 /// and a file should not fail to load over an attribute that does not shape it. Positions are
-/// left alone (a non-finite position is refused, naming the mesh, part and vertex).
+/// left alone here (a non-finite position of a vertex a triangle uses is refused, naming the mesh,
+/// part and vertex; [`sanitize_unused_positions`] handles the ones no triangle uses).
 fn sanitize_vertex_attributes(
     cx: &mut ImportCx<'_>,
     node: &gltf::Node<'_>,
@@ -1836,6 +1838,43 @@ fn sanitize_vertex_attributes(
                 prim.index()
             ));
         }
+    }
+}
+
+/// Replace a NaN or infinite position of a vertex that no triangle uses (with the origin) and say
+/// so in the report: such a vertex shapes nothing, so a file that has one still loads, as it did
+/// before `AssetRegistry::add_mesh` started to check every vertex ([`MeshAsset::validate`]).
+fn sanitize_unused_positions(
+    cx: &mut ImportCx<'_>,
+    node: &gltf::Node<'_>,
+    prim: &gltf::Primitive<'_>,
+    vertices: &mut [MeshVertex],
+    tris: &[StaticTri],
+) {
+    if vertices.iter().all(|v| v.pos.iter().all(|x| x.is_finite())) {
+        return;
+    }
+    let mut used = vec![false; vertices.len()];
+    for st in tris {
+        for i in st.indices {
+            if let Some(u) = used.get_mut(i as usize) {
+                *u = true;
+            }
+        }
+    }
+    let mut count = 0usize;
+    for (v, &u) in vertices.iter_mut().zip(&used) {
+        if !u && !v.pos.iter().all(|x| x.is_finite()) {
+            v.pos = [0.0; 3];
+            count += 1;
+        }
+    }
+    if count > 0 {
+        let mesh_name = node.mesh().and_then(|m| m.name()).unwrap_or("?");
+        cx.report.dropped.push(format!(
+            "mesh '{mesh_name}' primitive {}: {count} non-finite position(s) of vertices no triangle uses replaced with (0, 0, 0)",
+            prim.index()
+        ));
     }
 }
 
@@ -2069,6 +2108,31 @@ fn read_skin_attributes(
     Ok(())
 }
 
+/// Replace every keyframe value that holds a NaN or an infinity with the value of the key before
+/// it (for the first key: the identity of the channel's kind). `AssetRegistry::add_mesh` refuses a
+/// clip with such a value ([`MeshAsset::validate`]), and a file should not fail to load over one
+/// broken key. Returns how many values were replaced.
+fn replace_non_finite_keys(values: &mut ChannelValues) -> usize {
+    fn fix<const N: usize>(v: &mut [[f32; N]], identity: [f32; N]) -> usize {
+        let mut count = 0;
+        let mut last = identity;
+        for k in v.iter_mut() {
+            if k.iter().all(|x| x.is_finite()) {
+                last = *k;
+            } else {
+                *k = last;
+                count += 1;
+            }
+        }
+        count
+    }
+    match values {
+        ChannelValues::Translation(v) => fix(v, [0.0; 3]),
+        ChannelValues::Scale(v) => fix(v, [1.0; 3]),
+        ChannelValues::Rotation(v) => fix(v, [0.0, 0.0, 0.0, 1.0]),
+    }
+}
+
 fn read_animations(cx: &mut ImportCx<'_>) -> Result<Vec<AnimationClip>, String> {
     let mut clips = Vec::new();
     for anim in cx.doc.animations() {
@@ -2103,12 +2167,19 @@ fn read_animations(cx: &mut ImportCx<'_>) -> Result<Vec<AnimationClip>, String> 
             if times.iter().any(|t| !t.is_finite() || *t < 0.0) || times.windows(2).any(|w| w[1] < w[0]) {
                 return Err(format!("animation '{}' has invalid keyframe times", anim.name().unwrap_or("")));
             }
-            let values = match reader.read_outputs().ok_or("unsupported animation output type")? {
+            let mut values = match reader.read_outputs().ok_or("unsupported animation output type")? {
                 gltf::animation::util::ReadOutputs::Translations(it) => ChannelValues::Translation(it.collect()),
                 gltf::animation::util::ReadOutputs::Rotations(it) => ChannelValues::Rotation(it.into_f32().collect()),
                 gltf::animation::util::ReadOutputs::Scales(it) => ChannelValues::Scale(it.collect()),
                 gltf::animation::util::ReadOutputs::MorphTargetWeights(_) => continue,
             };
+            let replaced = replace_non_finite_keys(&mut values);
+            if replaced > 0 {
+                cx.report.dropped.push(format!(
+                    "animation '{}' (node {node_idx}): {replaced} non-finite keyframe value(s) replaced with the previous key's value (the first key: the identity)",
+                    anim.name().unwrap_or("")
+                ));
+            }
             let channel = AnimChannel { node_idx, times, values, interpolation };
             if !channel.is_well_formed() {
                 return Err("animation channel value count does not match its keyframes".into());
