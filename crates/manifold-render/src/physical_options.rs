@@ -133,6 +133,38 @@ impl RenderConfig {
         true
     }
 
+    /// The `--quality` name of this config's ray tier, as [`RenderConfig::set_quality_name`] sets
+    /// it: `off`, `low`, `medium`, `high` or `ultra`. `None` when the feature switches
+    /// (`physical.reflections`, `physical.near_field_gi`) are a mix of the game's own that none
+    /// of the names sets.
+    pub fn quality_name(&self) -> Option<&'static str> {
+        match (self.quality, self.physical.reflections, self.physical.near_field_gi) {
+            (RayQuality::Off, None, None) => Some("off"),
+            (RayQuality::Low, None, None) => Some("low"),
+            (RayQuality::High, None, Some(false)) => Some("medium"),
+            (RayQuality::High, None, None) => Some("high"),
+            (RayQuality::Ultra, None, None) => Some("ultra"),
+            _ => None,
+        }
+    }
+
+    /// Step to the next named tier, as the settings menu's ray-quality button (and F2) does:
+    /// `off`, `low`, `medium`, `high`, `ultra`, then `off` again. A config whose switches match
+    /// no name goes to the name after its `quality` (from a mix at `High`, to `ultra`).
+    pub fn cycle_quality_name(&mut self) {
+        const ORDER: [&str; 5] = ["off", "low", "medium", "high", "ultra"];
+        let at = match self.quality_name() {
+            Some(name) => ORDER.iter().position(|&n| n == name).unwrap_or(0),
+            None => match self.quality {
+                RayQuality::Off => 0,
+                RayQuality::Low => 1,
+                RayQuality::High => 3,
+                RayQuality::Ultra => 4,
+            },
+        };
+        self.set_quality_name(ORDER[(at + 1) % ORDER.len()]);
+    }
+
     /// `EnvUniforms.flags.w` of a physical frame.
     pub(crate) fn physical_feature_bits(&self) -> u32 {
         let mut bits = 0;

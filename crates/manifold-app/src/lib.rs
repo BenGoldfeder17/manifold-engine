@@ -25,8 +25,8 @@ use manifold_core::view::{GameStatus, MAX_PLAYERS, PostProfile};
 use manifold_gameplay::{FrameStats, LevelManager, ManifoldGame, PlayerInput, PlayerView, SessionStepOut, ViewMode};
 use manifold_input::{GamepadFrame, GamepadPoller, GamepadSnapshot, InputAction, InputMap, InputState};
 use manifold_render::{
-    BackendPreference, DebugView, FrameScene, QualityPreset, RayQuality, RenderConfig, Renderer, ShadingModel,
-    UpscaleMode, create_headless_context,
+    BackendPreference, DebugView, FrameScene, QualityPreset, RenderConfig, Renderer, ShadingModel, UpscaleMode,
+    create_headless_context,
 };
 use manifold_ui::{UiCommand, UiController, UiLevelItem, UiNav, UiRenderContext, UiSettingsSnapshot};
 use std::path::{Path, PathBuf};
@@ -231,6 +231,15 @@ fn game_render_config<G: ManifoldGame>(game: &mut G, config: RenderConfig, stats
     adjusted.output_size = config.output_size;
     adjusted.follow_shading_change(&config);
     adjusted
+}
+
+/// The settings menu's ray-quality label: the tier's `--quality` name (`Medium` included), or the
+/// tier with "(custom)" when the game set its own mix of physical ray features.
+fn ray_quality_label(config: &RenderConfig) -> String {
+    match config.quality_name() {
+        Some(name) => name[..1].to_ascii_uppercase() + &name[1..],
+        None => format!("{:?} (custom)", config.quality),
+    }
 }
 
 /// The flags [`AppOptions::from_args`] understands. Every other `--` flag is reported as unknown
@@ -2070,7 +2079,7 @@ impl<G: ManifoldGame> WindowRunner<G> {
         let settings = if let Some(gpu) = &self.gpu {
             UiSettingsSnapshot {
                 bus_volumes,
-                ray_quality_label: format!("{:?}", gpu.renderer.config.quality),
+                ray_quality_label: ray_quality_label(&gpu.renderer.config),
                 upscaler_label: format!(
                     "{:?} ({})",
                     gpu.renderer.config.upscale_mode,
@@ -2163,12 +2172,9 @@ impl<G: ManifoldGame> WindowRunner<G> {
             }
             UiCommand::CycleRayQuality => {
                 if let Some(gpu) = &mut self.gpu {
-                    gpu.renderer.config.quality = match gpu.renderer.config.quality {
-                        RayQuality::Off => RayQuality::Low,
-                        RayQuality::Low => RayQuality::High,
-                        RayQuality::High => RayQuality::Ultra,
-                        RayQuality::Ultra => RayQuality::Off,
-                    };
+                    // Off, Low, Medium, High, Ultra: the named tiers of `--quality`, so the
+                    // middle tier's `near_field_gi` switch is set and cleared with it.
+                    gpu.renderer.config.cycle_quality_name();
                 }
                 self.audio.play_ui("ui_click_confirm", 0.7);
             }
@@ -3003,6 +3009,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use manifold_render::RayQuality;
 
     #[test]
     fn menus_do_not_overwrite_game_over_or_victory() {
