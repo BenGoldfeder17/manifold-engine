@@ -55,6 +55,7 @@ mod issue_150_view_model_probe_light;
 mod issue_151_material_override;
 mod issue_153_material_table_gpu;
 mod issue_154_vertex_colour_gpu;
+mod issue_156_sheet_energy;
 mod issue_156_translucent_cloth;
 mod issue_157_rough_glass;
 mod issue_158_line_gpu;

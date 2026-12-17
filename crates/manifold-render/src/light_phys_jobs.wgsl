@@ -485,6 +485,20 @@ fn pp_translucency(pp: ptr<function, PhysPixel>) -> f32 {
   return f32((mesh_materials.m[mid].flags.y >> MESH_MAT_TRANSLUCENCY_SHIFT) & 0xFFu) / 255.0;
 }
 
+// Adds light that came through a translucent sheet from its far side: `through` is the far side's
+// irradiance over pi, already times the sheet's factor, so the pixel sends out `base * through`
+// (the CPU reference's back lobe: base colour, no Fresnel or metallic loss). The diffuse target is
+// multiplied by `kd` and the albedo when the frame is put together, so it gets `through / kd`; a
+// channel whose `kd` is about 0 (metallic) takes the light as radiance in the specular target.
+// The near side's light is scaled by `1 - translucency` where it is added, so a sheet never sends
+// out more than it receives.
+fn pp_add_through(pp: ptr<function, PhysPixel>, through: vec3<f32>) {
+  let kd = pp_mat_kd(pp);
+  let ok = kd > vec3<f32>(1.0e-3);
+  (*pp).diff = (*pp).diff + select(vec3<f32>(0.0), through / max(kd, vec3<f32>(1.0e-3)), ok);
+  (*pp).spec = (*pp).spec + select(through * pp_mat_base(pp), vec3<f32>(0.0), ok);
+}
+
 // The share of the pixel a line hit leaves uncovered (`manifold_assets::line`): a camera ray
 // draws a line at least a pixel wide, so a thinner one covers `true radius / drawn radius` of it;
 // `phys_finish_pixel` fills the rest with the light the probes hold behind the line. 0 for every
@@ -528,8 +542,10 @@ fn phys_sun_term(pp: ptr<function, PhysPixel>, s_dir: vec3<f32>) -> vec3<f32> {
   let ndl = dot(n, s_dir);
   let base = pp_mat_base(pp);
   let e = sun_irradiance_rgb(env.sun_radiance);
+  // A translucent sheet sends the share `trans` of the sun on its far side out of this side, and
+  // reflects `1 - trans` of the sun on this side (as the CPU reference integrator).
+  let trans = pp_translucency(pp);
   if (ndl <= 0.0) {
-    let trans = pp_translucency(pp);
     if (trans > 0.0) {
       return e * (base * (trans * abs(ndl) / PI));
     }
@@ -539,7 +555,8 @@ fn phys_sun_term(pp: ptr<function, PhysPixel>, s_dir: vec3<f32>) -> vec3<f32> {
   let f0 = pp_mat_f0(pp);
   let kd = pp_mat_kd(pp);
   let rough = pp_mat_rough(pp);
-  return e * (base * kd * (subsurface_response(ndl, pp_subsurface(pp)) / PI) + brdf_spec(n, view_dir, s_dir, f0, rough));
+  let front = base * kd * (subsurface_response(ndl, pp_subsurface(pp)) / PI) + brdf_spec(n, view_dir, s_dir, f0, rough);
+  return e * front * (1.0 - trans);
 }
 
 fn phys_miss_pixel(ip: vec2<i32>, hit_surf: u32, hit_t: f32, primary_dir: vec3<f32>) -> LightOut {
@@ -681,17 +698,20 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
 
   let quality = u.mode_flags.x;
   let all_unshadowed = quality == 0u || hit_vm;
-  // A translucent sheet also takes the unshadowed lights on its far side (diffuse only), and a
-  // subsurface material takes them with its softer response.
+  // A translucent sheet also takes the unshadowed lights on its far side (diffuse only; the near
+  // side's light is scaled by `1 - translucency`), and a subsurface material takes them with its
+  // softer response.
   let near_trans = pp_translucency(&pp);
   let near_sss = pp_subsurface(&pp);
   if ((u.mode_flags.w & 0x00FFFF04u) != 0u) {
+    var dyn_through = vec3<f32>(0.0);
     let dyn_acc = phys_dynamic_lights(
       h.cell, h.pos, s.shade_n, view_dir, h.primary_dir, mat.f0, mat.rough, h.t, all_unshadowed, near_trans, near_sss,
-      select(0.0, VIEW_MODEL_MIN_LIGHT_DIST, hit_vm),
+      select(0.0, VIEW_MODEL_MIN_LIGHT_DIST, hit_vm), &dyn_through,
     );
     pp.diff = pp.diff + dyn_acc.diff;
     pp.spec = pp.spec + dyn_acc.spec;
+    pp_add_through(&pp, dyn_through);
   }
 
   if (all_unshadowed) {
@@ -709,12 +729,12 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
       let ndl_raw = dot(s.shade_n, l);
       let ndl = max(ndl_raw, 0.0);
       if (ndl > 0.0) {
-        let e = luminaire_point_irradiance(src, prof_id, q, h.pos);
+        let e = luminaire_point_irradiance(src, prof_id, q, h.pos) * (1.0 - near_trans);
         pp.diff = pp.diff + e * (subsurface_response(ndl, near_sss) / PI);
         pp.spec = pp.spec + e * brdf_spec(s.shade_n, view_dir, l, mat.f0, mat.rough);
       } else if (near_trans > 0.0 && ndl_raw < 0.0) {
         let e = luminaire_point_irradiance(src, prof_id, q, h.pos);
-        pp.diff = pp.diff + e * (near_trans * -ndl_raw / PI);
+        pp_add_through(&pp, e * (near_trans * -ndl_raw / PI));
       }
     }
     var sun_c = vec3<f32>(0.0);
@@ -744,9 +764,12 @@ fn end_job(pp: ptr<function, PhysPixel>, outcome: u32) {
       let ndl = select(max(ndl_raw, 0.0), -ndl_raw, through);
       let lflags = pp_light_flags(pp);
       let stoch = (lflags & LLS_FLAG_STOCHASTIC) != 0u;
-      let resp = select(subsurface_response(ndl, pp_subsurface(pp)), vec3<f32>(ndl), through);
-      let d_add = w * (resp / PI);
-      (*pp).diff = (*pp).diff + scrub_nonfinite_pos(d_add);
+      if (through) {
+        pp_add_through(pp, scrub_nonfinite_pos(w * (ndl / PI)));
+      } else {
+        let d_add = w * (subsurface_response(ndl, pp_subsurface(pp)) / PI);
+        (*pp).diff = (*pp).diff + scrub_nonfinite_pos(d_add);
+      }
       let rough = pp_mat_rough(pp);
       // The highlight of a sampled emitter comes from this light sample on rough surfaces and
       // from the reflection ray on smooth ones and on glass (whose reflection ray is the mirror
@@ -1010,12 +1033,14 @@ fn phys_start_job(
         let seed_sel = hash_u32((*pp).seed, select(0x20002u, 0x10001u, jid == JOB_LIGHT0));
         // A translucent sheet takes local light on both sides: with probability `p_far` this
         // sample is spent on the far side (a light behind the sheet, diffuse only, scaled by the
-        // sheet's factor), otherwise on the near side as for any surface.
+        // sheet's factor), otherwise on the near side as for any surface, scaled by
+        // `1 - translucency` (the share the sheet does not pass on). Each side gets the share of
+        // the samples it gets of the light, so both weights are 1.
         let l_trans = pp_translucency(pp);
-        let p_far = 0.5 * l_trans;
+        let p_far = l_trans;
         let far_side = l_trans > 0.0 && u_pick.y < p_far;
         let light_n = select(shade_n, -shade_n, far_side);
-        let side_weight = select(1.0 / (1.0 - p_far), l_trans / max(p_far, 1.0e-6), far_side);
+        let side_weight = select((1.0 - l_trans) / max(1.0 - p_far, 1.0e-6), l_trans / max(p_far, 1.0e-6), far_side);
         let ls = phys_pick_local_light(h_cell, h_pos, light_n, xi, u_sel, seed_sel, true);
         if (ls.valid) {
           let shade_lv = ls.pos - h_pos;
@@ -1496,6 +1521,10 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
   let is_glass = cls == SURFACE_CLASS_THIN_GLASS || cls == SURFACE_CLASS_SOLID_GLASS;
   let h_cell = pp_cell(pp);
   let rough = pp_mat_rough(pp);
+  // A translucent sheet reflects `1 - translucency` of the light on its near side (reflection ray,
+  // bounce and probe light alike); the share `translucency` of its far side's light comes through.
+  let sheet_trans = pp_translucency(pp);
+  let front_scale = 1.0 - sheet_trans;
   let no_light = LocalLightSample(vec3<f32>(0.0), NO_CELL, vec3<f32>(0.0), false, 0u);
   // How far rough glass is blurred toward the probes: none up to roughness 0.06, all at 0.6.
   let frost = select(0.0, smoothstep(0.06, REFLECT_MAX_ROUGHNESS, rough), is_glass);
@@ -1559,7 +1588,7 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
       if (k == 0u || is_glass) {
         let is_delta = (k == 1u && is_glass)
           || (k == 0u && (((*pp).hit_meta & (PP_META_IS_MIRROR | PP_META_SMOOTH_GLASS)) != 0u));
-        let contrib = rad * slot.throughput;
+        let contrib = rad * slot.throughput * front_scale;
         (*pp).spec = (*pp).spec + select(firefly_clamp(contrib, p), contrib, is_delta);
       } else {
         gi_sum = firefly_clamp(rad * slot.throughput, p);
@@ -1641,10 +1670,9 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
         indirect = subsurface_irradiance(indirect, probe_fill_irradiance(pr_cell, pr_pos, -shade_n) / PI, sss);
       }
     }
-    indirect = indirect * occlusion;
+    indirect = indirect * (occlusion * front_scale);
     // Sky and bounce light on the far side of a translucent sheet come through diffusely.
-    let ind_trans = pp_translucency(pp);
-    if (ind_trans > 0.0) {
+    if (sheet_trans > 0.0) {
       let back_sh = probe_atlas_sh(pr_cell, pr_pos, -shade_n, true);
       var back_irr: vec3<f32>;
       if (probes_active && back_sh.w > 0.0) {
@@ -1652,7 +1680,7 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
       } else {
         back_irr = probe_fill_irradiance(pr_cell, pr_pos, -shade_n);
       }
-      indirect = indirect + back_irr * (ind_trans / PI);
+      pp_add_through(pp, back_irr * (sheet_trans / PI));
     }
     diff_out = ((*pp).diff + indirect) * pp_mat_kd(pp);
 
@@ -1685,7 +1713,7 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
           probe_rad = mix(probe_rad, sky_radiance(r_root, sky_level_for_roughness(rough)), sky_w);
         }
       }
-      (*pp).spec = (*pp).spec + dfg * probe_rad * spec_occ;
+      (*pp).spec = (*pp).spec + dfg * probe_rad * (spec_occ * front_scale);
     }
   }
 

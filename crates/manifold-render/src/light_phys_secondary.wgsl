@@ -439,7 +439,8 @@ fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exc
   }
   // Light arriving on the far side of a translucent sheet (cloth, canvas, leaves): bounce and sky
   // light from the probes there, and the sun when it is behind the sheet (`sun_vis` was then
-  // traced from the far side). It leaves this side diffusely, scaled by the sheet's factor.
+  // traced from the far side). It leaves this side diffusely, scaled by the sheet's factor, and the
+  // light on this side by `1 - factor`.
   var irr_back = vec3<f32>(0.0);
   if (surf.translucency > 0.0) {
     irr_back = secondary_probe_irradiance(hit.cell, hit.pos, -n_f);
@@ -461,7 +462,10 @@ fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exc
     }
   }
 
-  var rad = rho * (irr / PI);
+  // A translucent sheet reflects `1 - translucency` of the light on this side and passes on the
+  // share `translucency` of the light on its far side (as the CPU reference integrator), so it
+  // never sends out more than it receives.
+  var rad = rho * (irr * ((1.0 - surf.translucency) / PI));
   if (surf.translucency > 0.0) {
     rad = rad + surf.base * (irr_back * (surf.translucency / PI));
   }
