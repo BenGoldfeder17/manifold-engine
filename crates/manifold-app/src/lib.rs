@@ -108,8 +108,9 @@ pub struct AppOptions {
     pub simulate_secs: Option<f32>,
     /// Export the sounds the game registers from code and exit (`--export-audio <dir>`; default
     /// `None`): no window or GPU; [`export_game_audio`] runs [`EXPORT_AUDIO_FRAMES`] frames and
-    /// writes them to `<dir>/registered_sounds/`, for `manifold audio list --dir assets --dir
-    /// <dir>` and the other CLI audio tools.
+    /// writes them to `<dir>/registered_sounds/`, for `manifold audio list --dir <game assets>
+    /// --dir <engine assets> --dir <dir>` and the other CLI audio tools (it prints that command
+    /// with the game's assets search path).
     pub export_audio: Option<PathBuf>,
 }
 
@@ -992,7 +993,8 @@ pub fn verify_world(
 pub fn run_game<G: ManifoldGame + 'static>(mut game: G, opts: AppOptions) -> Result<(), String> {
     if let Some(dir) = &opts.export_audio {
         let report = export_game_audio(&mut game, EXPORT_AUDIO_FRAMES, dir)?;
-        print!("{}", export_audio::describe_audio_export(&report, dir, EXPORT_AUDIO_FRAMES));
+        let assets = opts.resolved_assets_dirs();
+        print!("{}", export_audio::describe_audio_export(&report, dir, EXPORT_AUDIO_FRAMES, &assets));
         return Ok(());
     }
     if let Some(secs) = opts.simulate_secs {

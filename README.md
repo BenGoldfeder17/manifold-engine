@@ -118,8 +118,8 @@ cargo run -p manifold-cli -- audio validate
 cargo run -p manifold-cli -- audio timeline out/hunt.toml --out out/hunt.wav
 
 # Sounds a game registers from code: export them with the game binary (`cargo run -- --export-audio out/game_audio`
-# in the game's folder), then give every audio command both folders
-cargo run -p manifold-cli -- audio list --dir assets --dir games/<slug>/out/game_audio
+# in the game's folder), then give every audio command the game's assets, the engine's and the export
+cargo run -p manifold-cli -- audio list --dir games/<slug>/assets --dir assets --dir games/<slug>/out/game_audio
 
 # Inspect the Level Manager campaign playlist and validate all 10 registered levels in one sweep
 cargo run -p manifold-cli -- levels list

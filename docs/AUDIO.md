@@ -522,8 +522,10 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
   no input, writes every sound registered by then to `<dir>/registered_sounds/` (one 32-bit
   float WAV per sound, sample for sample, at the clip's own rate and channel count, plus
   `sounds.toml` with slug, file, bus, looping, gain, pitch variation and rolloff), prints the
-  list and exits. Then `manifold audio list --dir assets --dir out/game_audio` lists them next to
-  the game's files (path `registered_sounds/<slug>.wav`), and `preview <slug>`, `validate`,
+  list and exits. Then, from the engine's root, `manifold audio list --dir games/<slug>/assets
+  --dir assets --dir games/<slug>/out/game_audio` (the game's own folder, the engine's, the
+  export) lists them next to the game's files (path `registered_sounds/<slug>.wav`), and
+  `preview <slug>`, `validate`,
   `score` and `timeline` take the same `--dir`s, so a palette or score in `assets/audio/` that
   names a sound made in code validates. Any Audio Center that loads a folder with
   `registered_sounds/sounds.toml` (`AudioCenter::load_from_dirs`, a game run with `--assets` on
@@ -544,9 +546,10 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
 cargo run -p manifold-cli -- audio validate          # exit 1 on any error (names, clips, stems, tempo, rules)
 cargo run -p manifold-cli -- audio score             # the resolved state machine and palette
 cargo run -p manifold-cli -- audio timeline out/hunt.toml --out out/hunt.wav
-# sounds the game registers from code: export them from the game binary, then name both folders
-cargo run -- --export-audio out/game_audio                   # in the game's folder
-cargo run -p manifold-cli -- audio validate --dir assets --dir out/game_audio
+# sounds the game registers from code: export them from the game binary (run in games/<slug>),
+# then, from the engine's root, name the game's folder, the engine's and the export
+cargo run -- --export-audio out/game_audio
+cargo run -p manifold-cli -- audio validate --dir games/<slug>/assets --dir assets --dir games/<slug>/out/game_audio
 ```
 
 `validate` checks load errors, clips used by the score, palette, stingers and bridges that have

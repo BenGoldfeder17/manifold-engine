@@ -1,11 +1,12 @@
 //! `--export-audio <dir>`: run a game headlessly for a few frames and write the sounds it
 //! registered from code to an assets folder that the CLI audio tools read
-//! (`manifold audio list --dir assets --dir <dir>`), since those tools host no game code.
+//! (`manifold audio list --dir <game assets> --dir <engine assets> --dir <dir>`), since those
+//! tools host no game code.
 
 use crate::{HEADLESS_DT, tick_game};
 use manifold_audio::{AudioEngine, AudioExportReport, ExportSounds, REGISTERED_SOUNDS_DIR};
 use manifold_gameplay::{ManifoldGame, PlayerInput};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Frames `--export-audio` runs before it exports: as many as `--headless-shot` renders.
 pub const EXPORT_AUDIO_FRAMES: u32 = 4;
@@ -40,8 +41,9 @@ pub fn export_game_audio<G: ManifoldGame + ?Sized>(
 }
 
 /// What `--export-audio` prints: each sound and file, or that there was none, and the command to
-/// run next.
-pub(crate) fn describe_audio_export(report: &AudioExportReport, dir: &Path, frames: u32) -> String {
+/// run next: every folder of the game's assets search path (`assets`, earlier first) and then
+/// `dir`, as absolute paths so it can be run from the engine's root.
+pub(crate) fn describe_audio_export(report: &AudioExportReport, dir: &Path, frames: u32, assets: &[PathBuf]) -> String {
     let mut o = if report.written.is_empty() {
         format!(
             "No sound registered from code within {frames} frames; wrote an empty {} (a game that registers sounds later exports them itself with AudioCenter::export_sounds)\n",
@@ -61,9 +63,46 @@ pub(crate) fn describe_audio_export(report: &AudioExportReport, dir: &Path, fram
     for s in &report.skipped {
         o.push_str(&format!("  skipped {s}\n"));
     }
+    let dirs: String = assets
+        .iter()
+        .map(PathBuf::as_path)
+        .chain([dir])
+        .map(|d| {
+            let d = std::path::absolute(d).unwrap_or_else(|_| d.to_path_buf()).display().to_string();
+            if d.contains(' ') { format!(" --dir \"{d}\"") } else { format!(" --dir {d}") }
+        })
+        .collect();
     o.push_str(&format!(
-        "Next: manifold audio list --dir assets --dir {} (also preview <slug>, validate, score and timeline)\n",
-        dir.display()
+        "Next, from the engine's root: cargo run -p manifold-cli -- audio list{dirs} (also preview <slug>, validate, score and timeline)\n"
     ));
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::describe_audio_export;
+    use manifold_audio::AudioExportReport;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn the_next_command_names_the_game_assets_the_engine_assets_and_the_export() {
+        let assets = [PathBuf::from("games/purr park/assets"), PathBuf::from("../../assets")];
+        let out = describe_audio_export(&AudioExportReport::default(), Path::new("out/game_audio"), 4, &assets);
+        // Absolute paths (the command runs from the engine's root), quoted when they hold a space.
+        let arg = |p: &str| {
+            let d = std::path::absolute(p).unwrap();
+            assert!(d.is_absolute());
+            let d = d.display().to_string();
+            if d.contains(' ') { format!("\"{d}\"") } else { d }
+        };
+        assert!(arg("games/purr park/assets").starts_with('"'));
+        let expected = format!(
+            "cargo run -p manifold-cli -- audio list --dir {} --dir {} --dir {} (",
+            arg("games/purr park/assets"),
+            arg("../../assets"),
+            arg("out/game_audio")
+        );
+        assert!(out.contains(&expected), "{out}\nexpected: {expected}");
+        assert!(out.contains("No sound registered from code within 4 frames"), "{out}");
+    }
 }
