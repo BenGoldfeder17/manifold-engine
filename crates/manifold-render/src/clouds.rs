@@ -53,7 +53,8 @@ impl CloudKey {
         })
     }
 
-    /// The same layer at an exact (unrounded) drift, for the per-frame shade of the direct light.
+    /// The drift the layer is baked at: the layer's drift rounded to whole `CLOUD_DRIFT_QUANTUM`
+    /// steps. (The per-frame shade of the direct light, [`light_shade`], uses the unrounded drift.)
     fn drift(&self) -> [f32; 2] {
         [
             self.drift_steps[0] as f32 * CLOUD_DRIFT_QUANTUM,

@@ -85,8 +85,9 @@ pub struct CloudLayer {
     pub softness: f32,
     /// Offset of the pattern in its own units; add a little each frame to drift the clouds
     /// (`0.005` per second is a slow day). The baked sky is rebuilt each time the offset has
-    /// moved `1 / 512`, so a slow drift rebuilds a few times a second, in the background in a
-    /// window.
+    /// moved `1 / 512`, so a slow drift rebuilds a few times a second: with `SkyModel::Physical`
+    /// in the background in a window, with `SkyModel::Gradient` (a smaller build) inside the
+    /// frame.
     pub drift: [f32; 2],
     /// Seed of the pattern.
     pub seed: u32,
