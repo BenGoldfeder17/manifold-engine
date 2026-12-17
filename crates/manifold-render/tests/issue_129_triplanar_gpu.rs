@@ -41,7 +41,7 @@ fn bands(by_rows: bool) -> AtlasImage {
 fn band(t: f32) -> (bool, f32) {
     let b = t.rem_euclid(1.0) * 8.0;
     let f = b - b.floor();
-    ((b.floor() as u32) % 2 == 0, f.min(1.0 - f))
+    ((b.floor() as u32).is_multiple_of(2), f.min(1.0 - f))
 }
 
 fn registry(img: AtlasImage, scale: f32, triplanar: bool) -> AssetRegistry {
