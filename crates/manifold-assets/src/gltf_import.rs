@@ -2449,6 +2449,7 @@ fn compact_part_subset(
             uvs_missing: part.surface.uvs_missing,
             double_sided: part.surface.double_sided,
             vertex_colors: part.surface.vertex_colors,
+            line: part.surface.line,
         },
     };
     let out_skin = part_skin.map(|ps| PartSkin { skin: ps.skin, joints: skin_joints, weights: skin_weights });

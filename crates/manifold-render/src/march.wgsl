@@ -53,6 +53,11 @@ const TRI_FLAG_HASHED_ALPHA: u32 = 536870912u;
 const TRI_FLAG_DOUBLE_SIDED: u32 = 1073741824u;
 // `manifold_assets::TRI_FLAG_VERTEX_COLOR` (bit 31): `omm` and `tangents` hold 3 x RGB777 vertex colours.
 const TRI_FLAG_VERTEX_COLOR: u32 = 2147483648u;
+// `manifold_assets::TRI_FLAG_LINE` (= `TRI_FLAG_HASHED_ALPHA`): a face of a line's proxy prism;
+// `uv01.x` = the line's true radius, `uv01.y` = the prism's circumradius (`manifold_assets::line`).
+const TRI_FLAG_LINE: u32 = 536870912u;
+// `manifold_assets::LINE_PROXY_FIT`: the widest capsule radius a proxy prism holds, over its circumradius.
+const LINE_PROXY_FIT: f32 = 0.7;
 // `manifold_assets::VIEW_MODEL_REACH`: view-model hits this close to the eye win over walls.
 const VIEW_MODEL_REACH: f32 = 1.5;
 // `mode_flags.w` bit: the frame has view-model instances.
@@ -454,6 +459,145 @@ fn inst_passes_filter(inst: GpuMeshInst, job_kind: u32) -> bool {
 // vertices 1 and 2) stops there. Every job kind treats alpha cut-outs alike.
 fn leaf_accept(tri: GpuMeshTri, bary: vec2<f32>, job_kind: u32) -> bool {
   return !mesh_tri_cut_out(tri, bary.x, bary.y);
+}
+
+// One segment of a line, read back from a face of its proxy prism: each corner lies the prism's
+// circumradius `rc` from its ring's centre along its normal, and the rings stand `rc` beyond the
+// segment's ends. CPU twin: `manifold_assets::line::line_segment`.
+struct LineSeg {
+  a: vec3<f32>,
+  b: vec3<f32>,
+  r: f32,
+  r_max: f32,
+}
+
+fn line_tri_segment(tri: GpuMeshTri) -> LineSeg {
+  let rc = tri.uv01.y;
+  let c0 = tri.v0 - oct_decode_snorm16(tri.normals.x) * rc;
+  let c1 = tri.v0 + tri.e1 - oct_decode_snorm16(tri.normals.y) * rc;
+  let c2 = tri.v0 + tri.e2 - oct_decode_snorm16(tri.normals.z) * rc;
+  let d01 = dot(c1 - c0, c1 - c0);
+  let d02 = dot(c2 - c0, c2 - c0);
+  let d12 = dot(c2 - c1, c2 - c1);
+  var a = c0;
+  var b = c1;
+  if (d02 >= d01 && d02 >= d12) {
+    b = c2;
+  } else if (d12 >= d01 && d12 >= d02) {
+    a = c1;
+    b = c2;
+  }
+  let axis = (b - a) * inverseSqrt(max(dot(b - a, b - a), 1.0e-30));
+  return LineSeg(a + axis * rc, b - axis * rc, tri.uv01.x, LINE_PROXY_FIT * rc);
+}
+
+// Entry distance along the unit direction `rd` from `o` into the capsule of radius `r` around
+// `a`-`b` (negative when the entry is behind `o`); `BIG_T` when the line misses it. Solved across
+// the axis, so a radius far below the distances involved stays exact.
+fn ray_capsule_entry(o: vec3<f32>, rd: vec3<f32>, a: vec3<f32>, b: vec3<f32>, r: f32) -> f32 {
+  let ba = b - a;
+  let len = length(ba);
+  let u = ba / max(len, 1.0e-30);
+  let oa = o - a;
+  let ou = dot(oa, u);
+  let du = dot(rd, u);
+  let op = oa - u * ou;
+  let dp = rd - u * du;
+  let qa = dot(dp, dp);
+  let qb = dot(op, dp);
+  let qc = dot(op, op) - r * r;
+  if (qa > 1.0e-12) {
+    let h = qb * qb - qa * qc;
+    if (h < 0.0) { return BIG_T; }
+    let t = (-qb - sqrt(h)) / qa;
+    let y = ou + t * du;
+    if (y > 0.0 && y < len) { return t; }
+  }
+  var best = BIG_T;
+  let oc_a = o - a;
+  let tb_a = dot(rd, oc_a);
+  let pa = oc_a - rd * tb_a;
+  let ha = r * r - dot(pa, pa);
+  if (ha >= 0.0) { best = -tb_a - sqrt(ha); }
+  let oc_b = o - b;
+  let tb_b = dot(rd, oc_b);
+  let pb = oc_b - rd * tb_b;
+  let hb = r * r - dot(pb, pb);
+  if (hb >= 0.0) { best = min(best, -tb_b - sqrt(hb)); }
+  return best;
+}
+
+// The radius a camera ray draws line segment `seg` with where one traced pixel is `pixel` wide
+// (local units): half a pixel, at least the true radius, at most what the proxy prism holds. The
+// line's coverage of the pixel is `seg.r` over it. CPU twin: `manifold_assets::line::line_drawn_radius`.
+fn line_drawn_radius(seg: LineSeg, pixel: f32) -> f32 {
+  return min(max(0.5 * pixel, seg.r), max(seg.r_max, seg.r));
+}
+
+// A ray `o + t d` (local mesh space) that met line triangle `tri`'s proxy face at `t_face`: the
+// `t` at which it enters the segment's capsule, or -1. Camera rays (`px_angle` > 0: the width of
+// one traced pixel per unit of distance, `t_base` the distance walked before this cell) see the
+// capsule widened by `line_drawn_radius`, so a line is at least one pixel wide and never breaks
+// into dots (the light pass then blends it with what is behind by its coverage); every other ray
+// sees the true radius. CPU twin: `manifold_assets::line::ray_line_hit`.
+fn line_hit_t(
+  tri: GpuMeshTri,
+  o: vec3<f32>,
+  d: vec3<f32>,
+  t_face: f32,
+  t_max: f32,
+  px_angle: f32,
+  t_base: f32,
+) -> f32 {
+  let seg = line_tri_segment(tri);
+  let dl = length(d);
+  var r = seg.r;
+  if (px_angle > 0.0) {
+    r = line_drawn_radius(seg, px_angle * (t_base + t_face) * dl);
+  }
+  let rd = d / dl;
+  let tc = ray_capsule_entry(o + d * t_face, rd, seg.a, seg.b, r);
+  if (tc >= BIG_T * 0.5) { return -1.0; }
+  let t = t_face + tc / dl;
+  if (t <= 1.0e-5 || t >= t_max) { return -1.0; }
+  return t;
+}
+
+// The mesh triangle test of every walk: `ray_tri_hit` with the alpha cut-out (`leaf_accept`), or
+// for a line triangle its capsule (`line_hit_t`; `px_angle` and `t_base` as there, 0 for anything
+// but camera rays). Returns vec3(t, u, v); t <= 0 = miss.
+fn mesh_leaf_hit(
+  tri: GpuMeshTri,
+  o: vec3<f32>,
+  d: vec3<f32>,
+  t_max: f32,
+  job_kind: u32,
+  px_angle: f32,
+  t_base: f32,
+) -> vec3<f32> {
+  let th = ray_tri_hit(o, d, tri.v0, tri.e1, tri.e2, t_max);
+  if (th.x <= 0.0) { return th; }
+  if ((tri.material & TRI_FLAG_LINE) != 0u) {
+    return vec3<f32>(line_hit_t(tri, o, d, th.x, t_max, px_angle, t_base), th.yz);
+  }
+  if (!leaf_accept(tri, th.yz, job_kind)) { return vec3<f32>(-1.0); }
+  return th;
+}
+
+// Shading normal (cell chart, facing the ray `d`) of a hit `th` from `mesh_leaf_hit` on `tri`,
+// for a ray `o_local + t d_local`: a line's capsule normal (away from its segment), otherwise
+// `mesh_shading_normal`.
+fn mesh_hit_normal(inst: GpuMeshInst, tri: GpuMeshTri, th: vec3<f32>, o_local: vec3<f32>, d_local: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+  if ((tri.material & TRI_FLAG_LINE) != 0u) {
+    let seg = line_tri_segment(tri);
+    let p = o_local + d_local * th.x;
+    let ba = seg.b - seg.a;
+    let s = clamp(dot(p - seg.a, ba) / max(dot(ba, ba), 1.0e-30), 0.0, 1.0);
+    var n = mesh_local_to_cell_n(inst, p - (seg.a + ba * s));
+    if (dot(n, d) > 0.0) { n = -n; }
+    return n;
+  }
+  return mesh_shading_normal(inst, tri, th.y, th.z, d);
 }
 
 fn mesh_local_to_cell_n(inst: GpuMeshInst, n: vec3<f32>) -> vec3<f32> {

@@ -28,6 +28,7 @@ mod frame_cache;
 pub mod gltf_export;
 pub mod gltf_import;
 pub mod gltf_mesh;
+pub mod line;
 pub mod materials;
 pub mod materials_ext;
 pub mod math;
@@ -99,6 +100,7 @@ pub use gltf_mesh::{
     load_gltf_path_with_report, split_mesh_asset,
 };
 pub use gltf_mesh::{MAX_SKIN_INFLUENCES, MeshSkin, PartSkin, PartSurface, Skin};
+pub use line::{LINE_DEFAULT_MAX_WIDTH, LINE_PROXY_FIT, LineBuilder, LineSegment, TRI_FLAG_LINE, line_segment};
 pub use materials::{
     MaterialAssetDef, PbrTextureMaps, bake_material_swatch_rgba, bake_pbr_texture_maps, builtin_material_defs,
     cell_proc_metallic_wgsl, materials_wgsl,

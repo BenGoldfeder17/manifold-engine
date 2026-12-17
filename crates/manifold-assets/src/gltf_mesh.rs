@@ -427,6 +427,12 @@ pub struct PartSurface {
     /// when the part has vertex tangents or the triangle is a textured cut-out, because those need
     /// the same storage. Set by [`PartBuilder::add_tri_colors`] / [`PartBuilder::add_quad_colors`].
     pub vertex_colors: bool,
+    /// The part is a line (wires, strings, stitching): its triangles are the faces of thin proxy
+    /// prisms around the line's segments, each vertex's `uv` holding the line's true radius and the
+    /// prism's circumradius, and rays test each segment's capsule instead of the faces (drawn at
+    /// least one traced pixel wide for camera rays and blended by its coverage in physical
+    /// shading). Built by [`crate::line::LineBuilder`]; see [`crate::line`].
+    pub line: bool,
 }
 
 /// Most joint influences per vertex (glTF `JOINTS_0` / `WEIGHTS_0`).
@@ -1193,6 +1199,7 @@ impl MeshAsset {
             t.v0 = [(t.v0[0] + off[0]) * s, (t.v0[1] + off[1]) * s, (t.v0[2] + off[2]) * s];
             t.e1 = [t.e1[0] * s, t.e1[1] * s, t.e1[2] * s];
             t.e2 = [t.e2[0] * s, t.e2[1] * s, t.e2[2] * s];
+            crate::line::scale_line_radii(t, s);
         }
         tris
     }
@@ -1318,6 +1325,7 @@ impl MeshAsset {
             {
                 let mut posed_pos: Vec<[f32; 3]> = Vec::with_capacity(part.vertices.len());
                 let mut posed_nrm: Vec<[f32; 3]> = Vec::with_capacity(part.vertices.len());
+                let mut posed_scale: Vec<f32> = Vec::new();
                 let mut posed_tan: Vec<[f32; 4]> =
                     if has_tangents { Vec::with_capacity(part.vertices.len()) } else { Vec::new() };
                 for (vi, v) in part.vertices.iter().enumerate() {
@@ -1342,6 +1350,9 @@ impl MeshAsset {
                         m = MAT4_IDENTITY;
                     }
                     let nmat = normal_matrix(&m);
+                    if part.surface.line {
+                        posed_scale.push(crate::line::matrix_scale(&m));
+                    }
                     posed_pos.push(map_p(mat4_transform_point(&m, v.pos)));
                     posed_nrm.push(map_p(mat3_mul_vec(&nmat, v.normal)));
                     if has_tangents {
@@ -1392,6 +1403,9 @@ impl MeshAsset {
                     };
                     if vertex_colors && vertex_color_eligible(tri.material, tri.tex_layer, has_tangents) {
                         tri.set_vertex_colors([rgb(va), rgb(vb), rgb(vc)]);
+                    }
+                    if part.surface.line {
+                        crate::line::scale_line_radii(&mut tri, posed_scale.get(i0).copied().unwrap_or(1.0));
                     }
                     out.push(tri);
                 }
@@ -1453,6 +1467,9 @@ impl MeshAsset {
                 };
                 if vertex_colors && vertex_color_eligible(tri.material, tri.tex_layer, has_tangents) {
                     tri.set_vertex_colors([rgb(va), rgb(vb), rgb(vc)]);
+                }
+                if part.surface.line {
+                    crate::line::scale_line_radii(&mut tri, crate::line::matrix_scale(&m));
                 }
                 out.push(tri);
             }

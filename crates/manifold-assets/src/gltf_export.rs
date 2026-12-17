@@ -17,6 +17,9 @@
 //! - per-triangle colour (`COLOR_0`; per-vertex colour for a part with
 //!   [`crate::PartSurface::vertex_colors`]), the vertex normals, triangle texture coordinates and
 //!   any kept vertex tangents (`TANGENT`);
+//! - a line part ([`crate::PartSurface::line`]), which glTF cannot mark, as an ordinary capped tube
+//!   of the line's true radius ([`crate::line::line_part_as_tube`]; a skinned line part is written
+//!   unskinned, in its bind pose);
 //! - the mesh's texture layers as embedded PNG images;
 //! - skins of skinned parts (`JOINTS_0`, `WEIGHTS_0`, inverse bind matrices);
 //! - every animation clip, by name, with its interpolation mode.
@@ -155,6 +158,20 @@ fn encode_png_rgba(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
 
 /// Serialise `asset` as a binary glTF 2.0 file (see the module docs for what is kept).
 pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
+    if asset.parts.iter().any(|p| p.surface.line) {
+        let mut tubes = asset.clone();
+        for (pi, part) in tubes.parts.iter_mut().enumerate() {
+            if part.surface.line {
+                *part = crate::line::line_part_as_tube(part);
+                if let Some(skin) = tubes.skin.as_mut()
+                    && let Some(slot) = skin.parts.get_mut(pi)
+                {
+                    *slot = None;
+                }
+            }
+        }
+        return export_glb(&tubes);
+    }
     let mut b = GlbBuilder::default();
     let node_count = asset.nodes.len();
 

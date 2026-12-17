@@ -71,7 +71,7 @@ struct PhysPixel {
   mat_f0_xy: u32,        // pack2x16unorm(mat.f0.xy)
   mat_f0_z_kd_x: u32,    // pack2x16unorm(vec2(mat.f0.z, mat.kd.x))
   mat_kd_yz: u32,        // pack2x16unorm(mat.kd.yz)
-  occ_gi_pad: u32,       // pack2x16unorm(vec2(s.occlusion, 0.0))
+  occ_gi_pad: u32,       // pack2x16unorm(vec2(s.occlusion, line_see_through(h)))
   hit_meta: u32,
   state_bits: u32,
   seed: u32,
@@ -270,7 +270,7 @@ fn pp_set_ray_tp(pp: ptr<function, PhysPixel>, tp: vec3<f32>) {
 
 fn phys_store_sun_term(pp: ptr<function, PhysPixel>, sun_rgb: vec3<f32>, vis: f32) {
   if (!WALK_COST) {
-    let s = select(sun_rgb, vec3<f32>(0.0), u.mode_flags.y == 11u);
+    let s = select(sun_rgb * (1.0 - pp_line_see(pp)), vec3<f32>(0.0), u.mode_flags.y == 11u);
     textureStore(sun_term, pp_ip(pp), vec4<f32>(f16_safe(s * env.exposure.x), vis));
   }
 }
@@ -481,6 +481,28 @@ fn pp_translucency(pp: ptr<function, PhysPixel>) -> f32 {
   return f32((mesh_materials.m[mid].flags.y >> MESH_MAT_TRANSLUCENCY_SHIFT) & 0xFFu) / 255.0;
 }
 
+// The share of the pixel a line hit leaves uncovered (`manifold_assets::line`): a camera ray
+// draws a line at least a pixel wide, so a thinner one covers `true radius / drawn radius` of it;
+// `phys_finish_pixel` fills the rest with the light the probes hold behind the line. 0 for every
+// other hit.
+fn line_see_through(h: PrimaryHit) -> f32 {
+  if (h.surf != SURF_MESH) {
+    return 0.0;
+  }
+  let inst = mesh_insts[min(h.index | ((h.extra & 0xFFu) << 8u), max(u.counts.w, 1u) - 1u)];
+  let tri_idx = inst.inst_info.w + (h.part | (((h.extra >> 8u) & 0x7FFu) << 8u));
+  if ((mesh_tris[tri_idx].material & TRI_FLAG_LINE) == 0u) {
+    return 0.0;
+  }
+  let seg = line_tri_segment(mesh_tris[tri_idx]);
+  let drawn = line_drawn_radius(seg, h.tex_footprint * length(inst.c2l_row0.xyz));
+  return clamp(1.0 - seg.r / max(drawn, 1.0e-30), 0.0, 1.0);
+}
+
+fn pp_line_see(pp: ptr<function, PhysPixel>) -> f32 {
+  return unpack2x16unorm((*pp).occ_gi_pad).y;
+}
+
 // Subsurface class of the pixel's surface (`SubsurfaceClass`: 1 skin, 2 wax, 3 marble), 0 for
 // every surface without one. Its diffuse response is `subsurface_response`.
 fn pp_subsurface(pp: ptr<function, PhysPixel>) -> u32 {
@@ -585,7 +607,7 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
   pp.mat_f0_xy = pack2x16unorm(clamp(mat.f0.xy, vec2<f32>(0.0), vec2<f32>(1.0)));
   pp.mat_f0_z_kd_x = pack2x16unorm(vec2<f32>(clamp(mat.f0.z, 0.0, 1.0), clamp(mat.kd.x, 0.0, 1.0)));
   pp.mat_kd_yz = pack2x16unorm(clamp(mat.kd.yz, vec2<f32>(0.0), vec2<f32>(1.0)));
-  pp.occ_gi_pad = pack2x16unorm(vec2<f32>(clamp(s.occlusion, 0.0, 1.0), 0.0));
+  pp.occ_gi_pad = pack2x16unorm(vec2<f32>(clamp(s.occlusion, 0.0, 1.0), line_see_through(h)));
 
   let hit_vm = (s.flags & PS_FLAG_VIEW_MODEL) != 0u;
   let is_mirror = s.gloss > MIRROR_GLOSS && s.rough <= ROUGH_MIN;
@@ -1552,6 +1574,18 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
     }
   }
 
+  // A line thinner than the pixel it was drawn across covers only part of it: the rest is what
+  // lies behind the line, taken as the light the probes hold along the view ray (steady from frame
+  // to frame, so the temporal upscaler keeps the line).
+  let own_aux = (*pp).aux;
+  let line_see = pp_line_see(pp);
+  if (line_see > 0.0) {
+    let behind = -decode_oct_normal(unpack2x16snorm((*pp).view_dir_oct));
+    diff_out = diff_out * (1.0 - line_see);
+    (*pp).spec = (*pp).spec * (1.0 - line_see);
+    (*pp).aux = (*pp).aux * (1.0 - line_see) + probe_radiance_dir(h_cell, h_pos, behind) * line_see;
+  }
+
   if (u.mode_flags.y == 11u) {
     diff_out = probe_debug_radiance(h_cell, h_pos, shade_n);
     (*pp).spec = vec3<f32>(0.0);
@@ -1567,7 +1601,7 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
   out.diff_irrad = vec4<f32>(f16_safe(diff_out * p), pack_diff_alpha(shade_n, indirect_valid));
   out.spec_emissive = vec4<f32>(f16_safe((*pp).spec * p), refl_dist);
   out.albedo_rough = unpack4x8unorm((*pp).albedo_rough);
-  let is_emissive = (*pp).aux.r > 0.0 || (*pp).aux.g > 0.0 || (*pp).aux.b > 0.0;
+  let is_emissive = own_aux.r > 0.0 || own_aux.g > 0.0 || own_aux.b > 0.0;
   var reactive = is_glass || is_emissive || ((*pp).state_bits & PP_STATE_LIGHT_REACTIVE) != 0u;
   if (!reactive) {
     reactive = cell_has_flicker_luminaire(h_cell);

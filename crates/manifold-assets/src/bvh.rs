@@ -123,7 +123,9 @@ pub const TRI_MATERIAL_SHIFT: u32 = 16;
 pub const TRI_MATERIAL_MASK: u32 = 0xFFF;
 /// Triangle belongs to a transmissive material (`GpuMeshTri::material` bit 28).
 pub const TRI_FLAG_TRANSMISSIVE: u32 = 1 << 28;
-/// Triangle uses hashed alpha cutout (`GpuMeshTri::material` bit 29).
+/// Triangle whose coverage of a pixel is resolved by the renderer, not by its geometry
+/// (`GpuMeshTri::material` bit 29): the faces of a line's proxy prisms ([`crate::line::TRI_FLAG_LINE`]
+/// is this bit; see [`crate::line`]).
 pub const TRI_FLAG_HASHED_ALPHA: u32 = 1 << 29;
 /// Triangle is a two-sided sheet (`GpuMeshTri::material` bit 30): its back is a real surface, not
 /// the inside of a solid. Set from [`crate::PartSurface::double_sided`] or the part's
@@ -2088,14 +2090,27 @@ fn cpu_ray_instances(
                 let Some(tri) = frame.tri(tri_idx) else {
                     continue;
                 };
-                let Some((t_hit, u, v)) = ray_tri_hit_uv(lo, ld, tri.v0, tri.e1, tri.e2, best_t) else {
+                let Some((t_face, u, v)) = ray_tri_hit_uv(lo, ld, tri.v0, tri.e1, tri.e2, best_t) else {
                     continue;
                 };
-                if cut_out(tri, inst, u, v) {
+                // A line triangle stands for its segment's capsule at the true radius (the CPU
+                // twins never widen a line to the pixel, unlike the G-buffer's camera rays).
+                let line_hit = match crate::line::line_segment(tri) {
+                    Some(seg) => match crate::line::ray_line_hit(&seg, seg.radius, lo, ld, t_face, RAY_T_MIN, best_t) {
+                        Some(hit) => Some(hit),
+                        None => continue,
+                    },
+                    None => None,
+                };
+                if line_hit.is_none() && cut_out(tri, inst, u, v) {
                     continue;
                 }
+                let t_hit = line_hit.map_or(t_face, |h| h.0);
                 best_t = t_hit;
-                let normal = shading_normal_facing(tri, u, v, ray_d, to_cell);
+                let normal = match line_hit {
+                    Some((_, n_local)) => to_cell(n_local),
+                    None => shading_normal_facing(tri, u, v, ray_d, to_cell),
+                };
                 let rgba = unpack_rgba8(tri.rgba);
                 let (rough, emissive) = unpack_rough_emit(tri.rough_emit);
                 best = Some(CpuMeshHit {
@@ -2297,6 +2312,10 @@ pub(crate) fn analyze_emissive_mesh_tris(
     let mut any_double_sided = false;
 
     for tri in tris {
+        // A line's proxy prism is far wider than the line: it is never an area light.
+        if tri.material & crate::line::TRI_FLAG_LINE != 0 {
+            continue;
+        }
         let (emit_nits, explicit, double_sided) = tri_emission_nits(tri, materials, tex_mean);
         let lum = 0.2126 * emit_nits[0] + 0.7152 * emit_nits[1] + 0.0722 * emit_nits[2];
         if !(lum.is_finite() && (lum > EMISSIVE_MESH_THRESHOLD_NITS || (explicit && lum > 1.0e-3))) {

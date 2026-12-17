@@ -207,6 +207,9 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
 
   let tan_half = u.cam_pos_tan.w;
   let aspect = u.cam_fwd_aspect.w;
+  // Lines (`TRI_FLAG_LINE`) are drawn at least one traced pixel wide: one pixel's width per unit
+  // of distance.
+  let line_px = 2.0 * tan_half / rh;
   let primary_dir = normalize(
     u.cam_fwd_aspect.xyz
     + (u.cam_right_jx.xyz * (ndc_x * aspect) + u.cam_up_jy.xyz * ndc_y) * tan_half
@@ -362,8 +365,8 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
           if (ti >= tri_cnt) { break; }
           let tri_idx = first_tri + ti;
           let tri = mesh_tris[tri_idx];
-          let th = ray_tri_hit(local_o, local_d, tri.v0, tri.e1, tri.e2, cur_step.best_t);
-          if (th.x > 0.0 && leaf_accept(tri, th.yz, JOB_KIND_PRIMARY)) {
+          let th = mesh_leaf_hit(tri, local_o, local_d, cur_step.best_t, JOB_KIND_PRIMARY, line_px, t_total);
+          if (th.x > 0.0) {
             cur_step.best_t = th.x;
             cur_step.hit_inside = true;
             cur_step.surf = SURF_MESH;
@@ -373,7 +376,7 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
             cur_step.index = active_inst & 0xFFu;
             cur_step.part = rel_tri & 0xFFu;
             cur_step.extra = ((active_inst >> 8u) & 0xFFu) | (((rel_tri >> 8u) & 0x7FFu) << 8u);
-            cur_step.n = mesh_shading_normal(inst, tri, th.y, th.z, d);
+            cur_step.n = mesh_hit_normal(inst, tri, th, local_o, local_d, d);
           }
         }
         bvh_node = node.miss_skip;

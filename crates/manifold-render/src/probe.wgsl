@@ -385,14 +385,14 @@ fn fs_probe_trace(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> 
           if (ti >= tri_cnt) { break; }
           let tri_idx = first_tri + ti;
           let tri = mesh_tris[tri_idx];
-          let th = ray_tri_hit(local_o, local_d, tri.v0, tri.e1, tri.e2, min(cur_step.best_t, limit_t));
-          if (th.x > 0.0 && leaf_accept(tri, th.yz, job_kind)) {
+          let th = mesh_leaf_hit(tri, local_o, local_d, min(cur_step.best_t, limit_t), job_kind, 0.0, 0.0);
+          if (th.x > 0.0) {
             cur_step.best_t = th.x;
             cur_step.hit_inside = true;
             cur_step.surf = SURF_MESH;
             cur_step.index = active_inst;
             cur_step.extra = tri_idx;
-            cur_step.n = mesh_shading_normal(inst, tri, th.y, th.z, r_d);
+            cur_step.n = mesh_hit_normal(inst, tri, th, local_o, local_d, r_d);
           }
         }
         bvh_node = node.miss_skip;

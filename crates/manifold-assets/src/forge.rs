@@ -497,6 +497,7 @@ pub const MESH_SHAPES: &[&str] = &[
     "beam",
     "pipe",
     "wire",
+    "line",
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -552,7 +553,7 @@ fn default_custom_cat() -> String {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MeshPartRecipe {
-    /// Primitive shape: `"box"`, `"cylinder"`, `"cone"`, `"frustum"`, `"sphere"`, `"torus"`, `"crystal"`, `"pyramid"`, `"capsule"`, `"wire"`.
+    /// Primitive shape: `"box"`, `"cylinder"`, `"cone"`, `"frustum"`, `"sphere"`, `"torus"`, `"crystal"`, `"pyramid"`, `"capsule"`, `"wire"`, `"line"`.
     #[serde(default = "default_shape_box")]
     pub shape: String,
     #[serde(default = "default_root_node")]
@@ -604,8 +605,9 @@ pub struct MeshPartRecipe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture: Option<String>,
     /// The polyline of a `"wire"` (a tube of `radius` through these points, see
-    /// [`PartBuilder::add_wire_sides`]; `sides` defaults to 4). When empty, a wire runs from `pos`
-    /// to `pos2`.
+    /// [`PartBuilder::add_wire_sides`]; `sides` defaults to 4) or a `"line"` (a line of true
+    /// `radius` drawn at least a pixel wide, see [`crate::line::LineBuilder`]). When empty, it runs
+    /// from `pos` to `pos2`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<[f32; 3]>,
     /// The part is a two-sided sheet (cloth, a flag, a leaf card): see
@@ -851,6 +853,8 @@ impl MeshRecipe {
 
         let mut builders: Vec<PartBuilder> = (0..nodes.len()).map(PartBuilder::new).collect();
         let mut sheet_builders: Vec<Option<PartBuilder>> = (0..nodes.len()).map(|_| None).collect();
+        // Lines of a node are a mesh part of their own (`PartSurface::line`).
+        let mut line_builders: Vec<Option<crate::line::LineBuilder>> = (0..nodes.len()).map(|_| None).collect();
         let mut textures: Vec<Vec<u8>> = Vec::new();
         let mut large_textures: Vec<Vec<u8>> = Vec::new();
         let mut huge_textures: Vec<Vec<u8>> = Vec::new();
@@ -1107,6 +1111,25 @@ impl MeshRecipe {
                         ));
                     }
                 }
+                "line" => {
+                    if part.texture.is_some() {
+                        return Err(format!("part #{pi}: a line carries no texture"));
+                    }
+                    let r = part.radius.unwrap_or(0.002);
+                    let points: Vec<[f32; 3]> = if part.points.is_empty() {
+                        let p0 = part.pos;
+                        vec![p0, part.pos2.unwrap_or([p0[0], p0[1], p0[2] + part.height.unwrap_or(0.45)])]
+                    } else {
+                        part.points.clone()
+                    };
+                    let lb = line_builders[node_idx].get_or_insert_with(|| crate::line::LineBuilder::new(node_idx));
+                    lb.set_metallic(part.metallic);
+                    if lb.add_line(&points, r, color, rough, emit) == 0 {
+                        return Err(format!(
+                            "part #{pi}: a line needs at least two distinct finite points and a positive radius"
+                        ));
+                    }
+                }
                 _ => {
                     // "capsule" | "beam" | "pipe"
                     let r = part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.05 });
@@ -1126,6 +1149,7 @@ impl MeshRecipe {
             .into_iter()
             .chain(sheet_builders.into_iter().flatten())
             .map(PartBuilder::finish)
+            .chain(line_builders.into_iter().flatten().map(crate::line::LineBuilder::finish))
             .filter(|p| !p.tris.is_empty())
             .collect::<Vec<_>>();
         if parts.is_empty() {
@@ -4708,6 +4732,9 @@ texture = "textures/my_plate.png"  # optional .png/.jpg, relative to the assets 
 # shape = "wire": a tube of `radius` (default 0.01) through `points = [[x, y, z], ...]` (or from
 # `pos` to `pos2`), `sides` around (default 4). Keep wires at least about a pixel thick where they
 # are seen (see "Thin geometry" in AGENTS.md); thinner ones break into dots.
+# shape = "line": a line of true `radius` (default 0.002) through `points` (or `pos` to `pos2`),
+# drawn at least one traced pixel wide and as faint as its real coverage, so it never breaks into
+# dots (wires, strings, stitching). No texture; the .glb gets a plain tube of the true radius.
 # replace_builtin = true   # top-level: required when `id` is a built-in mesh
 "##
         }

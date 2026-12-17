@@ -384,14 +384,16 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> LightOut {
           let tri_idx = first_tri + ti;
           let tri = mesh_tris[tri_idx];
           // Test against the nearest hit so far, so a later triangle cannot replace a nearer one.
-          let th = ray_tri_hit(local_o, local_d, tri.v0, tri.e1, tri.e2, min(cur_step.best_t, limit_t));
-          if (th.x > 0.0 && leaf_accept(tri, th.yz, select(JOB_KIND_SECONDARY, JOB_KIND_SHADOW, is_shadow))) {
+          let th = mesh_leaf_hit(
+            tri, local_o, local_d, min(cur_step.best_t, limit_t), select(JOB_KIND_SECONDARY, JOB_KIND_SHADOW, is_shadow), 0.0, 0.0,
+          );
+          if (th.x > 0.0) {
             cur_step.best_t = th.x;
             cur_step.hit_inside = true;
             cur_step.surf = SURF_MESH;
             cur_step.index = active_inst;
             cur_step.extra = tri_idx;
-            cur_step.n = mesh_shading_normal(inst, tri, th.y, th.z, r_d);
+            cur_step.n = mesh_hit_normal(inst, tri, th, local_o, local_d, r_d);
           }
         }
         bvh_node = node.miss_skip;
