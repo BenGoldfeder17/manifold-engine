@@ -28,8 +28,8 @@ pub use level_manager::{
     ManagedGame, PersistentProgress, builtin_level_playlist_entries,
 };
 pub use npc::{
-    ActiveNpcDialogue, NpcEntity, NpcStepContext, NpcStepOutcome, QuestEntry, QuestStatus, ShotSpec,
-    aim_projectile_at_player,
+    ActiveNpcDialogue, NPC_BLOCKED_EVENT_SECS, NpcEntity, NpcStepContext, NpcStepOutcome, QuestEntry, QuestStatus,
+    ShotSpec, aim_projectile_at_player,
 };
 pub use session_audio::{AudioCommand, AudioEmitterDef, SessionAudio};
 pub use third_person::{OWN_BODY_HIDE_DIST, PlayerView, THIRD_PERSON_AIM_RANGE, ThirdPersonRig, ViewMode};
@@ -59,10 +59,11 @@ use manifold_core::world::{
     NpcSpawnDef, Pose, RuleAction, RuleCondition, StalkerTuning, World,
 };
 use manifold_light::{BakeConfig, bake, rebake_around};
+pub use manifold_physics::BodyId;
 use manifold_physics::PhysicsRayHit;
 use manifold_physics::{
-    BodyId, CharacterMoveCmd, CharacterPhysics, ColliderShape, DEFAULT_EXPLOSION_DAMAGE, DEFAULT_SPLASH_DAMAGE,
-    PhysicsEvent, PhysicsWorld, Projectile, RigidBody, TriggerVolume, step_character_physics_ex,
+    CharacterMoveCmd, CharacterPhysics, ColliderShape, DEFAULT_EXPLOSION_DAMAGE, DEFAULT_SPLASH_DAMAGE, PhysicsEvent,
+    PhysicsWorld, Projectile, RigidBody, TriggerVolume, step_character_physics_ex,
 };
 use manifold_render::{DynamicLightInput, FlashlightState, RenderConfig};
 pub use manifold_ui::{UiAnchor, UiCustomElement, UiInteractPrompt};
@@ -333,6 +334,21 @@ pub enum GameEvent {
         health: f32,
         source: String,
         from: Option<(CellId, [f32; 2])>,
+    },
+    /// NPC `npc_id` walked into physics body `body_id`, a body that stops NPCs
+    /// (`RigidBody::blocks_npcs`, `[actors.physics] blocks_npcs = true`), and was held back by
+    /// it; `actor_id` is the body's actor when it has one, and `cell` / `pos` is where the NPC
+    /// stands. Sent when an NPC is first stopped, at once when it goes from one body straight to
+    /// another, and every [`NPC_BLOCKED_EVENT_SECS`] (0.5 s) while it stays stopped; an NPC that
+    /// only stands next to a body is not stopped. [`NpcEntity::blocked_by`] and
+    /// [`NpcEntity::blocked_secs`] hold the same state every frame. For walls NPCs must break
+    /// through: the game takes the wall's health down from this event.
+    NpcBlocked {
+        npc_id: String,
+        body_id: BodyId,
+        actor_id: Option<String>,
+        cell: CellId,
+        pos: [f32; 2],
     },
 }
 
@@ -1884,6 +1900,7 @@ impl GameSession {
         }
         // Pickups are walked over and collected, not bumped into.
         body.blocks_player = actor.tag.as_deref() != Some("pickup");
+        body.blocks_npcs = def.physics.blocks_npcs == Some(true);
         actor.body_id = Some(self.physics.add_body(body));
         self.actors.push(actor);
     }
@@ -4441,6 +4458,8 @@ impl GameSession {
         // 7b. Step Portal-Aware NPCs (Patrol, Companion Follow, Guard, Wander, Hostile) & compute Nearby Prompt
         let talking_id = self.active_npc_dialogue.as_ref().map(|d| d.npc_id.clone());
         let mut npc_shots = Vec::new();
+        // Looked up once: without a body that stops NPCs they move as they always did.
+        let npc_blockers = self.physics.any_body_blocks_npcs();
         for npc in &mut self.npcs {
             if !npc.alive || (npc.pose.cell as usize) >= world_len {
                 continue;
@@ -4461,6 +4480,7 @@ impl GameSession {
                 dt,
             };
             let out = npc::step_npc_locomotion(npc, &ctx, is_talking, &mut self.rng);
+            npc::settle_against_bodies(npc, &self.world, &self.physics, npc_blockers, dt, &mut events);
             if out.damaged_player > 0.0 {
                 let hurt = players::slot(&mut self.player, &mut self.guests, t.player);
                 damage::apply_hurt(

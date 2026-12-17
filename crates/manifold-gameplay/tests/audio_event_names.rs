@@ -41,6 +41,7 @@ fn every_event() -> Vec<GameEvent> {
         GameEvent::NpcFell { npc_id: s("n") },
         GameEvent::PlayerDown { player: 1 },
         GameEvent::PlayerDamaged { player: 0, amount: 10.0, health: 90.0, source: s("npc:n"), from: None },
+        GameEvent::NpcBlocked { npc_id: s("n"), body_id: 1, actor_id: None, cell: 0, pos: [0.5; 2] },
     ]
 }
 

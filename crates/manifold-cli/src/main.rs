@@ -2572,6 +2572,7 @@ fn format_game_event_tag(ev: &GameEvent) -> String {
         GameEvent::NpcFell { npc_id } => format!("NpcFell:{npc_id}"),
         GameEvent::PlayerDown { player } => format!("PlayerDown:{player}"),
         GameEvent::PlayerDamaged { player, source, .. } => format!("PlayerDamaged:{player}:{source}"),
+        GameEvent::NpcBlocked { npc_id, .. } => format!("NpcBlocked:{npc_id}"),
     }
 }
 

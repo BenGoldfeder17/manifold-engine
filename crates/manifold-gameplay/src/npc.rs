@@ -4,6 +4,7 @@
 //! Non-Euclidean (Möbius / TARDIS / multi-chart) worlds using the exact same `try_move` +
 //! `walk_distances_to` portal locomotion primitives as the player.
 
+use crate::GameEvent;
 use manifold_core::consts::{BODY_H, BODY_R};
 use manifold_core::march::clear_line;
 use manifold_core::motion::{Body, try_move};
@@ -13,7 +14,7 @@ use manifold_core::validate::{can_walk, walk_distances_to};
 use manifold_core::world::{
     DialogueNodeDef, NpcBehavior, NpcDisposition, NpcRole, NpcSpawnDef, NpcTuning, Pose, World,
 };
-use manifold_physics::{BodyId, DEFAULT_EXPLOSION_DAMAGE, Projectile};
+use manifold_physics::{BodyId, DEFAULT_EXPLOSION_DAMAGE, PhysicsWorld, Projectile};
 use manifold_ui::{UiDialogueChoice, UiDialogueView};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -125,6 +126,14 @@ pub struct NpcEntity {
     /// Local multiplayer: the player a non-hostile `FollowPlayer` NPC follows (default 0; a
     /// player who is down or missing falls back to the nearest standing one).
     pub follow_player: usize,
+    /// The physics body that stopped this NPC in the last step: a body with
+    /// `RigidBody::blocks_npcs` it walked into (the one it overlapped most). `None` while nothing
+    /// is in its way. See [`GameEvent::NpcBlocked`].
+    pub blocked_by: Option<BodyId>,
+    /// Seconds the NPC has been pressed against `blocked_by` without a break (0 when free).
+    pub blocked_secs: f32,
+    /// Seconds until [`GameEvent::NpcBlocked`] is sent again while the NPC stays blocked.
+    pub blocked_event_timer: f32,
 }
 
 impl NpcEntity {
@@ -186,6 +195,9 @@ impl NpcEntity {
             detour_side: 1.0,
             tilt: manifold_assets::MeshTilt::NONE,
             follow_player: 0,
+            blocked_by: None,
+            blocked_secs: 0.0,
+            blocked_event_timer: 0.0,
         }
     }
 
@@ -936,6 +948,64 @@ fn move_npc_step(npc: &mut NpcEntity, world: &World, dir: [f32; 2], speed: f32, 
     // Keep the wander heading in the current chart after a portal crossing.
     npc.wander_heading = mv.xf.yaw(npc.wander_heading);
     mv.blocked
+}
+
+/// Seconds between two [`GameEvent::NpcBlocked`] events of an NPC that stays blocked.
+pub const NPC_BLOCKED_EVENT_SECS: f32 = 0.5;
+
+/// After an NPC's step: push it out of the bodies that stop NPCs (`RigidBody::blocks_npcs`),
+/// keep its `blocked_by` / `blocked_secs` and report [`GameEvent::NpcBlocked`]. `any_blockers` is
+/// whether any body stops NPCs at all (`PhysicsWorld::any_body_blocks_npcs`); without one nothing
+/// is looked at and the NPC moves exactly as it always did.
+pub(crate) fn settle_against_bodies(
+    npc: &mut NpcEntity,
+    world: &World,
+    physics: &PhysicsWorld,
+    any_blockers: bool,
+    dt: f32,
+    events: &mut Vec<GameEvent>,
+) {
+    npc.blocked_event_timer = (npc.blocked_event_timer - dt).max(0.0);
+    let blocker = if any_blockers && npc.alive && (npc.pose.cell as usize) < world.len() {
+        let walk = Body { radius: BODY_R * 0.85, height: BODY_H };
+        let feet = npc.feet_z(world);
+        let sep = physics.separate_npc_from_bodies(
+            world,
+            npc.pose,
+            feet,
+            npc.hitbox_radius,
+            npc.hitbox_height,
+            walk,
+            npc.body_id,
+        );
+        npc.pose = sep.pose;
+        npc.wander_heading = sep.xf.yaw(npc.wander_heading);
+        sep.blocked_by
+    } else {
+        None
+    };
+    let Some(body_id) = blocker else {
+        npc.blocked_by = None;
+        npc.blocked_secs = 0.0;
+        return;
+    };
+    let switched = npc.blocked_by.is_some_and(|prev| prev != body_id);
+    npc.blocked_secs = if npc.blocked_by == Some(body_id) { npc.blocked_secs + dt } else { 0.0 };
+    npc.blocked_by = Some(body_id);
+    if matches!(npc.behavior, NpcBehavior::Wander | NpcBehavior::Critter) {
+        // As when it bumps into a wall: turn around on the next re-roll.
+        npc.wander_heading = npc.pose.yaw + PI;
+    }
+    if switched || npc.blocked_event_timer <= 0.0 {
+        npc.blocked_event_timer = NPC_BLOCKED_EVENT_SECS;
+        events.push(GameEvent::NpcBlocked {
+            npc_id: npc.id.clone(),
+            body_id,
+            actor_id: physics.body(body_id).and_then(|b| b.actor_id.clone()),
+            cell: npc.pose.cell,
+            pos: [npc.pose.x, npc.pose.y],
+        });
+    }
 }
 
 fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {

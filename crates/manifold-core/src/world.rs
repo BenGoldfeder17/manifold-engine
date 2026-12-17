@@ -706,6 +706,12 @@ pub struct ActorPhysicsDef {
     /// static hitbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pushable: Option<bool>,
+    /// Whether NPCs are stopped by the body (`[actors.physics] blocks_npcs = true`): a wall, a
+    /// barricade, a gate. `None` or `Some(false)` = NPCs walk through it, as they do through
+    /// every body by default. An NPC stopped by it is reported with `GameEvent::NpcBlocked`.
+    /// Stalker actors are not stopped by bodies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks_npcs: Option<bool>,
 }
 
 /// Declarative actor placement stored in level metadata / blueprints for gameplay instantiation.

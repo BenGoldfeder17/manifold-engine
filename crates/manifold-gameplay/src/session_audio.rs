@@ -212,6 +212,7 @@ pub fn game_event_sound_name(ev: &GameEvent) -> Option<(&'static str, Option<Str
         GameEvent::NpcFell { npc_id } => ("npc_fell", Some(npc_id.clone())),
         GameEvent::PlayerDown { player } => ("player_down", Some(player.to_string())),
         GameEvent::PlayerDamaged { source, .. } => ("player_damaged", Some(source.clone())),
+        GameEvent::NpcBlocked { npc_id, .. } => ("npc_blocked", Some(npc_id.clone())),
         GameEvent::JumpPadLaunched { field_id } => ("jump_pad_launched", Some(field_id.clone())),
         GameEvent::PlayerWaterEntered => ("player_water_entered", None),
         GameEvent::ConstraintBroken { name } => ("constraint_broken", Some(name.clone())),

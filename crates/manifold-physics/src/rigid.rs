@@ -142,7 +142,7 @@ fn player_body_reach(shape: &ColliderShape, radius: f32) -> f32 {
 /// `|dx| + |dy| <= reach * sqrt(2)` away, which is at most `min(2 * ceil(reach), floor(reach *
 /// sqrt(2)) + 2)` cell steps; capped at [`MAX_PLAYER_BODY_STEPS`]. NaN sizes never touch (the
 /// contact tests fail) and keep two steps; infinite ones hit the cap.
-fn player_body_steps(shape: &ColliderShape, radius: f32) -> u32 {
+pub(crate) fn player_body_steps(shape: &ColliderShape, radius: f32) -> u32 {
     let reach = player_body_reach(shape, radius);
     if reach.is_nan() || reach <= 1.0 {
         return 2;
@@ -219,6 +219,11 @@ pub struct RigidBody {
     /// (see [`PhysicsWorld::separate_player_from_bodies`]). Pickups clear it.
     #[serde(default = "default_true")]
     pub blocks_player: bool,
+    /// When `true`, NPCs cannot walk through this body
+    /// (see [`PhysicsWorld::separate_npc_from_bodies`]). Default `false`: NPCs move against cell
+    /// geometry only, as they always did. Set it on walls and barricades NPCs must stop at.
+    #[serde(default)]
+    pub blocks_npcs: bool,
 }
 
 fn default_true() -> bool {
@@ -276,6 +281,7 @@ impl RigidBody {
             lifetime: None,
             in_water: false,
             blocks_player: true,
+            blocks_npcs: false,
         }
     }
 
@@ -305,6 +311,7 @@ impl RigidBody {
             lifetime: None,
             in_water: false,
             blocks_player: true,
+            blocks_npcs: false,
         }
     }
 
@@ -335,6 +342,7 @@ impl RigidBody {
             lifetime: Some(lifetime.max(0.5)),
             in_water: false,
             blocks_player: true,
+            blocks_npcs: false,
         }
     }
 

@@ -55,6 +55,7 @@ pub const GAME_EVENT_SOUND_NAMES: &[&str] = &[
     "npc_fell",
     "player_down",
     "player_damaged",
+    "npc_blocked",
 ];
 
 /// Names of the engine's synthesized sound cues ([`SoundKind`]) other than footsteps.

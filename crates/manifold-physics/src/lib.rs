@@ -19,6 +19,7 @@ pub mod character;
 pub mod constraints;
 pub mod fields;
 pub mod materials;
+pub mod npc_bodies;
 pub mod rigid;
 
 pub use character::{
@@ -28,6 +29,7 @@ pub use character::{
 pub use constraints::{ConstraintId, PhysicsConstraint, solve_constraints};
 pub use fields::{FieldSample, ForceField, sample_fields_at};
 pub use materials::{PhysicsMaterial, surface_physics};
+pub use npc_bodies::NpcSeparation;
 pub use rigid::DEFAULT_SPLASH_DAMAGE;
 pub use rigid::{
     BodyId, ColliderShape, DEFAULT_EXPLOSION_DAMAGE, ExplosionHit, MAX_PLAYER_BODY_REACH, MAX_PLAYER_BODY_STEPS,
