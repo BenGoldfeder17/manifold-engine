@@ -190,6 +190,7 @@ impl crate::Renderer {
             self.mesh_materials.memory_entries(),
             self.environment.memory_entries(),
             self.probes.memory_entries(),
+            self.fog_shafts.memory_entries(),
             self.light_profiles.memory_entries(),
             self.cell_runs.memory_entries(),
             self.denoise.memory_entries(),

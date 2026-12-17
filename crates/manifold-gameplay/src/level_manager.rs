@@ -647,6 +647,7 @@ impl LevelManager {
             self.sync_progress_from_session();
         }
         let mut session = GameSession::new(world, self.assets.clone(), profile);
+        session.carry_render_state(&self.session);
         carry_local_players(&self.session, &mut session);
         session.hud.level = (idx + 1) as u32;
         session.has_level_manager = true;
@@ -663,6 +664,7 @@ impl LevelManager {
         );
 
         self.current_index = idx;
+        session.inherit_sound_registrations(&self.session);
         self.session = session;
         self.respawn_timer = None;
         self.progress.current_level_id = desc.id.clone();
@@ -720,6 +722,7 @@ impl LevelManager {
         let desc = self.current_level().clone();
         let (world, profile) = desc.source.compile()?;
         let mut session = GameSession::new(world, self.assets.clone(), profile);
+        session.carry_render_state(&self.session);
         session.hud.level = (self.current_index + 1) as u32;
         session.has_level_manager = true;
         session.seed_progress(&self.progress.collected_items, &self.progress.completed_quests);
@@ -738,6 +741,7 @@ impl LevelManager {
         carry_local_players(&self.session, &mut session);
         session.messages = self.messages.clone();
         session.builtin_message("level_reloaded", &[("level", &desc.id)], 2.5);
+        session.inherit_sound_registrations(&self.session);
         self.session = session;
         self.respawn_timer = None;
         self.world_generation = self.world_generation.wrapping_add(1);
@@ -810,9 +814,11 @@ impl LevelManager {
             let desc = self.current_level().clone();
             let (world, profile) = desc.source.compile()?;
             let mut session = GameSession::new(world, self.assets.clone(), profile);
+            session.carry_render_state(&self.session);
             carry_local_players(&self.session, &mut session);
             session.hud.level = (self.current_index + 1) as u32;
             session.has_level_manager = true;
+            session.inherit_sound_registrations(&self.session);
             self.session = session;
         }
         self.respawn_timer = None;
@@ -953,7 +959,13 @@ impl LevelManager {
             let _ = self.load_level(&target_id);
         } else if reached_exit && self.auto_advance_on_exit {
             let _ = self.load_next_level();
-        } else if player_caught && self.auto_respawn_on_caught && self.respawn_timer.is_none() {
+        } else if player_caught
+            && self.auto_respawn_on_caught
+            && self.respawn_timer.is_none()
+            // With `GameSession::death_ends_game` off the session keeps playing and the game
+            // runs its own death flow: no automatic checkpoint restore behind its back.
+            && self.session.death_ends_game
+        {
             // Leave the Game Over screen up for a moment before respawning.
             self.respawn_timer = Some(self.respawn_delay_secs.max(0.0));
         } else if let Some(t) = self.respawn_timer.as_mut() {

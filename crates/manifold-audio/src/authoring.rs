@@ -7,6 +7,10 @@ use crate::score::{SyncPoint, TimelineFile};
 use crate::{AudioCenter, MixTarget};
 use std::fmt::Write as _;
 
+/// Luminaire hum gain of a timeline with `hum = true` rendered on a center whose own
+/// `ambient_hum_gain` is 0.
+pub const TIMELINE_HUM_GAIN: f32 = 0.04;
+
 /// Problems found by [`AudioCenter::validate_content`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AudioValidation {
@@ -299,12 +303,14 @@ impl AudioCenter {
         o
     }
 
-    /// Check the loaded audio content: load errors, clips the score and palette use that have
+    /// Check the loaded audio content: load errors, files that loaded with skipped packets (as
+    /// warnings), clips the score and palette use that have
     /// no decoded audio, stems of one state with different lengths, tempo data, beat / bar
     /// sync from states without tempo, and a game score in which nothing plays the level track.
     pub fn validate_content(&self) -> AudioValidation {
         let mut v = AudioValidation::default();
         v.errors.extend(self.load_errors.iter().cloned());
+        v.warnings.extend(self.load_warnings.iter().map(|w| format!("audio file loaded with a work-around: {w}")));
         let d = &self.director;
         let s = &d.score;
         let needs_pcm = |slug: &str, ctx: &str, v: &mut AudioValidation| {
@@ -320,8 +326,8 @@ impl AudioCenter {
             for l in &st.layers {
                 if let ClipRef::Slug(slug) = &l.clip {
                     needs_pcm(slug, &ctx, &mut v);
-                    if let Some(c) = self.clip(slug) {
-                        lens.push((slug.clone(), c.duration_secs_f64(), c.sample_rate));
+                    if let Some(c) = self.stored_clip(slug) {
+                        lens.push((slug.clone(), c.duration_secs_f64(), c.sample_rate()));
                     }
                 }
             }
@@ -401,16 +407,30 @@ impl AudioCenter {
     /// frame `round(at * sample_rate)` in time order (cues at the same time in file order).
     /// Unknown names are errors. Render the center fresh from the same assets at
     /// `timeline.sample_rate` for reproducible results.
+    ///
+    /// The synthesized luminaire hum is left out unless the timeline says `hum = true`; it then
+    /// plays at this center's `ambient_hum_gain`, or at [`TIMELINE_HUM_GAIN`] when that is 0 (as
+    /// in a fresh center). Either way `ambient_hum_gain` is the caller's value again when this
+    /// returns, also on an error. What the cues start (music, ambience, voices) stays on the center.
     pub fn render_timeline(&mut self, tl: &TimelineFile) -> Result<TimelineRender, String> {
+        let hum = self.ambient_hum_gain;
+        self.ambient_hum_gain = match (tl.hum, hum > 0.0) {
+            (false, _) => 0.0,
+            (true, true) => hum,
+            (true, false) => TIMELINE_HUM_GAIN,
+        };
+        let render = self.render_timeline_cues(tl);
+        self.ambient_hum_gain = hum;
+        render
+    }
+
+    fn render_timeline_cues(&mut self, tl: &TimelineFile) -> Result<TimelineRender, String> {
         let sr = self.sample_rate;
         if (sr as u32) != tl.sample_rate {
             return Err(format!(
                 "timeline sample_rate {} differs from this Audio Center's {} (load the center at the timeline's rate)",
                 tl.sample_rate, sr as u32
             ));
-        }
-        if !tl.hum {
-            self.ambient_hum_gain = 0.0;
         }
         if let Some(a) = &tl.ambience
             && !self.set_ambience(a, 0.0)

@@ -697,6 +697,13 @@ pub struct RefCellWorldUv {
     pub world_uv_scale: f32,
     /// Periodic macro-noise variation strength (`0.0` = off; `[0, 1]`).
     pub macro_strength: f32,
+    /// Warm / cool macro colour variation (`0.0` = off; `[0, 1]`, as uploaded: 8 bits).
+    pub macro_hue: f32,
+    /// Stochastic tiling strength (`0.0` = off; `[0, 1]`). Image drift (`scroll`) has no twin:
+    /// the reference renders every slot at time 0.
+    pub anti_tiling: f32,
+    /// Blend three projections on steep floors and ceilings (`SurfaceLayout::triplanar`).
+    pub triplanar: bool,
 }
 
 impl RefCellWorldUv {
@@ -706,6 +713,12 @@ impl RefCellWorldUv {
         }
         if !self.macro_strength.is_finite() || !(0.0..=1.0).contains(&self.macro_strength) {
             return Err(format!("{label}.macro_strength must be finite in [0, 1], got {}", self.macro_strength));
+        }
+        if !self.macro_hue.is_finite() || !(0.0..=1.0).contains(&self.macro_hue) {
+            return Err(format!("{label}.macro_hue must be finite in [0, 1], got {}", self.macro_hue));
+        }
+        if !self.anti_tiling.is_finite() || !(0.0..=1.0).contains(&self.anti_tiling) {
+            return Err(format!("{label}.anti_tiling must be finite in [0, 1], got {}", self.anti_tiling));
         }
         Ok(())
     }

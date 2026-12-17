@@ -499,7 +499,7 @@ pub fn build_rock(p: &RockParams) -> Result<Rock, String> {
         let c = (h_det / cavity_denom).clamp(-1.0, 1.0);
         let ao = (0.6 + 0.4 * smoothstep(-0.6, 0.6, c)).clamp(0.0, 1.0);
 
-        // Linear albedo: granite base + fine speckle + upward-facing lichen patches + cavity darkening.
+        // Linear albedo: granite base + fine speckle + upward-facing lichen patches.
         let tone_n = value_noise3([d[0] * 3.0, d[1] * 3.0, d[2] * 3.0], p.seed ^ 0xA1);
         let mut alb = [
             0.42 + (0.22 - 0.42) * tone_n,
@@ -520,11 +520,11 @@ pub fn build_rock(p: &RockParams) -> Result<Rock, String> {
                 alb[k] = alb[k] + (lich[k] - alb[k]) * w;
             }
         }
-        let ao_mul = 0.75 + 0.25 * ao;
+        // Cavity occlusion goes into ORM.r only (the renderer applies it once), not the albedo.
         out[0] = [
-            (linear_to_srgb(alb[0] * ao_mul) * 255.0).round() as u8,
-            (linear_to_srgb(alb[1] * ao_mul) * 255.0).round() as u8,
-            (linear_to_srgb(alb[2] * ao_mul) * 255.0).round() as u8,
+            (linear_to_srgb(alb[0]) * 255.0).round() as u8,
+            (linear_to_srgb(alb[1]) * 255.0).round() as u8,
+            (linear_to_srgb(alb[2]) * 255.0).round() as u8,
             255,
         ];
 

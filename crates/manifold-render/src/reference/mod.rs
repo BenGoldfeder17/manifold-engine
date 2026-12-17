@@ -27,6 +27,7 @@ pub use capture::{
     capture_sky_gpu, equirect_from_faces, mask_sun,
 };
 pub use gpu::{GpuCompareConfig, GpuLinear, pre_exposure, render_gpu_linear, render_gpu_linear_with};
+pub use integrator::{override_macro_tint, override_slot_tiles};
 pub use metrics::{
     CompareInput, CompareReport, RegionReport, box3, build_valid_mask, compare, hf_energy, mare_box3, mare_rgb_box3,
     region_mean_luminance, ssim_tonemapped,

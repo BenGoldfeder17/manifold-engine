@@ -8,10 +8,11 @@ license-file.workspace = true
 [dependencies]
 manifold-core = { workspace = true }
 manifold-audio = { workspace = true }
-bytemuck = { workspace = true }
+bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
 gltf = { workspace = true, features = ["KHR_materials_emissive_strength", "KHR_texture_transform", "extensions"] }
 image = { workspace = true }
 png = { workspace = true }
+rayon-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }

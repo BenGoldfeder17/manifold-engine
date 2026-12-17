@@ -16,17 +16,19 @@ pub const CACHE_KEEP_BUILDS: u64 = 8;
 /// triangles, fitting inside `wgpu::Limits::default()`'s 128 MiB storage binding).
 pub const DEFAULT_MESH_POOL_BUDGET_TRIS: usize = 1 << 20;
 
-/// Builds after which a skinned mesh's cached BVH topology is rebuilt from the current pose.
+/// Builds after which an animated mesh's cached BVH topology is rebuilt from the current pose.
 pub const TOPOLOGY_MAX_AGE_BUILDS: u64 = 30;
 
-/// Below this many triangles across a frame's distinct animated poses, posing stays on the calling
-/// thread.
+/// Below this many triangles across the animated poses a build has to evaluate, posing stays on
+/// the calling thread.
 pub const POSE_PARALLEL_MIN_TRIS: usize = 16_384;
 
-/// Maximum number of worker threads one frame build spawns for posing animated meshes.
+/// Maximum number of threads one frame build uses for posing animated meshes (the calling thread
+/// and workers of the persistent posing pool, which has one fewer than this; see
+/// [`crate::POSE_MIN_TRIS_PER_THREAD`] for automatic mode).
 pub const MAX_POSE_THREADS: usize = 8;
 
-/// A skinned `(mesh, clip)`'s current BVH topology used for refits across frames.
+/// An animated `(mesh, clip)`'s current BVH topology used for refits across frames.
 pub(crate) struct PoseTopology {
     pub(crate) bvh: BuiltBvh,
     pub(crate) built_at: u64,
@@ -53,16 +55,47 @@ pub struct FrameBuildStats {
     pub instances_rebuilt: usize,
     /// Unused pool entries dropped during a budget compaction in this build.
     pub pool_evictions: usize,
-    /// Distinct animated/tail poses evaluated by this build.
+    /// Distinct animated/tail poses in this frame: the ones this build evaluated and the ones it
+    /// reused (`poses_reused`).
     pub poses: usize,
-    /// Skinned poses whose BVH was refit from a cached topology (or rest BVH).
+    /// Animated poses (skinned or node-animated) whose BVH was refit from a cached topology (or
+    /// the rest BVH).
     pub poses_refit: usize,
-    /// Skinned poses rebuilt with the SAH (new topology, periodic refresh, or area doubling).
+    /// Animated poses rebuilt with the SAH (new topology, periodic refresh, or area doubling).
     pub poses_rebuilt: usize,
-    /// Rigid node-animated (or pool-refused static) poses built for this frame.
+    /// Meshes without animation that the static pool refused, appended from their rest BVH.
     pub poses_rigid: usize,
     /// Number of threads used for posing in this build (`1` when run inline on the calling thread).
     pub pose_threads: usize,
+    /// Distinct poses of this frame that an earlier build had already posed and that were taken
+    /// from the pose cache (counted in `poses`, in none of `poses_refit` / `poses_rebuilt` /
+    /// `poses_rigid`).
+    pub poses_reused: usize,
+}
+
+/// Wall time of the last [`crate::AssetRegistry::build_gpu_frame_with_clips`] call, in
+/// nanoseconds, measured on the calling thread. The three phases add up to at most `total_ns`
+/// (the rest is expanding mesh groups and shadow proxies, and waiting for the frame lock). Read
+/// it with [`crate::AssetRegistry::frame_build_timings`]; the counts are in [`FrameBuildStats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FrameBuildTimings {
+    /// The whole call.
+    pub total_ns: u64,
+    /// Static-mesh pool pass: appends, compactions and budget evictions.
+    pub pool_ns: u64,
+    /// Posing animated and skinned meshes (worker threads included, as wall time) and appending
+    /// their BVHs to the frame's tail.
+    pub pose_ns: u64,
+    /// Placement pass: unfolding instances or reusing them from the cache, and emissive lights.
+    pub instances_ns: u64,
+}
+
+impl FrameBuildTimings {
+    /// `total_ns` in milliseconds.
+    pub fn total_ms(&self) -> f64 {
+        self.total_ns as f64 / 1.0e6
+    }
 }
 
 /// Every input of one `place_bvh_instance_in_world_tilted` call, stored as exact bit patterns.
@@ -209,18 +242,27 @@ pub(crate) struct FrameState {
     pub(crate) builds: u64,
     /// Build number in which each pool entry (by registry mesh index) was last used.
     pub(crate) pool_last_used: Vec<u64>,
+    /// Layout flags of each pool entry's nodes (by registry mesh index; `INST_FLAG_ORDERED_BVH`
+    /// and `INST_FLAG_CLIPPED_BVH`), stamped on its instances. Valid while the entry is live.
+    pub(crate) pool_layout: Vec<u32>,
     pub(crate) stats: FrameBuildStats,
+    pub(crate) timings: FrameBuildTimings,
     pub(crate) instance_cache: InstanceCache,
     pub(crate) pool_budget_tris: usize,
     pub(crate) warned_pool_budget: bool,
-    /// Per `(mesh_idx, pose_clip_key)` cached SAH topology for skinned refits.
+    /// Per `(mesh_idx, pose_clip_key)` cached SAH topology for refits of animated meshes.
     pub(crate) topologies: HashMap<(usize, u32), PoseTopology>,
+    /// Posed BVHs of the last builds and spare posing buffers.
+    pub(crate) pose_cache: crate::pose_pool::PoseCache,
+    /// Emptied frames handed back by `AssetRegistry::recycle_gpu_frame`, whose allocations the
+    /// next builds use.
+    pub(crate) spare_frames: Vec<crate::bvh::MeshGpuFrame>,
     /// Configured worker thread count for posing (`0` = automatic, up to [`MAX_POSE_THREADS`]).
     pub(crate) pose_threads: usize,
     /// Material-table revision for which `emissive_cache` was populated.
     pub(crate) emissive_cache_rev: u64,
     /// Cached local-space emissive area-light fits for static meshes (indexed by registry mesh id).
-    pub(crate) emissive_cache: HashMap<usize, Vec<crate::bvh::EmissiveMeshLocal>>,
+    pub(crate) emissive_cache: HashMap<usize, crate::bvh::EmissiveFit>,
     /// Texture revisions `(std, large, huge)` for which `tex_mean_cache` was populated.
     pub(crate) tex_mean_cache_rev: (u64, u64, u64),
     /// Cached mean linear RGB per absolute mesh texture layer word.
@@ -233,11 +275,15 @@ impl Default for FrameState {
             pool: Arc::new(MeshPool::new()),
             builds: 0,
             pool_last_used: Vec::new(),
+            pool_layout: Vec::new(),
             stats: FrameBuildStats::default(),
+            timings: FrameBuildTimings::default(),
             instance_cache: InstanceCache::default(),
             pool_budget_tris: DEFAULT_MESH_POOL_BUDGET_TRIS,
             warned_pool_budget: false,
             topologies: HashMap::new(),
+            pose_cache: crate::pose_pool::PoseCache::default(),
+            spare_frames: Vec::new(),
             pose_threads: 0,
             emissive_cache_rev: u64::MAX,
             emissive_cache: HashMap::new(),

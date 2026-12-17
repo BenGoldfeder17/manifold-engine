@@ -659,9 +659,10 @@ fn skipped_cases_keep_zero() {
     let _ = reg.add_texture_layer(tex_256.clone()).unwrap();
     reg.add_mesh(shared_mesh, false).unwrap();
     let reg_shared = reg.mesh("shared_card").unwrap();
+    // Once registered, the registry holds the shared layer's pixels: the words are filled (#148).
     assert!(
-        reg_shared.rest_bvh.tris.iter().all(|t| t.uv2[2].to_bits() == 0),
-        "registered shared-layer mesh must keep word 0"
+        reg_shared.rest_bvh.tris.iter().all(|t| t.uv2[2].to_bits() != 0),
+        "registered shared-layer mesh must get micro-map words"
     );
 
     // 3. Opaque mesh (cutoff 0).

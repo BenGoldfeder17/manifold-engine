@@ -457,6 +457,7 @@ fn high_angle_negative_sign_packed_tangents_decode_cleanly_on_gpu() {
         name: "m".into(),
         normal_layer: 0,
         roughness: 0.8,
+        metallic: 1.0,
         ..MeshMaterial::default()
     }]);
 

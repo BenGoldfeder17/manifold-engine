@@ -3,8 +3,10 @@
 //! Pixel-accurate mathematical twin of the GPU WGSL tracer (`manifold-render`). Used for AI
 //! line-of-sight across portals, interactive raycast picking, and `manifold agree` parity verification.
 
-use crate::consts::{EPS, flag, mat};
-use crate::solid::{SlabPart, Tag, cell_boxes, open_boundary_edge, open_boundary_slab, ray_box, ray_solid_at};
+use crate::consts::{EPS, TWIST_RISER_MAX, flag, mat};
+use crate::solid::{
+    SlabPart, Tag, cell_boxes, entry_floor_continues, open_boundary_edge, open_boundary_slab, ray_box, ray_solid_at,
+};
 use crate::topo::{EDGE_N, exit_edge, xf_of};
 use crate::world::{Cell, CellId, World};
 
@@ -55,9 +57,52 @@ pub fn is_open_sky_cell(cell: &Cell) -> bool {
     cell.ceil_mat == mat::SKY || (cell.flags & flag::OPEN_BOUNDARY) != 0
 }
 
+/// What a ray hits when it enters `cell` through its edge `e2` at a point `gap > EPS` cells below
+/// the cell's floor plane: `(surface, normal, index)`. Normally the riser on the entry plane
+/// (`Surf::Riser`, the edge's outward normal, `e2`). Where the floor continues across the edge
+/// ([`entry_floor_continues`]) and the gap is at most [`TWIST_RISER_MAX`] it is the wedge between
+/// two twisted terrain planes, which is drawn as the entered cell's floor (`Surf::Floor`, the floor
+/// normal, 255) so that natural slopes show no riser slivers. Every tracer (this one, the G-buffer
+/// twin, the reference tracer and `march.wgsl`) uses the same rule.
+pub fn entry_below_floor(world: &World, cell: CellId, e2: u8, gap: f32) -> (Surf, [f32; 3], u8) {
+    if gap <= TWIST_RISER_MAX && entry_floor_continues(world, cell, e2) {
+        let f = &world.cell(cell).floor;
+        (Surf::Floor, plane_normal(f.gx, f.gy, 1.0), 255)
+    } else {
+        (Surf::Riser, [EDGE_N[e2 as usize][0], EDGE_N[e2 as usize][1], 0.0], e2)
+    }
+}
+
+/// The point secondary rays (sun and light shadow rays, reflections, bounce light) leave from for
+/// a hit on `surf` at `pos` in `cell`'s chart, before the usual offset along the normal. A
+/// [`Surf::Floor`] hit on a twist wedge ([`entry_below_floor`]) lies on the entry edge, up to
+/// [`TWIST_RISER_MAX`] below the cell's floor plane; a ray started there and heading into the cell
+/// can leave it still under the floor and stop on the next wedge or riser, so the floor would
+/// shadow itself in specks along the wedges under a low sun. Such a hit is lifted onto the floor
+/// plane it is drawn as. Every other hit, a floor hit on its plane included, is returned unchanged.
+/// The GPU light passes do the same (`wedge_ray_base` in `march.wgsl`), as does the reference
+/// path tracer.
+pub fn secondary_ray_base(cell: &Cell, surf: Surf, pos: [f32; 3]) -> [f32; 3] {
+    if surf != Surf::Floor {
+        return pos;
+    }
+    [pos[0], pos[1], pos[2].max(cell.floor.at(pos[0], pos[1]))]
+}
+
 /// Trace a unit-length ray `(o, d)` starting in `cell` for up to `t_max` distance and `max_steps` portals.
 pub fn march(world: &World, cell: CellId, o: [f32; 3], d: [f32; 3], t_max: f32, max_steps: u32) -> Hit {
-    march_impl(world, cell, o, d, t_max, max_steps, false)
+    march_impl(world, cell, o, d, t_max, max_steps, RunOut::Plain)
+}
+
+/// Stylised-mode primary ray tracer (the twin of the stylised G-buffer pass): identical to
+/// [`march`] except for one run-out case. A rising or level ray (`d[2] >= 0.0`) that runs out of
+/// range (`t_max`) or portal steps (`max_steps`) inside an open-sky cell ([`is_open_sky_cell`])
+/// is [`Surf::Sky`] at the current cell, the ray's position there and the distance walked, as in
+/// [`march_physical`]: the sky over a world wider than the view range is sky, not a miss painted
+/// in the fog colour. Every other run-out is exactly [`march`]'s [`Surf::Miss`]. Sight lines and
+/// ray casts keep using [`march`].
+pub fn march_primary(world: &World, cell: CellId, o: [f32; 3], d: [f32; 3], t_max: f32, max_steps: u32) -> Hit {
+    march_impl(world, cell, o, d, t_max, max_steps, RunOut::StylisedPrimary)
 }
 
 /// Physical-mode primary ray tracer: identical to [`march`] except when a ray runs out of range
@@ -66,7 +111,18 @@ pub fn march(world: &World, cell: CellId, o: [f32; 3], d: [f32; 3], t_max: f32, 
 /// and distance `t_total`; every other run-out classifies as [`Surf::Miss`] (far field) at the
 /// current cell and distance `t_max`.
 pub fn march_physical(world: &World, cell: CellId, o: [f32; 3], d: [f32; 3], t_max: f32, max_steps: u32) -> Hit {
-    march_impl(world, cell, o, d, t_max, max_steps, true)
+    march_impl(world, cell, o, d, t_max, max_steps, RunOut::Physical)
+}
+
+/// What a ray that runs out of range or portal steps becomes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunOut {
+    /// Always a miss ([`march`]).
+    Plain,
+    /// Sky when rising under open sky, else [`march`]'s miss ([`march_primary`]).
+    StylisedPrimary,
+    /// Sky when rising under open sky, else a far-field miss at `t_max` ([`march_physical`]).
+    Physical,
 }
 
 fn march_impl(
@@ -76,8 +132,9 @@ fn march_impl(
     d: [f32; 3],
     t_max: f32,
     max_steps: u32,
-    physical: bool,
+    run_out: RunOut,
 ) -> Hit {
+    let physical = run_out == RunOut::Physical;
     let (mut cell, mut o, mut d) = (cell, o, d);
     let mut t_total = 0.0f32;
     let mut mirrored = false;
@@ -144,14 +201,15 @@ fn march_impl(
 
         let c_den = d[2] - c.ceil.gx * d[0] - c.ceil.gy * d[1];
         if c_den > 0.0 {
-            let dz_c = c.ceil.at(o[0], o[1]) - o[2];
-            if c.ceil_mat != mat::SKY || dz_c >= 0.0 {
-                let t = (dz_c / c_den).max(0.0);
-                if t < best_t {
-                    best_t = t;
-                    let ceil_surf = if c.ceil_mat == mat::SKY { Surf::Sky } else { Surf::Ceil };
-                    best = Some((ceil_surf, plane_normal(c.ceil.gx, c.ceil.gy, -1.0), 255, SlabPart::Whole));
-                }
+            // A ray at or above the ceiling plane and rising relative to it hits at t = 0: an
+            // ordinary ceiling, or the sky of a sky lid (a rising ray that enters a sky-ceiling
+            // cell above its lid becomes sky right there; a level or falling one has `c_den <= 0`
+            // and is never stopped).
+            let t = ((c.ceil.at(o[0], o[1]) - o[2]) / c_den).max(0.0);
+            if t < best_t {
+                best_t = t;
+                let ceil_surf = if c.ceil_mat == mat::SKY { Surf::Sky } else { Surf::Ceil };
+                best = Some((ceil_surf, plane_normal(c.ceil.gx, c.ceil.gy, -1.0), 255, SlabPart::Whole));
             }
         }
 
@@ -174,7 +232,7 @@ fn march_impl(
 
         if let Some((surf, n, index, part)) = best {
             if t_total + best_t > t_max {
-                if physical {
+                if physical || (run_out == RunOut::StylisedPrimary && d[2] >= 0.0 && is_open_sky_cell(c)) {
                     return phys_runout(c, cell, o, d, t_total, steps, mirrored);
                 }
                 return mk_hit(Surf::Miss, cell, o, [0.0; 3], d, t_max, steps, 255, SlabPart::Whole, mirrored);
@@ -184,7 +242,7 @@ fn march_impl(
         }
 
         if !t_exit.is_finite() || t_total + t_exit > t_max || steps >= max_steps {
-            if physical {
+            if physical || (run_out == RunOut::StylisedPrimary && d[2] >= 0.0 && is_open_sky_cell(c)) {
                 return phys_runout(c, cell, o, d, t_total, steps, mirrored);
             }
             let clamped = t_max.min(t_total + if t_exit.is_finite() { t_exit } else { 0.0 });
@@ -223,8 +281,10 @@ fn march_impl(
 
         let nc = world.cell(cell);
         let back = [EDGE_N[e2 as usize][0], EDGE_N[e2 as usize][1], 0.0];
-        if o[2] < nc.floor.at(o[0], o[1]) - EPS {
-            return mk_hit(Surf::Riser, cell, o, back, d, t_total, steps, e2, SlabPart::Whole, mirrored);
+        let gap = nc.floor.at(o[0], o[1]) - o[2];
+        if gap > EPS {
+            let (surf, n, index) = entry_below_floor(world, cell, e2, gap);
+            return mk_hit(surf, cell, o, n, d, t_total, steps, index, SlabPart::Whole, mirrored);
         }
         if nc.ceil_mat != mat::SKY && o[2] > nc.ceil.at(o[0], o[1]) + EPS {
             return mk_hit(Surf::Soffit, cell, o, back, d, t_total, steps, e2, SlabPart::Whole, mirrored);
@@ -278,8 +338,6 @@ pub fn in_cell(p: [f32; 2]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builder::WorldBuilder;
-    use crate::world::{EdgeKind, LevelMeta, Plane};
 
     #[test]
     fn plane_normal_large_slope_stays_unit_length() {
@@ -296,25 +354,5 @@ mod tests {
         assert!(!in_cell([f32::NAN, 0.5]));
         assert!(!in_cell([0.5, f32::NAN]));
         assert!(!in_cell([f32::INFINITY, 0.5]));
-    }
-
-    #[test]
-    fn open_sky_ray_above_ceiling_does_not_hit_sky_at_zero() {
-        let mut b = WorldBuilder::new();
-        let c0 = b.add_cell();
-        let c1 = b.add_cell();
-        b.cell_mut(c0).ceil_mat = mat::SKY;
-        b.cell_mut(c0).ceil = Plane::flat(1.4);
-        b.cell_mut(c1).ceil_mat = mat::CEIL_TILE;
-        b.cell_mut(c1).ceil = Plane::flat(3.0);
-        b.link(c0, 0, c1, 2, EdgeKind::Open);
-        let world = b.finish(LevelMeta::default());
-
-        let l = (10.0_f32 * 10.0 + 1.0).sqrt();
-        let d = [10.0 / l, 0.0, 1.0 / l];
-        let hit = march(&world, c0, [0.5, 0.5, 2.0], d, 10.0, 16);
-        assert!(hit.t > 0.5, "ray above open sky ceiling should not hit at t=0: {hit:?}");
-        assert_eq!(hit.surf, Surf::Wall);
-        assert_eq!(hit.cell, c1);
     }
 }

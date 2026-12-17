@@ -187,6 +187,14 @@ impl Plane {
     pub fn at(&self, x: f32, y: f32) -> f32 {
         self.z + self.gx * (x - 0.5) + self.gy * (y - 0.5)
     }
+
+    /// The plane fitted to four corner heights of a cell (south-west `(0, 0)`, south-east `(1, 0)`,
+    /// north-west `(0, 1)`, north-east `(1, 1)`): the mean height at the centre with the mean
+    /// slopes. Exact where the corners lie in a plane; for a twisted quad the four edge midpoints
+    /// are still exact.
+    pub fn from_corners(sw: f32, se: f32, nw: f32, ne: f32) -> Self {
+        Self::sloped((sw + se + nw + ne) * 0.25, ((se - sw) + (ne - nw)) * 0.5, ((nw - sw) + (ne - se)) * 0.5)
+    }
 }
 
 /// Emissive ceiling area-light state of a cell.
@@ -231,10 +239,24 @@ pub struct Cell {
     /// only: physics and footsteps use `floor_mat`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor_blend: Option<FloorBlend>,
+    /// Optional extra floor materials weighted at the cell's corners, with irregular borders that
+    /// do not follow the cell grid, or a corner layer under a straight line layer (a road's edge,
+    /// a strip narrower than a cell); drawn only, like `floor_blend`, which a valid splat replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_splat: Option<FloorSplat>,
+    /// Optional water surface over the cell: a plane that everything below it is seen through
+    /// (drawn only; see [`WaterSurface`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water: Option<WaterSurface>,
     /// Where this cell sits in its patch's continuous texture space (filled by `WorldBuilder::grid`).
     #[serde(default, skip_serializing_if = "UvOrigin::is_zero")]
     pub uv_origin: UvOrigin,
     pub ceil_mat: u8,
+    /// Material of the cell's walls, pillars and box-mapped props, and also of its step faces:
+    /// a riser (where a neighbour's floor is lower at a shared edge, drawn with the HIGHER cell's
+    /// `wall_mat`) and a soffit (a ceiling step). Per-edge `EdgeVisuals::wall_mat` applies to wall
+    /// slabs and exit panels only. Terrain should set it to the ground material
+    /// (`WorldBuilder::match_wall_mats_to_floor`), or its steps show the default `mat::PLASTER`.
     pub wall_mat: u8,
     /// Bitmask for corners `0=SE, 1=NE, 2=NW, 3=SW`.
     pub pillars: u8,
@@ -258,6 +280,8 @@ impl Default for Cell {
             ceil: Plane::flat(CEIL),
             floor_mat: mat::CONCRETE,
             floor_blend: None,
+            floor_splat: None,
+            water: None,
             uv_origin: UvOrigin::ZERO,
             ceil_mat: mat::CEIL_TILE,
             wall_mat: mat::PLASTER,
@@ -273,6 +297,9 @@ impl Default for Cell {
         }
     }
 }
+
+pub use crate::splat::{FloorLine, FloorSplat};
+pub use crate::water::WaterSurface;
 
 /// Second floor material of a cell on one side of a straight line (`Cell::floor_blend`).
 /// With `n = (cos angle, sin angle)` and `d = dot(p - (0.5, 0.5), n) - offset` for a cell-local
@@ -453,11 +480,13 @@ fn is_default_height_fog(v: &HeightFog) -> bool {
     *v == HeightFog::default()
 }
 
+pub use crate::sky::{CloudLayer, MoonSettings, NightSky};
+
 /// Which sky the physical shading model uses (ignored in stylised mode).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkyModel {
-    /// Today's zenith/horizon gradient with its sun halos, as a map (no clouds in physical mode).
+    /// Today's zenith/horizon gradient with its sun halos, as a map (clouds: `SkySettings::clouds`).
     #[default]
     Gradient,
     /// Physical atmosphere: sky and sun colour from the sun's elevation, turbidity, and ground.
@@ -467,9 +496,9 @@ pub enum SkyModel {
     Map,
 }
 
-/// Physical-mode fog shape and colour (stylised mode ignores it). Density is
-/// `FrameScene::fog_density` (per cell) at `base_height`; it falls by a factor `e` every
-/// `1 / falloff` cells above it.
+/// Physical-mode fog shape and colour (stylised mode ignores it). Density is `density`, or
+/// `FrameScene::fog_density` when that is `None`, per cell at `base_height`; it falls by a factor
+/// `e` every `1 / falloff` cells above it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HeightFog {
@@ -478,16 +507,25 @@ pub struct HeightFog {
     /// Root-frame `z` (cells) where the density is `fog_density` (default `0`).
     pub base_height: f32,
     /// Henyey-Greenstein `g` of an extra sun glow in the fog; `0` = no extra sun term (default).
+    /// At ray quality `High` and `Ultra` the glow seen by the camera is shadowed (light shafts;
+    /// `manifold_render::RenderConfig::fog_shafts`); reflections and indirect light see it
+    /// unshadowed.
     pub phase_g: f32,
     /// Largest opacity the fog reaches (`0..=1`, default `1`).
     pub max_opacity: f32,
     /// Linear in-scatter albedo; tints the sky light the fog scatters (default `[1, 1, 1]`).
     pub albedo: [f32; 3],
+    /// Physical-mode fog density per cell at `base_height`. `None` (default) uses the level's
+    /// `fog_density`, which stylised shading also uses, with another meaning (there it fades to
+    /// `fog_color` over distance); set this in a game that supports both models so each has its
+    /// own value. Negative counts as 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub density: Option<f32>,
 }
 
 impl Default for HeightFog {
     fn default() -> Self {
-        Self { falloff: 0.0, base_height: 0.0, phase_g: 0.0, max_opacity: 1.0, albedo: [1.0, 1.0, 1.0] }
+        Self { falloff: 0.0, base_height: 0.0, phase_g: 0.0, max_opacity: 1.0, albedo: [1.0, 1.0, 1.0], density: None }
     }
 }
 
@@ -558,6 +596,14 @@ impl Backdrop {
 }
 
 /// Outdoor directional sun and sky dome lighting configuration (active when any cell uses `mat::SKY`).
+///
+/// The two shading models read different fields. Stylised shading reads `zenith_color`,
+/// `horizon_color`, `sun_dir`, `sun_color` and `sun_intensity`. Physical shading reads `sun_dir`
+/// and the physical fields; of the stylised ones it uses the colours and `sun_intensity` only
+/// with [`SkyModel::Gradient`] (as the look of the dome, scaled by `sun_illuminance_lux`), and
+/// the level's `fog_color` not at all (fog is tinted by `height_fog.albedo`).
+/// [`crate::physical_sky_notes`] lists the stylised values a level sets that physical shading
+/// will ignore.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SkySettings {
     pub enabled: bool,
@@ -566,9 +612,18 @@ pub struct SkySettings {
     /// Normalized direction *towards* the sun in root frame.
     pub sun_dir: [f32; 3],
     pub sun_color: [f32; 3],
-    /// Stylised multiplier; physical shading uses `sun_illuminance_lux`.
+    /// Stylised multiplier; physical shading uses `sun_illuminance_lux` (this value only scales
+    /// the glow around the sun in the physical `Gradient` sky; [`SkySettings::lux_from_stylised`]
+    /// maps one onto the other, with 2.6 as a clear noon). The default is 2.0; before it
+    /// was 2.6, a hard midday sun under which pale surfaces facing the sun came close to white
+    /// and dark ones in shade close to black (the shipped levels set their own value, many of
+    /// them 2.6). Sunlit ground is still many times brighter than ground in shade: lower it
+    /// further (and brighten `zenith_color` / `horizon_color`, which light the shade) for less
+    /// contrast; [`SkySettings::soft_daylight`] is such a setting.
     pub sun_intensity: f32,
-    /// Sun illuminance at normal incidence in lux (physical shading only; default 100,000).
+    /// Sun illuminance at normal incidence in lux (physical shading only; default 100,000, a
+    /// clear noon, whatever `sun_intensity` says: set it for dusk, an overcast day or a moon,
+    /// see [`SkySettings::OVERCAST_LUX`] and [`SkySettings::FULL_MOON_LUX`]).
     #[serde(default = "default_sun_illuminance_lux", skip_serializing_if = "is_default_sun_illuminance_lux")]
     pub sun_illuminance_lux: f32,
     /// Angular radius of the sun disc in radians (physical shading only; default 0.00465, the real sun).
@@ -592,6 +647,15 @@ pub struct SkySettings {
     /// Physical mode: fog shape and colour.
     #[serde(default, skip_serializing_if = "is_default_height_fog")]
     pub height_fog: HeightFog,
+    /// Physical `Physical` model: an optional moon (off by default).
+    #[serde(default, skip_serializing_if = "crate::sky::is_default_moon")]
+    pub moon: MoonSettings,
+    /// Physical `Physical` model: airglow and stars (off by default).
+    #[serde(default, skip_serializing_if = "crate::sky::is_default_night")]
+    pub night: NightSky,
+    /// Physical `Gradient` and `Physical` models: a procedural cloud layer (none by default).
+    #[serde(default, skip_serializing_if = "crate::sky::is_default_clouds")]
+    pub clouds: CloudLayer,
 }
 
 impl Default for SkySettings {
@@ -602,7 +666,7 @@ impl Default for SkySettings {
             horizon_color: [0.55, 0.70, 0.88],
             sun_dir: [0.4472136, 0.35777086, 0.8198916],
             sun_color: [1.0, 0.96, 0.88],
-            sun_intensity: 2.6,
+            sun_intensity: 2.0,
             sun_illuminance_lux: default_sun_illuminance_lux(),
             sun_angular_radius: default_sun_angular_radius(),
             model: SkyModel::Gradient,
@@ -611,6 +675,28 @@ impl Default for SkySettings {
             turbidity: default_turbidity(),
             ground_albedo: default_ground_albedo(),
             height_fog: HeightFog::default(),
+            moon: MoonSettings::default(),
+            night: NightSky::default(),
+            clouds: CloudLayer::default(),
+        }
+    }
+}
+
+impl SkySettings {
+    /// An enabled sky with softer daylight than [`SkySettings::default`] for stylised shading: a
+    /// weaker sun (`sun_intensity` 1.8 instead of 2.0) under a brighter sky, so sunlit surfaces
+    /// keep their colour and shaded ones stay readable (about two thirds of the default's
+    /// contrast between sun and shade, half of the old 2.6 default's). Physical shading takes its
+    /// sun from `sun_illuminance_lux` and is changed only through the sky colours (and sun glow)
+    /// of the `Gradient` model; since that is the intent, [`crate::physical_sky_notes`] does not
+    /// report the preset's sun ([`SkySettings::SOFT_DAYLIGHT_SUN_INTENSITY`]).
+    pub fn soft_daylight() -> Self {
+        Self {
+            enabled: true,
+            zenith_color: [0.20, 0.36, 0.66],
+            horizon_color: [0.66, 0.78, 0.92],
+            sun_intensity: Self::SOFT_DAYLIGHT_SUN_INTENSITY,
+            ..Self::default()
         }
     }
 }
@@ -658,9 +744,9 @@ pub fn sun_from_time(latitude_deg: f32, day_of_year: f32, hour: f32, north_yaw: 
 /// a zero side) are reported in the session's `setup_warnings` when the body is built, and the
 /// automatic value is used. Colliders are meant to fit within about one cell of the actor's
 /// cell: the player is tested against bodies within two portal steps (and up to eight for larger
-/// footprints), a dynamic body only against the walls of its own cell, and rays and projectiles
-/// hit a body only inside its own cell. Interaction reach is measured from the actor's centre,
-/// not from its collider.
+/// footprints) and a dynamic body only against the walls of its own cell. Rays and projectiles
+/// hit a body's shape wherever it reaches, also over a cell edge or through a portal. Interaction
+/// reach is measured from the actor's centre, not from its collider.
 ///
 /// Unknown keys are an error when a blueprint or level is parsed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -690,8 +776,8 @@ pub struct ActorPhysicsDef {
     /// All zero = no box (the cylinder is used). When set, the box replaces the cylinder: the
     /// player is pushed out of (and stands on) the box's footprint turned with the actor's yaw;
     /// body-to-body contacts, the stalker catch and a dynamic body's contacts with walls use a circle
-    /// of the larger half size, and ray and projectile hits an axis-aligned square of it. Not
-    /// multiplied by `scale`.
+    /// of the larger half size, and rays and projectiles hit the turned box itself. Not multiplied
+    /// by `scale`.
     #[serde(default, skip_serializing_if = "is_zero3")]
     pub half_extents: [f32; 3],
     /// Collider height in cells for the cylinder. `0.0` = automatic (mesh height x scale, clamped to
@@ -706,6 +792,12 @@ pub struct ActorPhysicsDef {
     /// static hitbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pushable: Option<bool>,
+    /// Whether NPCs are stopped by the body (`[actors.physics] blocks_npcs = true`): a wall, a
+    /// barricade, a gate. `None` or `Some(false)` = NPCs walk through it, as they do through
+    /// every body by default. An NPC stopped by it is reported with `GameEvent::NpcBlocked`.
+    /// Stalker actors are not stopped by bodies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks_npcs: Option<bool>,
 }
 
 /// Declarative actor placement stored in level metadata / blueprints for gameplay instantiation.
@@ -758,6 +850,15 @@ pub struct ActorSpawnDef {
     /// side, like `Camera::roll`). Visual only.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub roll: f32,
+    /// The mesh's glowing parts light the scene (default `true`). `false`: in physical shading
+    /// no area light is fitted from this actor's mesh and its glow adds no bounce light; it is
+    /// still seen glowing. Copied to `Actor::emits_light` at spawn.
+    #[serde(default = "default_true_w", skip_serializing_if = "is_true_w")]
+    pub emits_light: bool,
+}
+
+fn is_true_w(v: &bool) -> bool {
+    *v
 }
 
 fn is_zero(v: &f32) -> bool {
@@ -791,6 +892,7 @@ impl Default for ActorSpawnDef {
             stalker: StalkerTuning::default(),
             pitch: 0.0,
             roll: 0.0,
+            emits_light: true,
         }
     }
 }
@@ -803,22 +905,180 @@ impl ActorSpawnDef {
     }
 }
 
-/// Dynamic colored point or spotlight placed in a cell chart.
+/// Geometric emitter shape of a dynamic light ([`DynamicLightDef::shape`]; the renderer's
+/// `DynamicLightInput::shape`). A source with a size gives soft shadows in physical shading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum LightShape {
+    #[default]
+    Point = 0,
+    Sphere = 1,
+    Rect = 2,
+    Disc = 3,
+}
+
+/// Photometric intensity units of a dynamic light ([`DynamicLightDef::units`]; the renderer's
+/// `DynamicLightInput::units`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum LightUnits {
+    /// Legacy stylised intensity scale (`DYN_CD_PER_UNIT` cd/unit in physical mode;
+    /// sRGB `color` decoded by the shader).
+    #[default]
+    Stylised = 0,
+    /// Luminous intensity in candela (cd = lm/sr); `color` is linear RGB.
+    Candela = 1,
+    /// Total luminous flux in lumens (lm), converted to axial candela per shape; `color` is linear RGB.
+    Lumens = 2,
+}
+
+/// Dynamic coloured point, spot or area light placed in a cell chart. Build it with a
+/// constructor ([`DynamicLightDef::point`], [`DynamicLightDef::candela`],
+/// [`DynamicLightDef::lumens`]) or with `..DynamicLightDef::default()`, so that new fields do not
+/// break game code.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DynamicLightDef {
     pub id: String,
     pub cell: CellId,
+    /// Position in `cell`'s chart (cells; `pos[2]` is an absolute height).
     pub pos: [f32; 3],
+    /// Colour: sRGB-like for [`LightUnits::Stylised`] (the lighting pass raises it to 2.2),
+    /// linear RGB for [`LightUnits::Candela`] and [`LightUnits::Lumens`].
     pub color: [f32; 3],
+    /// Strength in `units`: stylised units (one unit is 13,659.84 cd in physical shading),
+    /// candela, or lumens.
     pub intensity: f32,
+    /// Reach in cells: the light is windowed to nothing at this distance. `<= 0` derives the
+    /// reach from the intensity (where the light falls below 0.25 lux, at most 32 cells).
     pub radius: f32,
     #[serde(default)]
     pub flicker: f32,
-    /// Optional spotlight direction (`[0, 0, 0]` = omnidirectional point light).
+    /// Optional spotlight direction (`[0, 0, 0]` = omnidirectional point light); for
+    /// [`LightShape::Rect`] and [`LightShape::Disc`] the emitter's normal (zero = downward).
     #[serde(default)]
     pub spot_dir: [f32; 3],
     #[serde(default)]
     pub spot_cos: f32,
+    /// What `intensity` and `color` mean (default [`LightUnits::Stylised`], the historical scale).
+    #[serde(default)]
+    pub units: LightUnits,
+    /// Emitter shape (default [`LightShape::Point`]). In physical shading a `Sphere`, `Rect` or
+    /// `Disc` source casts soft shadows whose penumbra follows `half_size`; stylised shading
+    /// lights from the centre whatever the shape.
+    #[serde(default)]
+    pub shape: LightShape,
+    /// Source size in cells: `[radius, 0]` for `Sphere` and `Disc`, `[half_width, half_height]`
+    /// for `Rect`; ignored for `Point`.
+    #[serde(default)]
+    pub half_size: [f32; 2],
+    /// In-plane axes of a `Rect` / `Disc` emitter in `cell`'s chart (zero = derived from the
+    /// normal `spot_dir`).
+    #[serde(default)]
+    pub axis_u: [f32; 3],
+    #[serde(default)]
+    pub axis_v: [f32; 3],
+    /// A `Rect` / `Disc` emitter radiates from both faces.
+    #[serde(default)]
+    pub two_sided: bool,
+    /// The light is shadowed in physical shading (default `true`; shadowed lights are sampled
+    /// with shadow rays). `false` lights through walls and meshes, as every dynamic light does
+    /// in stylised shading.
+    #[serde(default = "default_true_w")]
+    pub casts_shadow: bool,
+    /// Photometric profile index of the renderer's light profiles (`0` = none).
+    #[serde(default)]
+    pub profile_id: u16,
+}
+
+impl Default for DynamicLightDef {
+    /// A white stylised point light of intensity 1 and reach 3 cells in cell 0, shadowed.
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            cell: 0,
+            pos: [0.5, 0.5, 0.8],
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            radius: 3.0,
+            flicker: 0.0,
+            spot_dir: [0.0; 3],
+            spot_cos: 0.0,
+            units: LightUnits::Stylised,
+            shape: LightShape::Point,
+            half_size: [0.0; 2],
+            axis_u: [0.0; 3],
+            axis_v: [0.0; 3],
+            two_sided: false,
+            casts_shadow: true,
+            profile_id: 0,
+        }
+    }
+}
+
+impl DynamicLightDef {
+    /// A stylised point light: sRGB-like `color`, `intensity` in stylised units, reach `radius`
+    /// cells (what a `[[lights]]` blueprint entry without `units` makes).
+    pub fn point(
+        id: impl Into<String>,
+        cell: CellId,
+        pos: [f32; 3],
+        color: [f32; 3],
+        intensity: f32,
+        radius: f32,
+    ) -> Self {
+        Self { id: id.into(), cell, pos, color, intensity, radius, ..Self::default() }
+    }
+
+    /// A point light of `candela` cd with a linear RGB `color`; its reach follows its intensity.
+    pub fn candela(id: impl Into<String>, cell: CellId, pos: [f32; 3], color: [f32; 3], candela: f32) -> Self {
+        Self {
+            id: id.into(),
+            cell,
+            pos,
+            color,
+            intensity: candela,
+            radius: 0.0,
+            units: LightUnits::Candela,
+            ..Self::default()
+        }
+    }
+
+    /// A point light of `lumens` lm in all directions (`lumens / 4 pi` cd) with a linear RGB
+    /// `color`; its reach follows its intensity.
+    pub fn lumens(id: impl Into<String>, cell: CellId, pos: [f32; 3], color: [f32; 3], lumens: f32) -> Self {
+        Self {
+            id: id.into(),
+            cell,
+            pos,
+            color,
+            intensity: lumens,
+            radius: 0.0,
+            units: LightUnits::Lumens,
+            ..Self::default()
+        }
+    }
+
+    /// Make the source a sphere of `radius` cells (soft shadows in physical shading).
+    pub fn with_sphere(mut self, radius: f32) -> Self {
+        self.shape = LightShape::Sphere;
+        self.half_size = [radius, 0.0];
+        self
+    }
+
+    /// Make it a spot light along `dir` (in `cell`'s chart) with outer-cone cosine `cos`.
+    pub fn with_spot(mut self, dir: [f32; 3], cos: f32) -> Self {
+        self.spot_dir = dir;
+        self.spot_cos = cos;
+        self
+    }
+
+    /// Switch the light's shadows off (`casts_shadow = false`).
+    pub fn without_shadow(mut self) -> Self {
+        self.casts_shadow = false;
+        self
+    }
 }
 
 /// Spatial trigger volume compiled into cell coordinates.
@@ -1411,6 +1671,20 @@ pub struct World {
 impl World {
     pub fn len(&self) -> usize {
         self.cells.len()
+    }
+
+    /// The floor materials drawn at cell-local point `p` of `cell` with their weights
+    /// ([`Cell::floor_material_weights`]): `floor_mat`, then splat layers or the blend material.
+    /// `None` for a cell outside the world.
+    pub fn floor_material_weights(&self, cell: CellId, p: [f32; 2]) -> Option<[(u8, f32); 3]> {
+        self.cells.get(cell as usize).map(|c| c.floor_material_weights(p))
+    }
+
+    /// The floor material drawn at cell-local point `p` of `cell` (the heaviest where several
+    /// mix): what the player sees underfoot at `(pose.x, pose.y)`, unlike `floor_mat`, which a
+    /// floor blend or splat may cover. `None` for a cell outside the world.
+    pub fn floor_material_at(&self, cell: CellId, p: [f32; 2]) -> Option<u8> {
+        self.cells.get(cell as usize).map(|c| c.floor_material_at(p))
     }
 
     pub fn is_empty(&self) -> bool {

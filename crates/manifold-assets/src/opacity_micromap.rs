@@ -7,10 +7,12 @@
 use crate::bvh::{GpuMeshTri, MESH_TEX_SIZE, NO_MESH_TEX};
 use crate::gltf_mesh::{MESH_TEX_BYTES, MeshAsset};
 use crate::mesh_texture::{
-    LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MeshTexClass, cutout_alpha_planes_from_alpha_up_to,
-    cutout_alpha_planes_up_to, mesh_tex_class, mesh_tex_index, stored_texel_source,
+    LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MeshLayerKind, MeshTexClass, cutout_alpha_planes_from_alpha_up_to,
+    cutout_alpha_planes_up_to, is_shared_layer, mesh_tex_class, mesh_tex_index, stored_texel_source,
 };
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub const OMM_UNKNOWN: u32 = 0;
 pub const OMM_OPAQUE: u32 = 1;
@@ -38,16 +40,20 @@ pub fn omm_state(tri: &GpuMeshTri, u: f32, v: f32) -> u32 {
     (tri.uv2[2].to_bits() >> (2 * k)) & 3
 }
 
-/// Set every micro-map word in `tris` to 0 (`OMM_UNKNOWN` everywhere).
+/// Set every micro-map word in `tris` to 0 (`OMM_UNKNOWN` everywhere). Triangles that carry vertex
+/// colours in that word ([`crate::TRI_FLAG_VERTEX_COLOR`]) are left alone.
 pub fn clear_micromaps(tris: &mut [GpuMeshTri]) {
     for tri in tris {
-        tri.uv2[2] = 0.0;
+        if !tri.has_vertex_colors() {
+            tri.uv2[2] = 0.0;
+        }
     }
 }
 
-/// Writes the opacity micro-map of every triangle of `tris` (see [`fill_micromaps`]); called once
-/// per static rest pose by `MeshAsset::compute_rest_bvh`; posed triangles of animated meshes carry
-/// none.
+/// Writes the opacity micro-map of every triangle of `tris` (see [`fill_micromaps`]). Called once
+/// per static rest pose by `MeshAsset::compute_rest_bvh`, and by `MeshAsset::rest_pose_bvh` on
+/// every call for an animated mesh's rest pose (a fixed pose; it reads the mesh's own layers only).
+/// The per-frame poses of animated meshes carry none.
 pub fn pack_opacity_micromap(tris: &mut [GpuMeshTri], asset: &MeshAsset) {
     fill_micromaps(tris, asset);
 }
@@ -55,6 +61,9 @@ pub fn pack_opacity_micromap(tris: &mut [GpuMeshTri], asset: &MeshAsset) {
 /// Fill `uv2[2]` of every triangle of `tris` (a static mesh's packed rest-pose triangles, absolute
 /// layers) from `mesh`'s own layers; every other triangle gets `0.0`. Words depend only on UVs,
 /// the cut-off and base-alpha bytes, and the layers' pixels, never on vertex positions.
+///
+/// Triangles on shared registry layers ([`crate::shared_layer`]) get `0.0` here, because a mesh
+/// alone does not hold their pixels; `AssetRegistry::add_mesh` fills them from the registry.
 pub fn fill_micromaps(tris: &mut [GpuMeshTri], mesh: &MeshAsset) {
     fill_micromaps_up_to(tris, mesh, OMM_MAX_LEVEL);
 }
@@ -69,11 +78,123 @@ pub fn fill_micromaps_up_to(tris: &mut [GpuMeshTri], mesh: &MeshAsset, max_level
         clear_micromaps(tris);
         return;
     }
-
+    // Absolute words of the shared layers the mesh names: before registration (base 0) such a
+    // word can equal the word of an own layer, so it is never resolved against the own lists.
+    let shared: HashSet<u32> = mesh
+        .parts
+        .iter()
+        .flat_map(|p| p.tris.iter())
+        .filter(|t| is_shared_layer(t.tex_layer))
+        .map(|t| mesh.absolute_layer(t.tex_layer))
+        .collect();
     let mut pyramids_cache: HashMap<u32, Vec<MinMaxPyramid>> = HashMap::new();
+    fill_with(tris, |word, uvs, base_a, cutoff| {
+        if shared.contains(&word) {
+            return None;
+        }
+        let pyramids = match pyramids_cache.entry(word) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(build_layer_pyramids(resolve_owned_layer(word, mesh)?, max_level)),
+        };
+        Some(classify_triangle(pyramids, uvs, base_a, cutoff))
+    });
+}
+
+/// The registry's layer lists, for filling micro-maps by absolute layer word (own and shared
+/// layers alike).
+pub(crate) struct LayerSource<'a> {
+    pub std: &'a [Arc<[u8]>],
+    pub std_kinds: &'a [MeshLayerKind],
+    pub large: &'a [Arc<[u8]>],
+    pub large_kinds: &'a [MeshLayerKind],
+}
+
+impl LayerSource<'_> {
+    /// Pixels of the registry layer `word`, when it is a colour layer of the standard or large
+    /// array (the renderer builds cut-out alpha mips for colour layers only; huge layers are never
+    /// cut out).
+    fn resolve(&self, word: u32) -> Option<(&Arc<[u8]>, LayerBytes<'_>)> {
+        let index = mesh_tex_index(word) as usize;
+        let colour = |kinds: &[MeshLayerKind]| kinds.get(index).is_none_or(|k| *k == MeshLayerKind::Colour);
+        match mesh_tex_class(word)? {
+            MeshTexClass::Standard => {
+                let arc = self.std.get(index)?;
+                (colour(self.std_kinds) && arc.len() == MESH_TEX_BYTES).then(|| (arc, LayerBytes::Standard(arc)))
+            }
+            MeshTexClass::Large => {
+                let arc = self.large.get(index)?;
+                (colour(self.large_kinds) && arc.len() == LARGE_MESH_TEX_BYTES).then(|| (arc, LayerBytes::Large(arc)))
+            }
+            MeshTexClass::Huge => None,
+        }
+    }
+}
+
+/// Most layers whose alpha pyramids [`PyramidCache`] keeps (a few MiB each for a large layer).
+const PYRAMID_CACHE_LAYERS: usize = 8;
+
+/// One cached layer: its absolute word, the pixels it was built from and their pyramids.
+type CachedLayer = (u32, Arc<[u8]>, Arc<Vec<MinMaxPyramid>>);
+
+/// Alpha min/max pyramids of the registry layers that were classified last, so that many meshes
+/// sharing one atlas build them once. An entry is valid only for the very `Arc` it was built
+/// from, which it keeps alive (so the address cannot be reused by other pixels). When full, the
+/// layer used least recently goes, so an atlas that meshes keep coming back to stays while
+/// meshes with layers of their own pass through.
+#[derive(Clone, Default)]
+pub(crate) struct PyramidCache {
+    /// Least recently used first.
+    entries: Vec<CachedLayer>,
+}
+
+impl std::fmt::Debug for PyramidCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PyramidCache").field("layers", &self.entries.len()).finish()
+    }
+}
+
+impl PyramidCache {
+    fn get(&mut self, word: u32, src: &LayerSource<'_>) -> Option<Arc<Vec<MinMaxPyramid>>> {
+        let (arc, bytes) = src.resolve(word)?;
+        if let Some(pos) = self.entries.iter().position(|(w, _, _)| *w == word) {
+            let entry = self.entries.remove(pos);
+            if Arc::ptr_eq(&entry.1, arc) {
+                let pyramids = entry.2.clone();
+                self.entries.push(entry);
+                return Some(pyramids);
+            }
+        }
+        let pyramids = Arc::new(build_layer_pyramids(bytes, OMM_MAX_LEVEL));
+        if self.entries.len() >= PYRAMID_CACHE_LAYERS {
+            self.entries.remove(0);
+        }
+        self.entries.push((word, arc.clone(), pyramids.clone()));
+        Some(pyramids)
+    }
+}
+
+/// [`fill_micromaps`] for a mesh of a registry: every triangle's layer is looked up by its
+/// absolute word in the registry's lists `src`, so cut-out triangles on shared layers are
+/// classified exactly like those on the mesh's own layers.
+pub(crate) fn fill_micromaps_from(tris: &mut [GpuMeshTri], src: &LayerSource<'_>, cache: &mut PyramidCache) {
+    let mut local: HashMap<u32, Option<Arc<Vec<MinMaxPyramid>>>> = HashMap::new();
+    fill_with(tris, |word, uvs, base_a, cutoff| {
+        let pyramids = local.entry(word).or_insert_with(|| cache.get(word, src)).as_ref()?;
+        Some(classify_triangle(pyramids, uvs, base_a, cutoff))
+    });
+}
+
+/// The classification loop shared by the fills: `classify(word, uvs, base_alpha, cutoff)` gives the
+/// micro-map word of a triangle on the layer an absolute word names, or `None` when the layer's
+/// pixels are not known.
+fn fill_with(tris: &mut [GpuMeshTri], mut classify: impl FnMut(u32, [f32; 6], u8, u8) -> Option<u32>) {
     let mut word_memo: HashMap<(u32, [u32; 6], u8, u8), u32> = HashMap::new();
 
     for tri in tris.iter_mut() {
+        if tri.has_vertex_colors() {
+            // The word holds vertex colours; such a triangle is never a textured cut-out.
+            continue;
+        }
         let cutoff = ((tri.material >> 8) & 0xFF) as u8;
         if cutoff == 0 || tri.tex_layer == NO_MESH_TEX {
             tri.uv2[2] = 0.0;
@@ -84,10 +205,6 @@ pub fn fill_micromaps_up_to(tris: &mut [GpuMeshTri], mesh: &MeshAsset, max_level
             tri.uv2[2] = 0.0;
             continue;
         }
-        let Some(owned) = resolve_owned_layer(tri.tex_layer, mesh) else {
-            tri.uv2[2] = 0.0;
-            continue;
-        };
 
         let base_a = (tri.rgba >> 24) as u8;
         let uv_bits = uvs.map(f32::to_bits);
@@ -96,9 +213,10 @@ pub fn fill_micromaps_up_to(tris: &mut [GpuMeshTri], mesh: &MeshAsset, max_level
             tri.uv2[2] = f32::from_bits(word);
             continue;
         }
-
-        let pyramids = pyramids_cache.entry(tri.tex_layer).or_insert_with(|| build_layer_pyramids(owned, max_level));
-        let word = classify_triangle(pyramids, uvs, base_a, cutoff);
+        let Some(word) = classify(tri.tex_layer, uvs, base_a, cutoff) else {
+            tri.uv2[2] = 0.0;
+            continue;
+        };
         word_memo.insert(memo_key, word);
         tri.uv2[2] = f32::from_bits(word);
     }
@@ -107,18 +225,21 @@ pub fn fill_micromaps_up_to(tris: &mut [GpuMeshTri], mesh: &MeshAsset, max_level
 impl MeshAsset {
     /// Recompute the micro-maps of the cached rest pose (static meshes; call after changing the
     /// pixels of a layer in place on a mesh not yet in a registry; `AssetRegistry::add_mesh` does
-    /// it automatically). Animated meshes' rest BVHs carry no micro-maps.
+    /// it automatically, and for a mesh already in a registry
+    /// `AssetRegistry::refresh_mesh_micromaps` does it, shared layers included). Animated meshes'
+    /// rest BVHs carry no micro-maps.
     pub fn refresh_micromaps(&mut self) {
         self.rest_bvh = self.compute_rest_bvh();
     }
 }
 
-enum OwnedLayer<'a> {
+#[derive(Clone, Copy)]
+enum LayerBytes<'a> {
     Standard(&'a [u8]),
     Large(&'a [u8]),
 }
 
-fn resolve_owned_layer(tex_layer: u32, mesh: &MeshAsset) -> Option<OwnedLayer<'_>> {
+fn resolve_owned_layer(tex_layer: u32, mesh: &MeshAsset) -> Option<LayerBytes<'_>> {
     match mesh_tex_class(tex_layer)? {
         MeshTexClass::Standard => {
             if mesh.textures.is_empty() {
@@ -126,7 +247,7 @@ fn resolve_owned_layer(tex_layer: u32, mesh: &MeshAsset) -> Option<OwnedLayer<'_
             }
             let local = mesh_tex_index(tex_layer).checked_sub(mesh.tex_base)? as usize;
             let bytes = mesh.textures.get(local)?.as_ref();
-            (bytes.len() == MESH_TEX_BYTES).then_some(OwnedLayer::Standard(bytes))
+            (bytes.len() == MESH_TEX_BYTES).then_some(LayerBytes::Standard(bytes))
         }
         MeshTexClass::Large => {
             if mesh.large_textures.is_empty() {
@@ -134,7 +255,7 @@ fn resolve_owned_layer(tex_layer: u32, mesh: &MeshAsset) -> Option<OwnedLayer<'_
             }
             let local = mesh_tex_index(tex_layer).checked_sub(mesh.large_tex_base)? as usize;
             let bytes = mesh.large_textures.get(local)?.as_ref();
-            (bytes.len() == LARGE_MESH_TEX_BYTES).then_some(OwnedLayer::Large(bytes))
+            (bytes.len() == LARGE_MESH_TEX_BYTES).then_some(LayerBytes::Large(bytes))
         }
         MeshTexClass::Huge => None,
     }
@@ -259,17 +380,17 @@ impl MinMaxPyramid {
     }
 }
 
-fn build_layer_pyramids(owned: OwnedLayer<'_>, max_level: u32) -> Vec<MinMaxPyramid> {
+fn build_layer_pyramids(owned: LayerBytes<'_>, max_level: u32) -> Vec<MinMaxPyramid> {
     let mut out = Vec::new();
     match owned {
-        OwnedLayer::Standard(bytes) => {
+        LayerBytes::Standard(bytes) => {
             let planes = cutout_alpha_planes_up_to(bytes, MESH_TEX_SIZE, max_level);
             for (lvl, plane) in planes.into_iter().enumerate() {
                 let side = (MESH_TEX_SIZE >> lvl).max(1);
                 out.push(MinMaxPyramid::from_plane(plane, side));
             }
         }
-        OwnedLayer::Large(bytes) => {
+        LayerBytes::Large(bytes) => {
             // 1. Full 1024x1024 planes (levels 0..=max_level).
             let planes_1024 = cutout_alpha_planes_up_to(bytes, LARGE_MESH_TEX_SIZE, max_level);
             for (lvl, plane) in planes_1024.into_iter().enumerate() {

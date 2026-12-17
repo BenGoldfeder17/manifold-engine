@@ -114,6 +114,7 @@ fn huge_layers_upload_with_their_kind() {
         name: "huge_pair".into(),
         base_layer: MeshTexClass::Huge.word(0),
         normal_layer: MeshTexClass::Huge.word(1),
+        metallic: 1.0,
         ..MeshMaterial::default()
     };
     reg.add_mesh(mesh_with_huge_layers("pair", vec![colour.clone(), normal.clone()], Some(mat)), false).unwrap();
@@ -212,8 +213,12 @@ fn baseline_devices_store_2048_layers_at_256() {
 
     let mut reg = AssetRegistry::empty();
     let stripes = make_striped_data_2048();
-    let mat =
-        MeshMaterial { name: "striped_orm".into(), orm_layer: MeshTexClass::Huge.word(0), ..MeshMaterial::default() };
+    let mat = MeshMaterial {
+        name: "striped_orm".into(),
+        orm_layer: MeshTexClass::Huge.word(0),
+        metallic: 1.0,
+        ..MeshMaterial::default()
+    };
     reg.add_mesh(mesh_with_huge_layers("orm_2048", vec![stripes], Some(mat)), false).unwrap();
 
     let warn = r

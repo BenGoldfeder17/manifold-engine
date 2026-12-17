@@ -449,6 +449,7 @@ fn material_table_glass_huge_textures_and_r19_world_uvs() {
         thickness: 0.08,
         attenuation_distance: 0.20,
         attenuation_color: [0.7, 0.9, 0.75],
+        metallic: 1.0,
         ..MeshMaterial::default()
     };
     let mut pb = PartBuilder::new(0);

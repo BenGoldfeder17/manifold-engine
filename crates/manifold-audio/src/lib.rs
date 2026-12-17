@@ -19,35 +19,49 @@
 
 pub mod authoring;
 pub mod center;
+mod compressed;
 mod director;
 mod emitters;
+mod export;
+mod limiter;
+mod ogg_stream;
 pub mod palette;
+mod resample;
 pub mod score;
+mod sound_options;
 pub mod tools;
 
-pub use authoring::{AudioValidation, PALETTE_TEMPLATE, RenderStats, SCORE_TEMPLATE, TimelineRender};
+pub use authoring::{
+    AudioValidation, PALETTE_TEMPLATE, RenderStats, SCORE_TEMPLATE, TIMELINE_HUM_GAIN, TimelineRender,
+};
 pub use center::{
     AudioAssetEntry, AudioBus, AudioCenterCatalog, MusicTrackSpec, builtin_audio_catalog_entries,
     builtin_music_track_specs, encode_stereo_music_wav_22khz,
 };
+pub use compressed::{COMPRESSED_MIN_SECS, VorbisClip};
 pub use director::{BindingCondition, BindingSignal, MAX_CURVE_POINTS, MAX_FADE_SECS, MAX_PENDING_STINGERS, MAX_STEMS};
 pub use emitters::{EmitterFrame, MAX_EMITTERS};
+pub use export::{AudioExportReport, ExportSounds, REGISTERED_SOUNDS_DIR, REGISTERED_SOUNDS_MANIFEST};
+pub use limiter::{LIMITER_KNEE, OutputLimiter};
+pub use ogg_stream::OggDecode;
 pub use palette::{ChooseMode, GAME_EVENT_SOUND_NAMES, PaletteFile, SOUND_CUE_NAMES, SoundDef};
 pub use score::{
     AutoRuleDef, BUILTIN_PARAMETERS, BindingDef, EntryPoint, LayerDef, LevelScoreDef, MixRouteDef, MixTarget, ParamDef,
     ScoreFile, ScoreSettings, StateDef, StingerDef, SyncPoint, TimelineCue, TimelineFile, TrackMeta, TransitionDef,
     stock_score,
 };
+pub use sound_options::{MAX_PITCH_VARIANCE, SoundOptions, audible_distance_with};
 pub use tools::{
-    AudioCutOptions, AudioCutSegment, AudioLoopOptions, cut_audio_by_loudness, decode_audio_file, encode_clip_wav,
-    make_seamless_loop,
+    AudioCutOptions, AudioCutSegment, AudioLoopOptions, cut_audio_by_loudness, decode_audio_file,
+    decode_audio_file_report, encode_clip_wav, make_seamless_loop,
 };
 
+use compressed::StoredClip;
 use director::{Director, StemDeck};
+use ogg_stream::PacketPlan;
 use palette::Palette;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use lewton::inside_ogg::OggStreamReader;
 use manifold_core::consts::mat;
 use manifold_core::view::{SoundAt, SoundCue, SoundKind, hear};
 use manifold_core::world::{Pose, World};
@@ -55,26 +69,73 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Decoded PCM audio clip supporting both mono SFX and stereo music tracks.
+///
+/// A **mono** clip stores its samples once: `samples_left` holds them and `samples_right` is
+/// empty. A stereo clip has two vectors of the same length. Read the right channel through
+/// [`AudioClip::right`] (which gives the left samples for a mono clip) and ask
+/// [`AudioClip::channels`] for the channel count instead of indexing `samples_right`. A long Ogg
+/// Vorbis bed can stay compressed instead ([`VorbisClip`]).
 #[derive(Clone, Debug)]
 pub struct AudioClip {
     pub samples_left: Vec<f32>,
+    /// Right channel; **empty for a mono clip** (see [`AudioClip::right`]).
     pub samples_right: Vec<f32>,
     pub sample_rate: u32,
 }
 
 impl AudioClip {
+    /// A mono clip: the samples are stored once (`samples_right` stays empty).
     pub fn from_mono(samples_mono: Vec<f32>, sample_rate: u32) -> Self {
-        let samples_right = samples_mono.clone();
-        Self { samples_left: samples_mono, samples_right, sample_rate: sample_rate.max(8_000) }
+        Self { samples_left: samples_mono, samples_right: Vec::new(), sample_rate: sample_rate.max(8_000) }
+    }
+
+    /// A stereo clip from two channels; the longer one is cut to the shorter one's length.
+    pub fn from_stereo(mut left: Vec<f32>, mut right: Vec<f32>, sample_rate: u32) -> Self {
+        let n = left.len().min(right.len());
+        left.truncate(n);
+        right.truncate(n);
+        Self { samples_left: left, samples_right: right, sample_rate: sample_rate.max(8_000) }
+    }
+
+    /// Channels stored: 1 for a mono clip (empty `samples_right`), else 2.
+    pub fn channels(&self) -> u16 {
+        if self.is_mono() { 1 } else { 2 }
+    }
+
+    /// True when the clip stores one channel (`samples_right` is empty).
+    pub fn is_mono(&self) -> bool {
+        self.samples_right.is_empty()
+    }
+
+    /// The right channel's samples: `samples_right`, or the left samples for a mono clip.
+    pub fn right(&self) -> &[f32] {
+        if self.is_mono() { &self.samples_left } else { &self.samples_right }
+    }
+
+    /// Bytes of sample memory the clip holds (4 per stored sample).
+    pub fn memory_bytes(&self) -> usize {
+        (self.samples_left.len() + self.samples_right.len()) * std::mem::size_of::<f32>()
+    }
+
+    /// Store a stereo clip whose two channels are identical as mono (empties `samples_right`).
+    /// Returns true when the clip changed. The sound is the same; the memory is halved.
+    pub fn compact(&mut self) -> bool {
+        if self.is_mono() || self.samples_left.len() != self.samples_right.len() {
+            return false;
+        }
+        if self.samples_left.iter().zip(&self.samples_right).any(|(l, r)| l.to_bits() != r.to_bits()) {
+            return false;
+        }
+        self.samples_right = Vec::new();
+        true
     }
 
     pub fn len_frames(&self) -> usize {
-        self.samples_left.len().min(self.samples_right.len())
+        if self.is_mono() { self.samples_left.len() } else { self.samples_left.len().min(self.samples_right.len()) }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -89,34 +150,17 @@ impl AudioClip {
     pub fn duration_secs_f64(&self) -> f64 {
         self.len_frames() as f64 / self.sample_rate.max(1) as f64
     }
-
-    /// Linearly interpolated stereo sample at `time_secs`. Time is `f64` so that positions far
-    /// into a long clip still resolve to the right sample.
-    #[inline]
-    fn sample_stereo_at(&self, time_secs: f64, looping: bool) -> [f32; 2] {
-        let n = self.len_frames();
-        if n == 0 {
-            return [0.0, 0.0];
-        }
-        let pos = time_secs.max(0.0) * self.sample_rate as f64;
-        let idx_f = if looping { pos.rem_euclid(n as f64) } else { pos.min((n - 1) as f64) };
-        let i0 = (idx_f as usize).min(n - 1);
-        let i1 = if looping { (i0 + 1) % n } else { (i0 + 1).min(n - 1) };
-        let frac = idx_f.fract() as f32;
-        let l = self.samples_left[i0] + (self.samples_left[i1] - self.samples_left[i0]) * frac;
-        let r = self.samples_right[i0] + (self.samples_right[i1] - self.samples_right[i0]) * frac;
-        [l, r]
-    }
 }
 
 /// Voices quieter than this after distance attenuation are not played.
 pub const MIN_AUDIBLE_GAIN: f32 = 0.004;
 
-/// Distance attenuation of built-in cues: `1 / (1 + 0.35 d^2)` (`d` in cells).
-const ROLLOFF: f32 = 0.35;
+/// Distance attenuation of built-in cues, and of every clip without a rolloff of its own
+/// ([`SoundOptions::rolloff`]): `1 / (1 + 0.35 d^2)` (`d` in cells).
+pub const DEFAULT_ROLLOFF: f32 = 0.35;
 
-fn distance_attenuation(d: f32) -> f32 {
-    1.0 / (1.0 + ROLLOFF * d * d)
+fn distance_attenuation(d: f32, rolloff: f32) -> f32 {
+    1.0 / (1.0 + rolloff * d * d)
 }
 
 /// Distance (cells) beyond which a sound of `gain` is inaudible:
@@ -126,11 +170,9 @@ fn distance_attenuation(d: f32) -> f32 {
 /// (gain 1 reaches about 27 cells, gain 4 about 53). A palette sound with a smaller `rolloff`
 /// or a larger entry gain stays audible farther than this, so a range derived from it can cut
 /// such a sound early: give those sounds an explicit range (`GameSession::play_sfx_at_range`).
+/// [`audible_distance_with`] is the same for another rolloff.
 pub fn audible_distance(gain: f32) -> f32 {
-    if gain.is_nan() || gain <= MIN_AUDIBLE_GAIN {
-        return 0.0;
-    }
-    ((gain / MIN_AUDIBLE_GAIN - 1.0) / ROLLOFF).sqrt()
+    audible_distance_with(gain, DEFAULT_ROLLOFF)
 }
 
 /// A playback-rate multiplier as the mixer uses it: clamped to `0.25..=4.0`, NaN -> `1.0`.
@@ -259,7 +301,7 @@ impl CrossfadeDeck {
         }
     }
 
-    fn sample(&mut self, dt: f64, clips: &HashMap<u16, Arc<AudioClip>>) -> [f32; 2] {
+    fn sample(&mut self, dt: f64, clips: &HashMap<u16, Arc<StoredClip>>) -> [f32; 2] {
         let mut out = [0.0f32; 2];
         let dt32 = dt as f32;
         for t in &mut self.tracks {
@@ -272,7 +314,7 @@ impl CrossfadeDeck {
             // Equal-power crossfade curve
             let g = (t.fade * FRAC_PI_2).sin();
             if let Some(clip) = clips.get(&t.clip_id) {
-                let s = clip.sample_stereo_at(t.cursor_secs, true);
+                let s = clip.sample_stereo_stepped(t.cursor_secs, true, dt * clip.sample_rate() as f64);
                 out[0] += s[0] * t.base_gain * g;
                 out[1] += s[1] * t.base_gain * g;
                 let dur = clip.duration_secs_f64();
@@ -295,6 +337,14 @@ pub struct AudioCenterStatus {
     pub sample_rate: u32,
     pub registered_assets: usize,
     pub loaded_pcm_clips: usize,
+    /// Bytes of sample memory held by the loaded clips: decoded samples
+    /// ([`AudioClip::memory_bytes`]), and for clips kept compressed their packets and the blocks
+    /// decoded so far ([`VorbisClip::memory_bytes`]).
+    #[serde(default)]
+    pub loaded_pcm_bytes: usize,
+    /// How many of the loaded clips are kept compressed ([`VorbisClip`]).
+    #[serde(default)]
+    pub compressed_clips: usize,
     pub active_music_track: Option<String>,
     pub exploration_music_track: Option<String>,
     pub adaptive_chase_track: Option<String>,
@@ -332,6 +382,9 @@ pub struct AudioCenterStatus {
     /// Diegetic emitters `(id, clip, current gain)`.
     #[serde(default)]
     pub emitters: Vec<(String, String, f32)>,
+    /// Output limiter in use ([`AudioCenter::set_limiter`]).
+    #[serde(default)]
+    pub limiter: OutputLimiter,
     /// Unknown names the game asked for at run time (deduplicated).
     #[serde(default)]
     pub warnings: Vec<String>,
@@ -341,7 +394,12 @@ pub struct AudioCenterStatus {
 #[derive(Clone, Debug)]
 pub struct AudioCenter {
     pub sample_rate: f32,
+    /// Gain of the synthesized luminaire hum (60 / 120 / 240 Hz sines on the ambience bus).
+    /// `0.0` (off) in a new center; the window app sets it every frame from the session's
+    /// `ambient_hum` switch ([`AudioEngine::set_ambient_hum`]).
     pub ambient_hum_gain: f32,
+    /// Last stage of the mix ([`AudioCenter::set_limiter`]).
+    limiter: OutputLimiter,
     bus_volumes: [f32; 5],
     bus_muted: [bool; 5],
     hum_phase: f32,
@@ -358,8 +416,13 @@ pub struct AudioCenter {
     entries: Vec<AudioAssetEntry>,
     slug_to_entry: HashMap<String, usize>,
     id_to_entry: HashMap<u16, usize>,
-    clips: HashMap<u16, Arc<AudioClip>>,
+    clips: HashMap<u16, Arc<StoredClip>>,
+    /// Distance rolloff of the clips registered with one ([`SoundOptions::rolloff`]), by clip
+    /// id; every other clip uses [`DEFAULT_ROLLOFF`]. Looked up, never iterated.
+    clip_rolloff: HashMap<u16, f32>,
     load_errors: Vec<String>,
+    /// Files that loaded with a decoder warning (see [`AudioCenter::load_warnings`]).
+    load_warnings: Vec<String>,
     /// Score runtime: states, transitions, parameters, stingers, bindings, mix routes.
     director: Director,
     /// Output frames rendered so far (the clock quantized transitions are scheduled on).
@@ -379,12 +442,16 @@ pub struct AudioCenter {
 pub type AudioMixer = AudioCenter;
 
 impl AudioCenter {
-    /// Create a fresh Audio Center initialized with the default 5-bus submix and 28-entry catalog metadata.
+    /// Create a fresh Audio Center initialized with the default 5-bus submix and the built-in
+    /// 65-entry catalog metadata (49 SFX / ambience entries and 16 music tracks; no decoded
+    /// audio yet). The synthesized luminaire hum is off (`ambient_hum_gain` is 0), so a center
+    /// that plays nothing renders silence.
     pub fn new(sample_rate: u32) -> Self {
         let catalog = AudioCenterCatalog::default();
         let mut center = Self {
             sample_rate: sample_rate.max(8_000) as f32,
-            ambient_hum_gain: 0.04,
+            ambient_hum_gain: 0.0,
+            limiter: OutputLimiter::default(),
             bus_volumes: [
                 catalog.master_volume,
                 catalog.music_volume,
@@ -405,7 +472,9 @@ impl AudioCenter {
             slug_to_entry: HashMap::new(),
             id_to_entry: HashMap::new(),
             clips: HashMap::new(),
+            clip_rolloff: HashMap::new(),
             load_errors: Vec::new(),
+            load_warnings: Vec::new(),
             director: Director::empty(sample_rate.max(8_000) as f32),
             clock: 0,
             palette: None,
@@ -485,6 +554,10 @@ impl AudioCenter {
     ///   from replaces that clip (`audio/sfx/footstep_wood.wav` in the game folder overrides the
     ///   engine's `audio/footstep_wood.wav`); a later folder's file of the same stem is skipped.
     ///   Two files of one stem inside one folder are still an error.
+    /// - Sounds exported from code ([`AudioCenter::export_sounds`]: the folder's
+    ///   `registered_sounds/sounds.toml`) are registered after the files, as
+    ///   [`AudioCenter::register_sound_with`] registers them (a slug already in the catalog keeps
+    ///   its id and gets the exported sound); an earlier folder's sound of a slug wins.
     /// - `audio/score.toml` and `audio/palette.toml` come from the first folder that has them.
     ///
     /// Entry paths stay relative to the folder their file came from.
@@ -613,6 +686,13 @@ impl AudioCenter {
                         description: format!("Custom discovered {} asset '{stem}'", file.category),
                     });
                 }
+            }
+        }
+        // Sounds a game exported from code (`registered_sounds/sounds.toml`), registered as the
+        // game registers them; an earlier folder's sound of a slug wins.
+        for dir in dirs.iter().rev() {
+            for slug in center.load_registered_sounds(dir) {
+                missing.retain(|m| *m != slug);
             }
         }
         let anywhere =
@@ -746,8 +826,22 @@ impl AudioCenter {
         self.clips.get(&id).map(|c| c.duration_secs_f64())
     }
 
-    /// Decoded audio of clip `slug`, if it has any.
+    /// Decoded audio of clip `slug`, if it has any. A clip kept compressed
+    /// ([`AudioCenter::compressed_clip`]) is decoded in full the first time it is asked for here,
+    /// and that copy is kept as long as the clip (it then costs the decoded size too).
     pub fn clip(&self, slug: &str) -> Option<&AudioClip> {
+        let id = self.clip_id(slug)?;
+        self.clips.get(&id).map(|c| c.pcm())
+    }
+
+    /// Clip `slug` when it is kept compressed ([`VorbisClip`]: a long Ogg Vorbis file, or a sound
+    /// registered with [`AudioCenter::register_compressed_sound`]); `None` for a decoded clip.
+    pub fn compressed_clip(&self, slug: &str) -> Option<&VorbisClip> {
+        self.stored_clip(slug)?.vorbis()
+    }
+
+    /// Clip `slug` as it is held, without decoding a compressed clip.
+    pub(crate) fn stored_clip(&self, slug: &str) -> Option<&StoredClip> {
         let id = self.clip_id(slug)?;
         self.clips.get(&id).map(|c| c.as_ref())
     }
@@ -765,6 +859,13 @@ impl AudioCenter {
         &self.load_errors
     }
 
+    /// Clip files that loaded but needed a work-around ([`AudioCenter::load_clip_file`]): an Ogg
+    /// Vorbis file with damaged packets that were skipped, or one whose decoding stopped early.
+    /// Each line names the file. These are warnings: the clip plays.
+    pub fn load_warnings(&self) -> &[String] {
+        &self.load_warnings
+    }
+
     pub fn apply_catalog(&mut self, catalog: &AudioCenterCatalog) {
         let vol = |v: f32, cur: f32| if v.is_finite() { v.clamp(0.0, 1.5) } else { cur };
         self.bus_volumes = [
@@ -777,13 +878,19 @@ impl AudioCenter {
         self.entries.clear();
         self.slug_to_entry.clear();
         self.id_to_entry.clear();
+        self.clip_rolloff.clear();
         for e in &catalog.entries {
             self.register_entry(e.clone());
         }
     }
 
+    /// Register, or replace by slug, a catalog entry. The entry's clip uses the default distance
+    /// rolloff afterwards (a rolloff set by [`AudioCenter::register_sound_with`] for that slug
+    /// or clip id is forgotten).
     pub fn register_entry(&mut self, entry: AudioAssetEntry) {
+        self.clip_rolloff.remove(&entry.clip_id);
         if let Some(&idx) = self.slug_to_entry.get(&entry.id) {
+            self.clip_rolloff.remove(&self.entries[idx].clip_id);
             self.id_to_entry.insert(entry.clip_id, idx);
             self.entries[idx] = entry;
         } else {
@@ -837,8 +944,11 @@ impl AudioCenter {
         master * b * duck
     }
 
-    pub fn register_clip(&mut self, id: u16, clip: AudioClip) {
-        self.clips.insert(id, Arc::new(clip));
+    /// Store `clip` under clip id `id`. A stereo clip whose channels are identical is stored as
+    /// mono ([`AudioClip::compact`]).
+    pub fn register_clip(&mut self, id: u16, mut clip: AudioClip) {
+        clip.compact();
+        self.clips.insert(id, Arc::new(clip.into()));
     }
 
     /// Register, or replace, a sound made in memory under `slug`, playable like any clip
@@ -846,9 +956,11 @@ impl AudioCenter {
     /// above the highest clip id in use (or, when that would be `u16::MAX`, the first free id at
     /// or above 500); an existing slug keeps its id and gets the new clip, bus and `looping`
     /// (this also replaces a built-in or file clip of that slug). The entry plays at gain 1 with
-    /// no pitch variation, category `"game"`. Returns the clip id, or `u16::MAX` when nothing was
-    /// registered: an empty slug, a clip with no samples, a sample rate of 0, a non-finite sample,
-    /// or no free id; a runtime warning ([`AudioCenter::runtime_warnings`]) names the slug.
+    /// no pitch variation and the default distance rolloff, category `"game"`
+    /// ([`AudioCenter::register_sound_with`] sets those). Returns the clip id, or `u16::MAX` when
+    /// nothing was registered: an empty slug, a clip with no samples, a sample rate of 0, a
+    /// non-finite sample, or no free id; a runtime warning ([`AudioCenter::runtime_warnings`])
+    /// names the slug.
     ///
     /// The game's own `register_clip`, `register_entry` or `load_clip_file` on that id or slug
     /// replace the sound, and `apply_catalog` drops every registered sound (register again after
@@ -857,10 +969,47 @@ impl AudioCenter {
     /// (palette) or `AudioCenter::load_score_toml` (score) through `AudioEngine::with_center`
     /// after the sound is registered.
     pub fn register_sound(&mut self, slug: &str, clip: AudioClip, bus: AudioBus, looping: bool) -> u16 {
-        if let Some(why) = Self::unplayable_sound(slug, &clip) {
-            self.report_runtime_warning(format!("sound '{slug}' not registered: {why}"));
-            return u16::MAX;
+        match self.register_sound_with(slug, clip, &SoundOptions::new(bus, looping)) {
+            Ok(id) => id,
+            Err(msg) => {
+                self.report_runtime_warning(msg);
+                u16::MAX
+            }
         }
+    }
+
+    /// [`AudioCenter::register_sound`] with options ([`SoundOptions`]): the entry's gain, a
+    /// random pitch variation per one-shot play, and the distance rolloff of positional plays
+    /// of this sound (`play_sfx` with a distance, `GameSession::play_sfx_at`, palette entries
+    /// without a `rolloff` of their own). Returns the clip id, or the reason nothing was
+    /// registered (`sound '<slug>' not registered: ...`: what `register_sound` refuses, an
+    /// option out of range, or no free clip id); nothing is added to the runtime warnings.
+    /// Registering a slug again replaces its clip and every option.
+    pub fn register_sound_with(&mut self, slug: &str, clip: AudioClip, options: &SoundOptions) -> Result<u16, String> {
+        options.check_sound(slug, &clip).map_err(|why| format!("sound '{slug}' not registered: {why}"))?;
+        let mut clip = clip;
+        clip.compact();
+        self.register_stored_sound(slug, clip.into(), options)
+    }
+
+    /// [`AudioCenter::register_sound_with`] for a sound kept compressed ([`VorbisClip`], from Ogg
+    /// Vorbis bytes): it plays the same as its decoded clip would, but holds about its file size
+    /// in memory and is decoded block by block while it plays. Use it for long beds (music,
+    /// ambience, long loops). Refused, with the reason, for an empty slug, a clip with no frames
+    /// or an option out of range.
+    pub fn register_compressed_sound(
+        &mut self,
+        slug: &str,
+        clip: VorbisClip,
+        options: &SoundOptions,
+    ) -> Result<u16, String> {
+        options.check_compressed_sound(slug, &clip).map_err(|why| format!("sound '{slug}' not registered: {why}"))?;
+        self.register_stored_sound(slug, clip.into(), options)
+    }
+
+    /// The id choice and catalog entry of [`AudioCenter::register_sound_with`] for a checked clip.
+    fn register_stored_sound(&mut self, slug: &str, clip: StoredClip, options: &SoundOptions) -> Result<u16, String> {
+        let refused = |why: &str| format!("sound '{slug}' not registered: {why}");
         let id = match self.clip_id(slug) {
             Some(id) => id,
             None => {
@@ -869,8 +1018,7 @@ impl AudioCenter {
                 let max = self.id_to_entry.keys().chain(self.clips.keys()).copied().max().unwrap_or(0);
                 let id = max.checked_add(1).filter(|&id| id < u16::MAX).unwrap_or_else(|| self.next_free_clip_id());
                 if self.id_to_entry.contains_key(&id) || self.clips.contains_key(&id) {
-                    self.report_runtime_warning(format!("sound '{slug}' not registered: no free clip id"));
-                    return u16::MAX;
+                    return Err(refused("no free clip id"));
                 }
                 id
             }
@@ -878,49 +1026,70 @@ impl AudioCenter {
         // `u16::MAX` is the "no clip" id (and what `next_free_clip_id` returns when 500..65534
         // are all taken): never handed out.
         if id == u16::MAX {
-            self.report_runtime_warning(format!("sound '{slug}' not registered: no free clip id"));
-            return u16::MAX;
+            return Err(refused("no free clip id"));
         }
         let duration_secs = clip.duration_secs();
         self.clips.insert(id, Arc::new(clip));
         self.register_entry(AudioAssetEntry {
             clip_id: id,
             id: slug.to_string(),
-            bus,
+            bus: options.bus,
             category: "game".to_string(),
             path: String::new(),
-            default_gain: 1.0,
-            looping,
-            pitch_variance: 0.0,
+            default_gain: options.gain,
+            looping: options.looping,
+            pitch_variance: options.pitch_variance,
+            // Not read by the mixer; the rolloff is kept per clip id.
             ref_distance: 2.5,
             duration_secs,
             description: format!("Sound '{slug}' registered from memory"),
         });
-        id
-    }
-
-    /// Why `register_sound` refuses `clip` under `slug`, if it does. A zero rate gives a
-    /// meaningless duration and a non-finite sample turns the whole mix into NaN.
-    fn unplayable_sound(slug: &str, clip: &AudioClip) -> Option<&'static str> {
-        if slug.is_empty() {
-            Some("the slug is empty")
-        } else if clip.is_empty() {
-            Some("the clip has no samples")
-        } else if clip.sample_rate == 0 {
-            Some("the clip's sample rate is 0")
-        } else if !clip.samples_left.iter().chain(&clip.samples_right).all(|s| s.is_finite()) {
-            Some("the clip has a non-finite sample")
-        } else {
-            None
+        if let Some(rolloff) = options.rolloff {
+            self.clip_rolloff.insert(id, rolloff);
         }
+        Ok(id)
     }
 
+    /// Distance rolloff of positional plays of clip `slug`: the one it was registered with
+    /// ([`SoundOptions::rolloff`]), else [`DEFAULT_ROLLOFF`] (also for an unknown slug).
+    pub fn sound_rolloff(&self, slug: &str) -> f32 {
+        self.clip_id(slug).map_or(DEFAULT_ROLLOFF, |id| self.clip_rolloff_of(id))
+    }
+
+    /// Distance rolloff of clip `id` (see [`AudioCenter::sound_rolloff`]).
+    pub(crate) fn clip_rolloff_of(&self, id: u16) -> f32 {
+        self.clip_rolloff.get(&id).copied().unwrap_or(DEFAULT_ROLLOFF)
+    }
+
+    /// Decode the `.wav` / `.ogg` file at `path` and store it under clip id `id`. An Ogg Vorbis
+    /// file at least [`COMPRESSED_MIN_SECS`] long is kept compressed ([`VorbisClip`]: about its
+    /// file size in memory, decoded block by block while it plays, sample for sample the same
+    /// sound). An Ogg Vorbis file with damaged packets still loads ([`decode_ogg_report`]); what
+    /// was skipped is printed on stderr and kept in [`AudioCenter::load_warnings`].
     pub fn load_clip_file(&mut self, id: u16, path: &Path) -> Result<(), String> {
         let bytes = fs::read(path).map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-        let clip = if ext == "ogg" { decode_ogg(&bytes) } else { decode_wav(&bytes) }
-            .map_err(|e| format!("'{}': {e}", path.display()))?;
-        self.register_clip(id, clip);
+        if ext != "ogg" {
+            let clip = decode_wav(&bytes).map_err(|e| format!("'{}': {e}", path.display()))?;
+            self.register_clip(id, clip);
+            return Ok(());
+        }
+        let (d, plan) =
+            decode_ogg_with(&bytes, OggMode::PcmAndPlan).map_err(|e| format!("'{}': {e}", path.display()))?;
+        let warnings = d.warnings();
+        for w in &warnings {
+            let msg = format!("'{}': {w}", path.display());
+            eprintln!("manifold-audio: {msg}");
+            if !self.load_warnings.contains(&msg) {
+                self.load_warnings.push(msg);
+            }
+        }
+        match plan {
+            Some(plan) if d.clip.duration_secs() >= COMPRESSED_MIN_SECS => {
+                self.clips.insert(id, Arc::new(VorbisClip::from_plan(plan, warnings).into()));
+            }
+            _ => self.register_clip(id, d.clip),
+        }
         Ok(())
     }
 
@@ -1135,7 +1304,11 @@ impl AudioCenter {
         if !cue.gain.is_finite() || (bus != AudioBus::Ui && !cue.distance.is_finite()) {
             return;
         }
-        let atten = if bus == AudioBus::Ui { 1.0 } else { distance_attenuation(cue.distance) };
+        let rolloff = match cue.kind {
+            SoundKind::AssetClip(id) => self.clip_rolloff_of(id),
+            _ => DEFAULT_ROLLOFF,
+        };
+        let atten = if bus == AudioBus::Ui { 1.0 } else { distance_attenuation(cue.distance, rolloff) };
         let eff_gain = (cue.gain * atten).clamp(0.0, 1.5);
         if !eff_gain.is_finite() || eff_gain < MIN_AUDIBLE_GAIN {
             return;
@@ -1199,6 +1372,8 @@ impl AudioCenter {
             sample_rate: self.sample_rate as u32,
             registered_assets: self.entries.len(),
             loaded_pcm_clips: self.clips.len(),
+            loaded_pcm_bytes: self.clips.values().map(|c| c.memory_bytes()).sum(),
+            compressed_clips: self.clips.values().filter(|c| c.vorbis().is_some()).count(),
             active_music_track,
             exploration_music_track: self.exploration_music.clone(),
             adaptive_chase_track: self.chase_music.clone(),
@@ -1216,15 +1391,34 @@ impl AudioCenter {
             score_source: self.score_source().to_string(),
             palette_source: self.palette.as_ref().map(|p| p.source.clone()),
             emitters: self.emitter_status(),
+            limiter: self.limiter,
             warnings: self.warnings.clone(),
         }
     }
 
+    /// Choose the output limiter (default [`OutputLimiter::Tanh`]). It takes effect on the next
+    /// rendered frame and changes nothing else; the Audio Center outlives sessions, so a game
+    /// sets it once at start-up (`audio.with_center(|ac| ac.set_limiter(..))`).
+    pub fn set_limiter(&mut self, limiter: OutputLimiter) {
+        self.limiter = limiter;
+    }
+
+    /// The output limiter in use.
+    pub fn limiter(&self) -> OutputLimiter {
+        self.limiter
+    }
+
     /// Render interleaved stereo `f32` audio frames (`[L0, R0, L1, R1, ...]`) mixing all 5 buses.
+    ///
+    /// The buses are summed and each channel then goes through the output limiter
+    /// ([`OutputLimiter`], `tanh` by default), so every sample is inside `-1..=1` and a loud mix
+    /// is compressed rather than clipped: with the default limiter a summed level of 0.5 comes
+    /// out at 0.46 and 0.707 at 0.61.
     pub fn render_stereo(&mut self, out: &mut [f32]) {
         let dt = 1.0 / self.sample_rate;
         let dt64 = 1.0 / self.sample_rate as f64;
         let slew = dt / director::STEM_SLEW_SECS;
+        let limiter = self.limiter;
         for frame in out.as_chunks_mut::<2>().0 {
             // Score: due transitions / stingers on this exact frame, parameter smoothing, mix routes.
             self.director_tick();
@@ -1268,7 +1462,7 @@ impl AudioCenter {
             // 3. Spatial SFX & 2D UI submixes
             let noise = self.next_white_noise();
             for v in &mut self.voices {
-                let s = synth_voice_sample(v, &self.clips, noise);
+                let s = synth_voice_sample(v, &self.clips, noise, dt64);
                 let bus_g = match v.bus {
                     AudioBus::Ui => ui_bus,
                     AudioBus::Ambience => amb_bus,
@@ -1297,9 +1491,9 @@ impl AudioCenter {
                 [left, right] = self.director.master_lp.process([left, right], cut, self.sample_rate);
             }
 
-            // Soft limiter
-            frame[0] = left.tanh();
-            frame[1] = right.tanh();
+            // Output limiter (`tanh` unless the game chose another)
+            frame[0] = limiter.apply(left);
+            frame[1] = limiter.apply(right);
             self.clock += 1;
         }
     }
@@ -1342,9 +1536,14 @@ impl AudioCenter {
 
     /// Render an isolated preview of one catalog asset (`audio preview <slug>`) as a 16-bit
     /// stereo `.wav`: music and ambience assets play on their deck, everything else as a single
-    /// centred voice. The synthesized luminaire hum is switched off so the file holds only the
-    /// asset itself.
-    pub fn render_preview_wav(&mut self, slug: &str, duration_secs: f32) -> Result<Vec<u8>, String> {
+    /// centred voice, through this center's bus volumes, score and limiter.
+    ///
+    /// The preview is rendered on a private copy, so this center is not changed: its clock,
+    /// music, ambience, voices, emitters and `ambient_hum_gain` are as before the call. The copy
+    /// starts from silence (whatever plays here, and the luminaire hum, is left out), so the file
+    /// holds only the asset. Copying the center allocates: call it from tools and game code, not
+    /// from an audio callback.
+    pub fn preview_wav(&self, slug: &str, duration_secs: f32) -> Result<Vec<u8>, String> {
         let entry = self.entry(slug).cloned().ok_or_else(|| format!("unknown audio asset '{slug}' in Audio Center"))?;
         if !self.clips.contains_key(&entry.clip_id) {
             return Err(format!(
@@ -1352,22 +1551,33 @@ impl AudioCenter {
                 entry.path
             ));
         }
-        self.ambient_hum_gain = 0.0;
+        let mut scratch = self.clone();
+        scratch.ambient_hum_gain = 0.0;
+        scratch.stop_music(0.0);
+        scratch.stop_ambience(0.0);
+        scratch.voices.clear();
+        scratch.emitters.clear();
         match entry.bus {
             AudioBus::Music => {
-                self.play_music(slug, 0.0);
+                scratch.play_music(slug, 0.0);
             }
             AudioBus::Ambience => {
-                self.set_ambience(slug, 0.0);
+                scratch.set_ambience(slug, 0.0);
             }
             AudioBus::Ui => {
-                self.play_ui(slug, 1.0);
+                scratch.play_ui(slug, 1.0);
             }
             _ => {
-                self.play_sfx(slug, 0.0, 0.0, 1.0);
+                scratch.play_sfx(slug, 0.0, 0.0, 1.0);
             }
         }
-        Ok(self.render_offline_wav(duration_secs))
+        Ok(scratch.render_offline_wav(duration_secs))
+    }
+
+    /// [`AudioCenter::preview_wav`] under its older name. It used to start the asset on this
+    /// center and switch the luminaire hum off for good; it now leaves the center unchanged.
+    pub fn render_preview_wav(&mut self, slug: &str, duration_secs: f32) -> Result<Vec<u8>, String> {
+        self.preview_wav(slug, duration_secs)
     }
 
     fn next_white_noise(&mut self) -> f32 {
@@ -1484,7 +1694,8 @@ pub fn encode_wav_pcm16(interleaved: &[f32], sample_rate: u32, channels: u16) ->
     wav
 }
 
-fn synth_voice_sample(v: &ActiveVoice, clips: &HashMap<u16, Arc<AudioClip>>, noise: f32) -> [f32; 2] {
+/// One output frame of voice `v`; `dt` is the output frame time in seconds (`1 / sample rate`).
+fn synth_voice_sample(v: &ActiveVoice, clips: &HashMap<u16, Arc<StoredClip>>, noise: f32, dt: f64) -> [f32; 2] {
     let t64 = v.age * v.pitch as f64;
     let t = t64 as f32;
     match v.kind {
@@ -1492,7 +1703,7 @@ fn synth_voice_sample(v: &ActiveVoice, clips: &HashMap<u16, Arc<AudioClip>>, noi
             if let Some(clip) = clips.get(&id)
                 && !clip.is_empty()
             {
-                return clip.sample_stereo_at(t64, false);
+                return clip.sample_stereo_stepped(t64, false, dt * v.pitch as f64 * clip.sample_rate() as f64);
             }
             let env = (-t * 7.0).exp();
             let s = (t * 660.0 * std::f32::consts::TAU).sin() * env * 0.4;
@@ -1689,10 +1900,21 @@ impl AudioEngine {
         });
     }
 
+    /// Set the gain of the synthesized luminaire hum (60 / 120 / 240 Hz on the ambience bus):
+    /// `0.0` is off, and a value that is not finite counts as off; the gain is limited to
+    /// `0..=0.2`. The window app calls this every frame with the session's
+    /// `GameSession::ambient_hum_gain`, so a game picks the hum with `session.audio.ambient_hum`.
+    pub fn set_ambient_hum(&self, gain: f32) {
+        let gain = if gain.is_finite() { gain.clamp(0.0, 0.2) } else { 0.0 };
+        self.with_center(|ac| ac.ambient_hum_gain = gain);
+    }
+
     pub fn submit_cues(&self, cues: &[SoundCue], ambient_hum: f32) {
         self.submit_frame(cues, ambient_hum, 0.0);
     }
 
+    /// Trigger the frame's `cues`, feed the `threat` parameter, and set the luminaire hum gain to
+    /// `ambient_hum` as given (`0.0` for none).
     pub fn submit_frame(&self, cues: &[SoundCue], ambient_hum: f32, threat_level: f32) {
         if let Ok(mut ac) = self.center.lock() {
             ac.ambient_hum_gain = ambient_hum;
@@ -1735,7 +1957,8 @@ const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 /// so files with `LIST`, `JUNK`, `fact`, `cue ` or other chunks before or after the audio decode
 /// correctly. Supported encodings: integer PCM at 8 (unsigned), 16, 24 and 32 bits, IEEE float
 /// at 32 and 64 bits, and `WAVE_FORMAT_EXTENSIBLE` wrapping either. Channels beyond the first
-/// two are dropped; mono is copied to both sides. A `data` chunk whose declared size runs past
+/// two are dropped; a one-channel file gives a mono clip (`samples_right` empty, see
+/// [`AudioClip::channels`]). A `data` chunk whose declared size runs past
 /// the end of the file (as written by some streaming recorders) is read up to the end.
 pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, String> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
@@ -1816,12 +2039,13 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, String> {
     }
     let num_frames = data.len() / frame_bytes;
     let mut samples_left = Vec::with_capacity(num_frames);
-    let mut samples_right = Vec::with_capacity(num_frames);
+    // A one-channel file is a mono clip: its samples are stored once.
+    let mut samples_right = Vec::with_capacity(if channels >= 2 { num_frames } else { 0 });
     for frame in data.chunks_exact(frame_bytes) {
-        let l = decode(&frame[..bytes_per_sample]);
-        let r = if channels >= 2 { decode(&frame[bytes_per_sample..2 * bytes_per_sample]) } else { l };
-        samples_left.push(l);
-        samples_right.push(r);
+        samples_left.push(decode(&frame[..bytes_per_sample]));
+        if channels >= 2 {
+            samples_right.push(decode(&frame[bytes_per_sample..2 * bytes_per_sample]));
+        }
     }
     Ok(AudioClip { samples_left, samples_right, sample_rate })
 }
@@ -1836,7 +2060,41 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, String> {
 /// stream of each link is decoded and the others are dropped. A chained file whose links differ
 /// in channel count or sample rate is refused (one clip has one format). When the pages cannot
 /// be walked (junk before or between them), the bytes go to the decoder unchanged.
+///
+/// The clip is exactly as long as the stream's final granule position (the frames a decoder
+/// produces past it are dropped, so a loop wraps cleanly), a mono file gives a mono clip, and a
+/// damaged audio packet is skipped instead of failing the file: [`decode_ogg_report`] returns
+/// the same clip together with what was skipped.
 pub fn decode_ogg(bytes: &[u8]) -> Result<AudioClip, String> {
+    decode_ogg_report(bytes).map(|d| d.clip)
+}
+
+/// [`decode_ogg`] with a report ([`OggDecode`]): how many damaged Vorbis packets were skipped,
+/// whether decoding stopped before the end of the file, and how many frames past the final
+/// granule position were dropped.
+///
+/// A packet the decoder cannot read is skipped and the next one is decoded (as libvorbis does).
+/// An empty (zero-byte) packet holds no audio: it is passed over, costs no sample and is not
+/// damage ([`OggDecode::empty_packets`]). When the Ogg framing itself breaks (a bad page
+/// checksum, a file cut short) or a later chain link has a bad header, the audio decoded so far
+/// is returned with [`OggDecode::stopped_early`] set. It is an error when nothing could be
+/// decoded, or when more than 8 packets and more than a quarter of the (non-empty) audio
+/// packets had to be skipped.
+pub fn decode_ogg_report(bytes: &[u8]) -> Result<OggDecode, String> {
+    decode_ogg_with(bytes, OggMode::Pcm).map(|(d, _)| d)
+}
+
+/// What [`decode_ogg_with`] keeps: the samples, the packets a [`VorbisClip`] keeps, or both.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum OggMode {
+    Pcm,
+    Plan,
+    PcmAndPlan,
+}
+
+/// [`decode_ogg_report`] that can also record the stream's packets for a [`VorbisClip`]. With
+/// [`OggMode::Plan`] the returned clip holds no samples.
+pub(crate) fn decode_ogg_with(bytes: &[u8], mode: OggMode) -> Result<(OggDecode, Option<PacketPlan>), String> {
     // The page walk is advisory: when it fails, the original bytes are decoded as they are.
     let walk = ogg_pages(bytes).ok();
     let mut first_vorbis_ident = None;
@@ -1875,7 +2133,8 @@ pub fn decode_ogg(bytes: &[u8]) -> Result<AudioClip, String> {
             return Err(format!(
                 "chained Ogg file has Vorbis links in different formats ({ch0} ch {rate0} Hz \
                  in link {}, {ch} ch {rate} Hz in link {}); one clip plays one format: \
-                 convert it to a single stream, e.g. `ffmpeg -i in.ogg -c:a libvorbis out.ogg`",
+                 re-encode it as a single stream with any audio tool, e.g. \
+                 `ffmpeg -i in.ogg -c:a libvorbis out.ogg`",
                 i0 + 1,
                 i + 1
             ));
@@ -1908,23 +2167,21 @@ pub fn decode_ogg(bytes: &[u8]) -> Result<AudioClip, String> {
         };
         format!("Ogg Vorbis {stage} decode error: {e:?}{format}; if the file plays elsewhere, {OGG_CONVERT_HINT}")
     };
-    let mut reader = OggStreamReader::new(Cursor::new(input)).map_err(|e| fail("header", e))?;
-    let channels = reader.ident_hdr.audio_channels.max(1) as usize;
-    let sample_rate = reader.ident_hdr.audio_sample_rate;
-    let mut samples_left = Vec::new();
-    let mut samples_right = Vec::new();
-    while let Some(pkt) = reader.read_dec_packet_itl().map_err(|e| fail("packet", e))? {
-        for frame in pkt.chunks_exact(channels) {
-            let l = frame[0] as f32 / 32768.0;
-            let r = if channels >= 2 { frame[1] as f32 / 32768.0 } else { l };
-            samples_left.push(l);
-            samples_right.push(r);
-        }
-    }
-    Ok(AudioClip { samples_left, samples_right, sample_rate })
+    let decoded = match mode {
+        OggMode::Pcm => ogg_stream::decode_stream(input).map(|d| (d, None)),
+        _ => ogg_stream::plan_stream(input, mode == OggMode::PcmAndPlan),
+    };
+    decoded.map_err(|e| match e {
+        ogg_stream::StreamError::Header(e) => fail("header", e),
+        ogg_stream::StreamError::Packet(e) => fail("packet", e),
+        ogg_stream::StreamError::Damaged(skipped, packets) => format!(
+            "Ogg Vorbis packet decode error: {skipped} of {packets} audio packets are damaged and \
+             were skipped, which leaves too little audio to use; {OGG_CONVERT_HINT}"
+        ),
+    })
 }
 
-const OGG_CONVERT_HINT: &str = "convert it, e.g. `ffmpeg -i in.ogg -c:a libvorbis out.ogg`";
+const OGG_CONVERT_HINT: &str = "re-encode it as Ogg Vorbis or WAV with any audio tool (for example Audacity, or `ffmpeg -i in.ogg -c:a libvorbis out.ogg`)";
 
 /// One Ogg page as found by [`ogg_pages`]: byte ranges into the file and the header fields
 /// the stream filter needs.
@@ -2319,7 +2576,8 @@ mod tests {
         let clip = decode_wav(&wav).expect("decode");
         assert_eq!(clip.sample_rate, 22_050);
         assert_eq!(clip.samples_left, vec![0.5]);
-        assert_eq!(clip.samples_right, vec![0.5]);
+        assert_eq!(clip.right(), [0.5]);
+        assert!(clip.is_mono(), "a one-channel file is stored once");
     }
 
     #[test]
@@ -2430,7 +2688,7 @@ mod tests {
             [f32::NAN, 0.25, f32::INFINITY, f32::NEG_INFINITY].iter().flat_map(|s| s.to_le_bytes()).collect();
         let c32 = decode_wav(&test_wav(WAVE_FORMAT_IEEE_FLOAT, 1, 8_000, 32, &[], &f32s)).unwrap();
         assert_eq!(c32.samples_left, vec![0.0, 0.25, 0.0, 0.0]);
-        assert_eq!(c32.samples_right, vec![0.0, 0.25, 0.0, 0.0]);
+        assert_eq!(c32.right(), [0.0, 0.25, 0.0, 0.0]);
 
         let f64s: Vec<u8> = [f64::NAN, -0.5, f64::INFINITY, 1.0e300].iter().flat_map(|s| s.to_le_bytes()).collect();
         let c64 = decode_wav(&test_wav(WAVE_FORMAT_IEEE_FLOAT, 1, 8_000, 64, &[], &f64s)).unwrap();
@@ -2450,8 +2708,8 @@ mod tests {
     fn crossfade_deck_non_finite_fade_and_gain_do_not_poison_mix() {
         let sr = 8_000u32;
         let mut clips = HashMap::new();
-        clips.insert(911, Arc::new(AudioClip::from_mono(vec![0.4; sr as usize], sr)));
-        clips.insert(912, Arc::new(AudioClip::from_mono(vec![-0.4; sr as usize], sr)));
+        clips.insert(911, Arc::new(StoredClip::from(AudioClip::from_mono(vec![0.4; sr as usize], sr))));
+        clips.insert(912, Arc::new(StoredClip::from(AudioClip::from_mono(vec![-0.4; sr as usize], sr))));
 
         let mut deck = CrossfadeDeck::default();
         deck.play("a".into(), 911, 0.8, 0.0);

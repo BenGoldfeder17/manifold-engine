@@ -9,5 +9,6 @@ license-file.workspace = true
 manifold-core = { workspace = true }
 cpal = { workspace = true }
 lewton = { workspace = true }
+ogg = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }

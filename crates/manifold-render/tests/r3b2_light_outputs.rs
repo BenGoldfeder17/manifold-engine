@@ -128,7 +128,7 @@ fn physical_resolve_layout_matches_the_contract() {
 
     let phys = resolve_layout_entries(ShadingModel::Physical);
     let phys_ids: Vec<u32> = phys.iter().map(|e| e.binding).collect();
-    assert_eq!(phys_ids, (0..=13).collect::<Vec<_>>());
+    assert_eq!(phys_ids, (0..=14).collect::<Vec<_>>());
 
     let mut kinds = BTreeMap::new();
     for e in &phys {
@@ -147,6 +147,7 @@ fn physical_resolve_layout_matches_the_contract() {
     assert_eq!(kinds[&11], "texture");
     assert_eq!(kinds[&12], "texture");
     assert_eq!(kinds[&13], "sampler");
+    assert_eq!(kinds[&14], "texture");
 
     let module = naga::front::wgsl::parse_str(&resolve_shader_source_for(ShadingModel::Physical)).expect("parse");
     for (_, gv) in module.global_variables.iter() {

@@ -274,7 +274,7 @@ authored = true
     assert_ne!(g_glass.flags[0] & MESH_MAT_TRANSMISSIVE, 0);
     assert_eq!((g_glass.flags[1] >> MESH_MAT_TRANSMISSION_SHIFT) & 0xFF, 128);
 
-    // Part 1 (Glass) triangles carry bit 28 (TRI_FLAG_TRANSMISSIVE) and glass_id in bits 16-27.
+    // Part 1 (Glass) triangles carry bit 28 (TRI_FLAG_TRANSMISSIVE) and glass_id in bits 16-25.
     let posed = m.posed_triangles(0, 0.0);
     assert_eq!(posed[0].material & TRI_FLAG_TRANSMISSIVE, 0);
     assert_eq!((posed[0].material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK, u32::from(body_id));
@@ -298,7 +298,8 @@ authored = true
 #[test]
 fn the_table_overflows_to_none_with_a_warning() {
     let mut reg = AssetRegistry::empty();
-    let make_emissive = |id: &str, mat_name: &str| {
+    // Identical materials share one entry (issue #153), so each mesh gets its own emission.
+    let make_emissive = |id: &str, mat_name: &str, glow: f32| {
         let mut pb = PartBuilder::new(0);
         pb.add_box([-0.2, -0.2, 0.0], [0.2, 0.2, 0.4], [1.0; 4], 0.5, 1.0);
         let mut part = pb.finish();
@@ -317,19 +318,20 @@ fn the_table_overflows_to_none_with_a_warning() {
         )
         .with_materials(vec![MeshMaterial {
             name: mat_name.into(),
-            emissive: [1.0, 0.5, 0.2],
+            emissive: [glow, 0.5, 0.2],
+            metallic: 1.0,
             ..MeshMaterial::default()
         }])
     };
 
     for i in 0..(MESH_MATERIAL_COUNT - 1) {
-        reg.add_mesh(make_emissive(&format!("em_{i}"), "glow"), false).unwrap();
+        reg.add_mesh(make_emissive(&format!("em_{i}"), "glow", 1.0 + i as f32), false).unwrap();
     }
     assert_eq!(reg.mesh_materials.len(), MESH_MATERIAL_COUNT);
     let rev_before = reg.mesh_materials_revision();
     let warns_before = reg.warnings.len();
 
-    reg.add_mesh(make_emissive("overflow_mesh", "overflow_mat"), false).unwrap();
+    reg.add_mesh(make_emissive("overflow_mesh", "overflow_mat", 0.5), false).unwrap();
     assert_eq!(reg.mesh_materials.len(), MESH_MATERIAL_COUNT);
     assert_eq!(reg.mesh_materials_revision(), rev_before, "failed entry must not bump revision");
     assert_eq!(reg.mesh("overflow_mesh").unwrap().material_ids, vec![0]);
@@ -360,7 +362,8 @@ fn reimport_keeps_material_keys() {
         subsurface: None,
         normal_convention: Some(MeshNormalConvention::DirectX),
         sampled_emitter: None,
-        unknown: Default::default(),
+        emits_light: None,
+        ..Default::default()
     });
     catalog_io::write_manifest(&assets_dir, manifest).unwrap();
 

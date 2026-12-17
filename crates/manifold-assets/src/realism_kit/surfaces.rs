@@ -3,10 +3,10 @@
 
 use super::manifest::KitSurfaceEntry;
 use super::maps::{encode_png_gray16, encode_png_rgba8, height_to_normal_map};
-use super::noise::{box_blur_wrap, fbm2_periodic, value_noise2_periodic, value_noise2_periodic_xy};
+use super::noise::{box_blur_wrap, fbm2_periodic, fbm2_periodic_xy, value_noise2_periodic};
 use super::{KitGroup, KitOptions, KitProfile, KitSink, group_rng};
 use crate::materials::{bake_pbr_texture_maps, builtin_material_defs};
-use crate::math::{linear_to_srgb, srgb_to_linear};
+use crate::math::{linear_to_srgb_u8, srgb_to_linear, srgb_u8_to_linear};
 use manifold_core::rng::hash3;
 use std::collections::BTreeMap;
 
@@ -91,7 +91,8 @@ impl SurfaceKind {
 pub struct SurfaceSet {
     pub kind: SurfaceKind,
     pub size: u32,
-    /// sRGB RGBA8.
+    /// sRGB RGBA8 base colour with no baked occlusion (crevice darkening is in `orm` only, where
+    /// the renderer applies it once).
     pub albedo: Vec<u8>,
     /// Linear RGBA8 OpenGL ("green up") tangent-space normal map derived from `height`.
     pub normal: Vec<u8>,
@@ -184,14 +185,7 @@ pub fn build_surface(kind: SurfaceKind, size: u32, seed: u32) -> Result<SurfaceS
                     0.1 + 0.7 * structure[idx] + 0.2 * (0.5 + 0.5 * d)
                 }
                 SurfaceKind::OakPlanks => {
-                    let mut sum = 0.0f32;
-                    let mut amp = 1.0f32;
-                    for k in 0..3u32 {
-                        let nv = value_noise2_periodic_xy(u, v, 192u32 << k, 6u32 << k, seed.wrapping_add(k));
-                        sum += amp * (2.0 * nv - 1.0);
-                        amp *= 0.5;
-                    }
-                    let gr = 0.5 + 0.5 * sum;
+                    let gr = 0.5 + 0.5 * fbm2_periodic_xy(u, v, 192, 6, 3, 2, 0.5, seed);
                     0.05 + 0.8 * structure[idx] + 0.15 * gr
                 }
                 SurfaceKind::Concrete => {
@@ -317,9 +311,9 @@ pub fn build_surface(kind: SurfaceKind, size: u32, seed: u32) -> Result<SurfaceS
                 [srgb_to_linear(p[0]), srgb_to_linear(p[1]), srgb_to_linear(p[2])]
             } else {
                 [
-                    srgb_to_linear(base.albedo_rgba[o] as f32 / 255.0),
-                    srgb_to_linear(base.albedo_rgba[o + 1] as f32 / 255.0),
-                    srgb_to_linear(base.albedo_rgba[o + 2] as f32 / 255.0),
+                    srgb_u8_to_linear(base.albedo_rgba[o]),
+                    srgb_u8_to_linear(base.albedo_rgba[o + 1]),
+                    srgb_u8_to_linear(base.albedo_rgba[o + 2]),
                 ]
             };
 
@@ -330,10 +324,11 @@ pub fn build_surface(kind: SurfaceKind, size: u32, seed: u32) -> Result<SurfaceS
                 lin[2] *= stain;
             }
 
-            let ao_mul = 0.55 + 0.45 * ao;
-            albedo[o] = (linear_to_srgb((lin[0] * ao_mul).clamp(0.0, 1.0)) * 255.0).round() as u8;
-            albedo[o + 1] = (linear_to_srgb((lin[1] * ao_mul).clamp(0.0, 1.0)) * 255.0).round() as u8;
-            albedo[o + 2] = (linear_to_srgb((lin[2] * ao_mul).clamp(0.0, 1.0)) * 255.0).round() as u8;
+            // Occlusion goes into ORM.r only: the renderer multiplies it in, so darkening the
+            // albedo here as well would count every crevice twice.
+            albedo[o] = linear_to_srgb_u8(lin[0]);
+            albedo[o + 1] = linear_to_srgb_u8(lin[1]);
+            albedo[o + 2] = linear_to_srgb_u8(lin[2]);
             albedo[o + 3] = 255;
 
             let base_rough = if kind == SurfaceKind::GravelSoil && pebble_ids[idx] != u32::MAX {

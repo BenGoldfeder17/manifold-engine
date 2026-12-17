@@ -130,6 +130,30 @@ pub fn edge_floor_z(cell: &Cell, e: u8) -> f32 {
     cell.floor.at(m[0], m[1])
 }
 
+/// True when the floor continues across edge `e2` of `cell`: the edge is `Open`, linked, the
+/// neighbour links back through the same edge pair, and the two floor planes agree at the shared
+/// edge's midpoint (the edge lift `dz` included) within
+/// [`FLOOR_CONTINUES_MAX_STEP`](crate::consts::FLOOR_CONTINUES_MAX_STEP). A real step fails the
+/// midpoint test; two twisted terrain planes (`WorldBuilder::set_floor_heights`) pass it and
+/// differ only towards the edge's ends. Twin of `entry_floor_continues` in `march.wgsl`.
+pub fn entry_floor_continues(world: &crate::world::World, cell: crate::world::CellId, e2: u8) -> bool {
+    use crate::world::EdgeKind;
+    if (cell as usize) >= world.len() || e2 > 3 {
+        return false;
+    }
+    let b = world.cell(cell);
+    let be = &b.edges[e2 as usize];
+    if !be.linked() || be.kind != EdgeKind::Open || (be.to as usize) >= world.len() || be.to_edge > 3 {
+        return false;
+    }
+    let a = world.cell(be.to);
+    let ae = &a.edges[be.to_edge as usize];
+    if ae.to != cell || ae.kind != EdgeKind::Open || ae.to_edge != e2 || ae.flip != be.flip {
+        return false;
+    }
+    (edge_floor_z(b, e2) + be.dz - edge_floor_z(a, be.to_edge)).abs() <= crate::consts::FLOOR_CONTINUES_MAX_STEP
+}
+
 /// Enumerate all solid AABBs inside `cell` (wall slabs, jambs, sills, lintels, exit doors, pillars, props).
 pub fn cell_boxes(cell: &Cell) -> Boxes {
     let dummy = SolidBox { lo: [0.0; 3], hi: [0.0; 3], tag: Tag::Prop { part: 0 } };

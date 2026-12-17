@@ -5,7 +5,8 @@ use crate::{RenderConfig, Renderer, ShadingModel};
 use manifold_assets::mesh_texture::{MeshTexClass, mesh_tex_class};
 use manifold_assets::{
     DeformBvhMeta, GpuBvhNode, GpuMeshInst, GpuMeshTri, INST_CUTOUT_LEVEL_MASK, INST_CUTOUT_LEVEL_SHIFT,
-    INST_FLAG_SHADOW_ONLY, INST_FLAG_VIEWMODEL, MAX_LEAF_TRIS, MESH_TEX_SIZE, MeshGpuFrame, invert_c2l,
+    INST_FLAG_NO_PRIMARY, INST_FLAG_SHADOW_ONLY, INST_FLAG_VIEWMODEL, MAX_LEAF_TRIS, MESH_TEX_SIZE, MeshGpuFrame,
+    invert_c2l,
 };
 use manifold_core::topo::{pass_sight, unfold_within};
 use manifold_core::view::Camera;
@@ -312,7 +313,7 @@ impl InstancePrep {
 
         for (sorted_idx, (inst, &orig_idx)) in sorted_insts.iter().zip(orig_order.iter()).enumerate() {
             let key = frame.instance_motion_key(orig_idx);
-            if key == 0 || (inst.meta[2] & (INST_FLAG_VIEWMODEL | INST_FLAG_SHADOW_ONLY)) != 0 {
+            if key == 0 || (inst.meta[2] & (INST_FLAG_VIEWMODEL | INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_PRIMARY)) != 0 {
                 continue;
             }
             let Some(cur_l2c) = invert_c2l(inst) else {
@@ -619,6 +620,7 @@ mod tests {
             c2l_row1: [0.0, 1.0, 0.0, 0.0],
             c2l_row2: [0.0, 0.0, 1.0, 0.0],
             meta: [i as u32, 1, 0, 0],
+            extra: [0; 4],
         });
         let before = bytemuck::cast_slice::<_, u8>(&insts).to_vec();
         let empty = MeshGpuFrame::default();

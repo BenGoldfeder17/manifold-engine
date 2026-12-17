@@ -6,7 +6,7 @@ use bytemuck::{Pod, Zeroable};
 
 pub const LIGHTS_PER_CELL: usize = 4;
 
-/// 208-byte GPU cell record matching `struct Cell` in [`crate::wgsl::prelude`].
+/// 224-byte GPU cell record matching `struct Cell` in [`crate::wgsl::prelude`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct GpuCell {
@@ -25,7 +25,22 @@ pub struct GpuCell {
     /// values (low 16 bits x); `z` the offset's `f32` bits. `w` = UV origin ([`pack_uv_origin`]:
     /// bits 0-7 x, 8-15 y, 16-17 turn, 18 mirror, 19-31 zero). Bits 9-15 and 24-31 of `x` are
     /// reserved and written 0.
+    ///
+    /// A cell with a valid [`crate::world::FloorSplat`] packs that instead (`x` bit 9 set, which
+    /// no floor blend sets): `x` bits 0-7 layer 0's material, bit 8 set when layer 1 is corner
+    /// weights and clear when it is a line layer ([`crate::world::FloorLine`]), bits 10-15
+    /// noise as `round(noise * 63)`, bits 16-23 sharpness as `round(sharpness * 255)`, bits
+    /// 24-31 layer 1's material; `y` the four corner weights of layer 0 (corner `k` in byte
+    /// `k`); `z` those of layer 1, or its line word ([`crate::splat::unpack_line_t`]). `w` is
+    /// the UV origin as above, except that bits 24-31 hold the splat's height-blend strength as
+    /// `round(height_blend * 255)` ([`crate::world::FloorSplat::height_blend`]; zero without
+    /// height blending).
     pub floor_blend: [u32; 4],
+    /// The cell's [`crate::world::WaterSurface`] (all zero without one or with one that fails its
+    /// check): `x`, `y`, `z` the `f32` bits of the plane's `z`, `gx`, `gy`; `w` bits 0-7 the
+    /// deep-water material, bit 8 enabled, bits 16-23 clarity as `round(clarity * 32)` (1..=255),
+    /// bits 24-31 ripple as `round(ripple * 255)`; bits 9-15 are reserved and written 0.
+    pub water: [u32; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -106,17 +121,11 @@ pub fn pack_cell(world: &World, bake: &LightBake, id: CellId) -> GpuCell {
             if l.src != NO_CELL && (l.src as usize) < world.len() { world.cell(l.src).light_profile } else { 0 };
         g.light_src[k] = pack_light_src(l.src, profile);
     }
-    if let Some(b) = c.floor_blend.filter(|b| b.check().is_ok()) {
-        let snorm = |v: f32| (v * 32767.0).round() as i16 as u16 as u32;
-        let width = (b.width.clamp(0.0, 0.5) / 0.5 * 255.0).round() as u32;
-        g.floor_blend = [
-            b.mat as u32 | 0x100 | (width << 16),
-            snorm(b.angle.cos()) | (snorm(b.angle.sin()) << 16),
-            b.offset.to_bits(),
-            0,
-        ];
+    g.floor_blend[..3].copy_from_slice(&crate::splat::floor_words(c));
+    g.floor_blend[3] = crate::splat::floor_word_w(c);
+    if let Some(w) = c.water.filter(|w| w.check().is_ok()) {
+        g.water = w.pack();
     }
-    g.floor_blend[3] = pack_uv_origin(&c.uv_origin);
     g
 }
 
@@ -135,10 +144,11 @@ pub fn unpack_edge_visuals(g: &GpuCell, e: usize) -> crate::visuals::EdgeVisuals
 
 /// Weight of a packed cell's second floor material at cell-local floor point `p`: 0 = the
 /// cell's `floor_mat`, 1 = the blend's material (the CPU twin of the WGSL `cell_floor_blend_t`,
-/// computed from the packed words). 0 everywhere for a cell without a blend.
+/// computed from the packed words). 0 everywhere for a cell without a blend, and for a cell
+/// with a floor splat (read those with [`unpack_floor_weights`], which covers both).
 pub fn unpack_floor_blend_t(g: &GpuCell, p: [f32; 2]) -> f32 {
     let [x, y, z, _] = g.floor_blend;
-    if x & 0x100 == 0 {
+    if x & 0x300 != 0x100 {
         return 0.0;
     }
     let snorm = |v: u32| (v as u16 as i16 as f32 / 32767.0).max(-1.0);
@@ -154,6 +164,9 @@ pub fn unpack_floor_blend_t(g: &GpuCell, p: [f32; 2]) -> f32 {
         0.0
     }
 }
+
+pub use crate::splat::{unpack_floor_mat_at, unpack_floor_weights};
+pub use crate::water::unpack_water;
 
 /// `floor_blend.w` of a packed cell: bits 0-7 origin x, 8-15 origin y, 16-17 quarter turn
 /// (`turn & 3`), 18 mirror, 19-31 zero.

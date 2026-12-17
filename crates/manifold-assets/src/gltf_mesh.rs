@@ -7,17 +7,20 @@
 
 use crate::bvh::{BuiltBvh, GpuMeshTri, MESH_TEX_SIZE, NO_MESH_TEX, build_bvh};
 use crate::math::{
-    MAT4_IDENTITY, Mat4, QUAT_IDENTITY, Quat, cross3, dot3, lerp3, mat4_from_trs, mat4_mul, mat4_transform_dir,
-    mat4_transform_point, normalize3, oct_decode_snorm16, oct_encode_snorm16, pack_rgba_f32, pack_rough_emit,
-    pack_tri_material, quat_normalize, quat_slerp, sub3,
+    MAT4_IDENTITY, Mat4, QUAT_IDENTITY, Quat, cross3, dot3, lerp3, mat4_from_trs, mat4_mul, mat4_transform_point,
+    normalize3, pack_rgba_f32, pack_rough_emit, quat_normalize, quat_slerp, sub3,
 };
 use crate::mesh_texture::{HUGE_MESH_TEX_BYTES, LARGE_MESH_TEX_BYTES, MeshTexClass, mesh_tex_class, mesh_tex_index};
 use crate::opacity_micromap::pack_opacity_micromap;
-use crate::tangents::pack_tri_tangents;
-use crate::tri_material_bits::pack_material_bits;
+use crate::pose_eval::{NodeScratch, PoseScratch, with_pose_scratch};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
+
+mod bounds;
+mod builder;
+mod refresh;
+mod validate;
 
 pub use crate::gltf_export::export_glb;
 pub use crate::gltf_import::{
@@ -27,6 +30,10 @@ pub use crate::gltf_import::{
     load_gltf_from_bytes, load_gltf_from_path, load_gltf_path, load_gltf_path_split_with_limits,
     load_gltf_path_split_with_report, load_gltf_path_with_options, load_gltf_path_with_report, split_mesh_asset,
 };
+pub use bounds::MeshBounds;
+#[doc(hidden)]
+pub use bounds::bounds_pose_evaluations;
+pub use builder::MeshBuilder;
 
 /// Size in bytes of one `256x256` RGBA8 mesh texture layer.
 pub const MESH_TEX_BYTES: usize = (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize;
@@ -263,6 +270,14 @@ impl Interpolation {
     }
 }
 
+/// Keyframe values of one [`AnimChannel`]: the node's local translation, rotation or scale at each
+/// key (relative to its parent).
+///
+/// A channel **replaces** that component of the node's own transform while its clip plays; the
+/// values are not offsets added to the node's rest value. To move a node resting at `[0, 0, 1]`
+/// up by 0.25 the key is `[0, 0, 1.25]`, and to turn a node from its rest rotation the key is
+/// `quat_mul(rest, delta)` ([`crate::math::quat_mul`]). Components without a channel in the clip
+/// keep the node's own value.
 #[derive(Clone, Debug)]
 pub enum ChannelValues {
     Translation(Vec<[f32; 3]>),
@@ -283,8 +298,11 @@ impl ChannelValues {
     }
 }
 
+/// Keyframes of one component (translation, rotation or scale) of one node. The sampled value
+/// replaces the node's own, see [`ChannelValues`].
 #[derive(Clone, Debug)]
 pub struct AnimChannel {
+    /// Index into [`MeshAsset::nodes`].
     pub node_idx: usize,
     pub times: Vec<f32>,
     pub values: ChannelValues,
@@ -333,11 +351,18 @@ impl AnimationClip {
     }
 }
 
+/// One node of a mesh's hierarchy. `translation`, `rotation` and `scale` are its rest transform
+/// relative to its parent (the rest pose, [`MeshAsset::rest_triangles`]). An animation channel
+/// replaces the component it targets while its clip plays (see [`ChannelValues`]); the others
+/// keep these values.
 #[derive(Clone, Debug)]
 pub struct MeshNode {
     pub name: String,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
+    /// A local matrix given by an imported file in place of translation / rotation / scale. It is
+    /// used while no channel of the playing clip targets the node; as soon as one does, the node
+    /// is posed from `translation`, `rotation` and `scale` (with the channel's values) instead.
     pub base_matrix: Option<Mat4>,
     pub translation: [f32; 3],
     pub rotation: Quat,
@@ -361,6 +386,10 @@ pub struct MeshVertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+    /// Vertex colour and alpha. Drawn per vertex only in a part whose
+    /// [`PartSurface::vertex_colors`] is set, where it is sRGB-encoded like [`StaticTri::rgba`];
+    /// otherwise the triangle's `rgba` is the colour drawn and this is only kept as authored
+    /// (linear for an imported glTF part, which the importer bakes into a texture or averages).
     pub color: [f32; 4],
 }
 
@@ -370,7 +399,9 @@ pub struct MeshVertex {
 pub struct StaticTri {
     pub indices: [u32; 3],
     /// Index into [`MeshAsset::textures`]; with [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] set,
-    /// the other bits index [`MeshAsset::large_textures`]; or [`NO_MESH_TEX`].
+    /// the other bits index [`MeshAsset::large_textures`]; or [`NO_MESH_TEX`]. A word made with
+    /// [`crate::shared_layer`] names a layer of the registry instead (one added with
+    /// `AssetRegistry::add_texture_layer_of_kind` and shared by many meshes).
     pub tex_layer: u32,
     /// sRGB-encoded base colour and alpha (RGBA8), multiplied with the texture.
     pub rgba: u32,
@@ -384,6 +415,11 @@ pub struct StaticTri {
 
 #[derive(Clone, Debug)]
 pub struct MeshPart {
+    /// The node this part is attached to. The part's vertices are in that node's space: the
+    /// node's world transform (its own translation, rotation and scale on top of its parents')
+    /// is applied to them, so a vertex at `[0.1, 0, 0]` on a node at `[1, 0, 0]` is at
+    /// `[1.1, 0, 0]`, and the part turns about the node's origin. Skinned parts are the
+    /// exception (see [`MeshAsset::skin`]).
     pub node_idx: usize,
     pub vertices: Vec<MeshVertex>,
     pub tris: Vec<StaticTri>,
@@ -396,13 +432,38 @@ pub struct MeshPart {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PartSurface {
     /// 1-based index into [`MeshAsset::materials`]; `0` = none (procedural parts, or primitives
-    /// with the glTF default material).
+    /// with the glTF default material). When that material is in the GPU material table
+    /// ([`crate::MeshMaterial::needs_table_entry`]), physical shading takes roughness, metallic and
+    /// emission from the material and ignores the triangles' own values ([`StaticTri::rough_emit`]
+    /// and [`StaticTri::metallic`]), on primary hits, reflections, bounce light and probes alike; the
+    /// triangle colour and base texture still apply, and nothing is multiplied together (see
+    /// [`crate::MeshMaterial`]). A material that is not in the table is not used.
     pub material: u16,
     /// Per-vertex `TANGENT` attributes in glTF space before the node transform (`w` = bitangent
     /// sign); empty, or exactly `MeshPart::vertices.len()` entries.
     pub tangents: Vec<[f32; 4]>,
     /// `true` when the imported primitive had no `TEXCOORD` accessor for its material's UV set.
     pub uvs_missing: bool,
+    /// The part is a two-sided sheet (cloth, a leaf card, a sign): its triangles get
+    /// [`crate::TRI_FLAG_DOUBLE_SIDED`]. Every mesh triangle is drawn from both sides whatever this
+    /// says (the shading normal is turned toward the viewer); the flag tells light probes that the
+    /// back of the sheet is a real surface and not the inside of a solid, so a probe next to it is
+    /// not treated as buried. A part whose [`crate::MeshMaterial::double_sided`] is set counts too.
+    /// Set it with [`PartBuilder::set_double_sided`].
+    pub double_sided: bool,
+    /// Draw [`MeshVertex::color`] per vertex, interpolated across each triangle, instead of one
+    /// colour per triangle. The vertex colours are then sRGB-encoded like [`StaticTri::rgba`], which
+    /// stays the triangle's flat colour for the readers that want one (emitters, cut-out alpha).
+    /// Stored at 7 bits per channel (see [`crate::vertex_color`]). A triangle keeps its flat colour
+    /// when the part has vertex tangents or the triangle is a textured cut-out, because those need
+    /// the same storage. Set by [`PartBuilder::add_tri_colors`] / [`PartBuilder::add_quad_colors`].
+    pub vertex_colors: bool,
+    /// The part is a line (wires, strings, stitching): its triangles are the faces of thin proxy
+    /// prisms around the line's segments, each vertex's `uv` holding the line's true radius and the
+    /// prism's circumradius, and rays test each segment's capsule instead of the faces (drawn at
+    /// least one traced pixel wide for camera rays and blended by its coverage in physical
+    /// shading). Built by [`crate::line::LineBuilder`]; see [`crate::line`].
+    pub line: bool,
 }
 
 /// Most joint influences per vertex (glTF `JOINTS_0` / `WEIGHTS_0`).
@@ -463,7 +524,10 @@ pub struct MeshAsset {
     pub nodes: Vec<MeshNode>,
     pub roots: Vec<usize>,
     pub parts: Vec<MeshPart>,
-    /// Every animation clip; clip 0 is what [`MeshAsset::pose_bvh`] plays.
+    /// Every animation clip; clip 0 is what [`MeshAsset::pose_bvh`] plays. The sizing and
+    /// [`MeshAsset::rest_bvh`] are computed for the clips present when the mesh was finished: add
+    /// clips afterwards with [`MeshAsset::add_animation`] / [`MeshAsset::add_animations`], or call
+    /// [`MeshAsset::refresh`] after editing this list by hand.
     pub animations: Vec<AnimationClip>,
     /// The mesh's own `256x256` RGBA8 texture layers (shared with [`crate::AssetRegistry`] via
     /// `Arc` so adding a mesh or cloning a registry copies pointers, not bytes);
@@ -471,7 +535,8 @@ pub struct MeshAsset {
     pub textures: Vec<Arc<[u8]>>,
     /// Offset of `textures[0]` in the GPU texture array; set by `AssetRegistry::add_mesh` (or by the
     /// legacy loaders that append to a caller-provided list). When `textures` is empty, triangle
-    /// layers are taken as absolute GPU layers plus this offset.
+    /// layers are taken as absolute GPU layers plus this offset. Words made with
+    /// [`crate::shared_layer`] never get the offset, whether or not the mesh owns layers.
     pub tex_base: u32,
     /// The mesh's own `1024x1024` RGBA8 layers for the large texture array (shared with
     /// [`crate::AssetRegistry`] via `Arc`); a triangle whose `tex_layer` has
@@ -518,6 +583,13 @@ pub struct MeshAsset {
     /// When `Some`, `skin.parts.len() == self.parts.len()` and each skinned part ignores its node's
     /// own transform (glTF 2.0 rule).
     pub skin: Option<MeshSkin>,
+    /// Which poses the sizing bounds are taken over ([`MeshBounds::Animation`] by default; set
+    /// through [`MeshBuilder::rest_pose_bounds`], or here before [`MeshAsset::refresh`]).
+    pub sizing_bounds: MeshBounds,
+    /// Fingerprint of the clips and skin the normalisation was last computed for (see
+    /// [`MeshAsset::needs_refresh`]).
+    #[doc(hidden)]
+    pub sized_stamp: u64,
 }
 
 /// Normalised rest-pose bounding box and centroid of one triangle in local engine cells.
@@ -575,7 +647,10 @@ impl MeshAsset {
     ///
     /// Sizing rule: the bounds are taken over the whole animation (every clip, sampled at each
     /// keyframe time plus 24 uniform times, at most 256 samples per clip), or over the rest pose
-    /// when there is no animation. The model is centred on X/Y, its lowest point is put at `z = 0`,
+    /// when there is no animation. Only vertex positions are posed for this, once per sample.
+    /// [`MeshAsset::with_skin`] measures again with the skin applied; [`MeshBuilder`] takes nodes,
+    /// parts, clips, textures, materials and skin together and measures once, and its
+    /// [`MeshBuilder::rest_pose_bounds`] measures the rest pose only. The model is centred on X/Y, its lowest point is put at `z = 0`,
     /// and it is scaled so its height equals `target_height`; when the height is degenerate (below
     /// 1/1000 of the largest extent, e.g. a flat plane) the largest extent is scaled to
     /// `target_height` instead. Any positive finite height is honoured, however small; zero,
@@ -645,57 +720,37 @@ impl MeshAsset {
         category: impl Into<String>,
         description: impl Into<String>,
         coord_space: CoordSpace,
+        nodes: Vec<MeshNode>,
+        parts: Vec<MeshPart>,
+        animations: Vec<AnimationClip>,
+        textures: Vec<Vec<u8>>,
+        options: MeshImportOptions,
+    ) -> Self {
+        let mut tmp =
+            Self::assemble(id, category, description, coord_space, nodes, parts, animations, textures, options);
+        tmp.compute_normalization();
+        tmp
+    }
+
+    /// The mesh with its node links and clip names put in order, not yet sized (`norm_offset` 0,
+    /// `norm_scale` 1) and with an empty [`MeshAsset::rest_bvh`]: what every `finish_*` function
+    /// and [`MeshBuilder::build`] start from.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn assemble(
+        id: impl Into<String>,
+        category: impl Into<String>,
+        description: impl Into<String>,
+        coord_space: CoordSpace,
         mut nodes: Vec<MeshNode>,
         parts: Vec<MeshPart>,
         mut animations: Vec<AnimationClip>,
         textures: Vec<Vec<u8>>,
         options: MeshImportOptions,
     ) -> Self {
-        for n in &mut nodes {
-            n.children.clear();
-        }
-        let n_nodes = nodes.len();
-        for (idx, node) in nodes.iter_mut().enumerate() {
-            if node.parent.is_some_and(|p| p >= n_nodes || p == idx) {
-                node.parent = None;
-            }
-        }
-        // Break any remaining parent cycles in O(n) time so every node is reachable from `roots`.
-        let mut stamp = vec![0usize; n_nodes];
-        let mut cur_stamp = 0usize;
-        for start in 0..n_nodes {
-            if stamp[start] != 0 {
-                continue;
-            }
-            cur_stamp += 1;
-            let mut cur = start;
-            while stamp[cur] == 0 {
-                stamp[cur] = cur_stamp;
-                let Some(p) = nodes[cur].parent else {
-                    break;
-                };
-                if stamp[p] == cur_stamp {
-                    nodes[cur].parent = None;
-                    break;
-                }
-                cur = p;
-            }
-        }
-        let mut roots = Vec::new();
-        for idx in 0..n_nodes {
-            if let Some(p) = nodes[idx].parent {
-                nodes[p].children.push(idx);
-            } else {
-                roots.push(idx);
-            }
-        }
-        for (i, clip) in animations.iter_mut().enumerate() {
-            if clip.name.trim().is_empty() {
-                clip.name = format!("clip{i}");
-            }
-        }
+        let roots = link_nodes(&mut nodes);
+        name_unnamed_clips(&mut animations);
 
-        let mut tmp = Self {
+        Self {
             id: id.into(),
             category: category.into(),
             description: description.into(),
@@ -721,10 +776,9 @@ impl MeshAsset {
             import: options,
             rest_bvh: BuiltBvh::empty(),
             skin: None,
-        };
-
-        tmp.compute_normalization();
-        tmp
+            sizing_bounds: MeshBounds::Animation,
+            sized_stamp: 0,
+        }
     }
 
     /// Recompute [`MeshAsset::norm_offset`], [`MeshAsset::norm_scale`], [`MeshAsset::target_height`]
@@ -770,6 +824,7 @@ impl MeshAsset {
                 self.target_height = if h.is_finite() && h > 0.0 { h } else { FALLBACK_TARGET_HEIGHT };
             }
         }
+        self.sized_stamp = self.sizing_stamp();
     }
 
     /// Map a point from the file's coordinate space (glTF Y-up scene space, after the node
@@ -818,6 +873,22 @@ impl MeshAsset {
         }
     }
 
+    /// [`MeshAsset::compute_rest_bvh`] for a mesh of a registry: the opacity micro-maps are read
+    /// from the registry's layer lists, so triangles on shared layers get them too.
+    pub(crate) fn compute_rest_bvh_with(
+        &self,
+        src: &crate::opacity_micromap::LayerSource<'_>,
+        cache: &mut crate::opacity_micromap::PyramidCache,
+    ) -> BuiltBvh {
+        if self.is_animated() {
+            build_bvh(&self.posed_triangles(0, 0.0))
+        } else {
+            let mut tris = self.normalized(self.evaluate_raw_tris(None, 0.0));
+            crate::opacity_micromap::fill_micromaps_from(&mut tris, src, cache);
+            build_bvh(&tris)
+        }
+    }
+
     /// Attach skinning data (from the importer, or built in code) and size the mesh again over its
     /// animation, skinning applied. Call after every other `with_*` that changes triangles or
     /// textures, as this recomputes [`MeshAsset::rest_bvh`].
@@ -834,84 +905,26 @@ impl MeshAsset {
     }
 
     pub(crate) fn with_skin_without_bvh(mut self, skin: MeshSkin) -> Result<Self, String> {
-        if skin.parts.len() != self.parts.len() {
-            return Err(format!(
-                "mesh '{}': skin.parts has {} entries but mesh has {} parts",
-                self.id,
-                skin.parts.len(),
-                self.parts.len()
-            ));
-        }
-        for (si, s) in skin.skins.iter().enumerate() {
-            if s.inverse_bind.len() != s.joints.len() {
-                return Err(format!(
-                    "mesh '{}': skin #{si} ('{}') has {} inverse bind matrices for {} joints",
-                    self.id,
-                    s.name,
-                    s.inverse_bind.len(),
-                    s.joints.len()
-                ));
-            }
-            for (ji, &node_idx) in s.joints.iter().enumerate() {
-                if node_idx >= self.nodes.len() {
-                    return Err(format!(
-                        "mesh '{}': skin #{si} ('{}') joint {ji} names node {node_idx} (mesh has {} nodes)",
-                        self.id,
-                        s.name,
-                        self.nodes.len()
-                    ));
-                }
-            }
-            for (ji, ibm) in s.inverse_bind.iter().enumerate() {
-                if !ibm.iter().flatten().all(|v| v.is_finite()) {
-                    return Err(format!(
-                        "mesh '{}': skin #{si} ('{}') inverse bind matrix {ji} contains a non-finite value",
-                        self.id, s.name
-                    ));
-                }
-            }
-        }
-        for (pi, opt_ps) in skin.parts.iter().enumerate() {
-            let Some(ps) = opt_ps else {
-                continue;
-            };
-            let Some(s) = skin.skins.get(ps.skin) else {
-                return Err(format!(
-                    "mesh '{}': part {pi} references skin {} (only {} skins)",
-                    self.id,
-                    ps.skin,
-                    skin.skins.len()
-                ));
-            };
-            let vcount = self.parts[pi].vertices.len();
-            if ps.joints.len() != vcount || ps.weights.len() != vcount {
-                return Err(format!(
-                    "mesh '{}': part {pi} has {vcount} vertices but skin has {} joints and {} weights",
-                    self.id,
-                    ps.joints.len(),
-                    ps.weights.len()
-                ));
-            }
-            let njoints = s.joints.len();
-            for (vi, (js, ws)) in ps.joints.iter().zip(&ps.weights).enumerate() {
-                for k in 0..MAX_SKIN_INFLUENCES {
-                    let w = ws[k];
-                    if !w.is_finite() || w < 0.0 {
-                        return Err(format!(
-                            "mesh '{}': part {pi} vertex {vi} influence {k} has invalid weight {w}",
-                            self.id
-                        ));
-                    }
-                    if w != 0.0 && (js[k] as usize) >= njoints {
-                        return Err(format!(
-                            "mesh '{}': part {pi} vertex {vi} names joint {} but skin '{}' has {njoints} joints",
-                            self.id, js[k], s.name
-                        ));
-                    }
-                }
-            }
-        }
+        self.check_skin(&skin)?;
+        // A skin without a skinned part moves no vertex, so the bounds are unchanged.
+        let moves_vertices = skin.parts.iter().any(Option::is_some) || self.is_skinned();
         self.skin = Some(skin);
+        if moves_vertices {
+            self.compute_normalization();
+        } else {
+            self.sized_stamp = self.sizing_stamp();
+        }
+        Ok(self)
+    }
+
+    /// For a mesh from [`MeshAsset::assemble`] (not sized yet): attach `skin` if there is one,
+    /// with the checks of [`MeshAsset::with_skin`], and size the mesh once. The result equals
+    /// `finish_full_without_bvh` followed by `with_skin_without_bvh`, which measures twice.
+    pub(crate) fn sized_with_skin_without_bvh(mut self, skin: Option<MeshSkin>) -> Result<Self, String> {
+        if let Some(skin) = skin {
+            self.check_skin(&skin)?;
+            self.skin = Some(skin);
+        }
         self.compute_normalization();
         Ok(self)
     }
@@ -929,23 +942,7 @@ impl MeshAsset {
             };
             [(q[0] + off[0]) * s, (q[1] + off[1]) * s, (q[2] + off[2]) * s]
         };
-        let joint_mats: Vec<Vec<Mat4>> = match &self.skin {
-            Some(mesh_skin) => mesh_skin
-                .skins
-                .iter()
-                .map(|sk| {
-                    sk.joints
-                        .iter()
-                        .zip(&sk.inverse_bind)
-                        .map(|(&jn, ibm)| {
-                            let gw = world_mats.get(jn).copied().unwrap_or(MAT4_IDENTITY);
-                            mat4_mul(&gw, ibm)
-                        })
-                        .collect()
-                })
-                .collect(),
-            None => Vec::new(),
-        };
+        let joint_mats = bounds::skin_joint_matrices(self.skin.as_ref(), &world_mats);
 
         let mut per_part = Vec::with_capacity(self.parts.len());
         for (part_idx, part) in self.parts.iter().enumerate() {
@@ -957,26 +954,7 @@ impl MeshAsset {
                     .iter()
                     .enumerate()
                     .map(|(vi, v)| {
-                        let js = ps.joints[vi];
-                        let ws = ps.weights[vi];
-                        let mut m: Mat4 = [[0.0; 4]; 4];
-                        let mut w_sum = 0.0f32;
-                        for k in 0..MAX_SKIN_INFLUENCES {
-                            let w = ws[k];
-                            if !w.is_finite() || w <= 0.0 {
-                                continue;
-                            }
-                            w_sum += w;
-                            let g = &jm[js[k] as usize];
-                            for c in 0..4 {
-                                for r in 0..4 {
-                                    m[c][r] += w * g[c][r];
-                                }
-                            }
-                        }
-                        if w_sum <= 1.0e-6 {
-                            m = MAT4_IDENTITY;
-                        }
+                        let m = bounds::blend_skin_matrix(jm, ps.joints[vi], ps.weights[vi]);
                         to_local(mat4_transform_point(&m, v.pos))
                     })
                     .collect()
@@ -1020,39 +998,6 @@ impl MeshAsset {
     /// `true` when at least one part of this mesh is skinned.
     pub fn is_skinned(&self) -> bool {
         self.skin.as_ref().is_some_and(|s| s.parts.iter().any(Option::is_some))
-    }
-
-    /// Union of the raw (un-normalised) triangle bounds over the animation, or the rest pose.
-    fn raw_bounds_over_animation(&self) -> Option<([f32; 3], [f32; 3])> {
-        let mut acc: Option<([f32; 3], [f32; 3])> = None;
-        let mut add = |tris: &[GpuMeshTri]| {
-            for t in tris {
-                let (tlo, thi) = t.aabb();
-                if !(tlo.iter().chain(thi.iter()).all(|v| v.is_finite())) {
-                    continue;
-                }
-                acc = Some(match acc {
-                    None => (tlo, thi),
-                    Some((lo, hi)) => (
-                        [lo[0].min(tlo[0]), lo[1].min(tlo[1]), lo[2].min(tlo[2])],
-                        [hi[0].max(thi[0]), hi[1].max(thi[1]), hi[2].max(thi[2])],
-                    ),
-                });
-            }
-        };
-        if self.is_animated() {
-            for (ci, clip) in self.animations.iter().enumerate() {
-                if !clip.is_playable() {
-                    continue;
-                }
-                for t in clip_sample_times(clip) {
-                    add(&self.evaluate_raw_tris(Some(ci), t));
-                }
-            }
-        } else {
-            add(&self.evaluate_raw_tris(None, 0.0));
-        }
-        acc
     }
 
     pub fn is_animated(&self) -> bool {
@@ -1103,33 +1048,6 @@ impl MeshAsset {
         build_bvh(&posed)
     }
 
-    /// Frame builder posing: rigid animated meshes are rebuilt with the SAH (as
-    /// [`MeshAsset::pose_bvh_clip`]); a skinned mesh refits `topology` (or its rest BVH when
-    /// `None`) unless `rebuild` is set or the refit root grows past [`crate::REFIT_MAX_AREA_GROWTH`]
-    /// times the topology's own half area, in which case it is rebuilt with the SAH.
-    pub(crate) fn pose_for_frame(
-        &self,
-        clip: usize,
-        time_secs: f32,
-        topology: Option<&BuiltBvh>,
-        rebuild: bool,
-    ) -> (BuiltBvh, PoseKind) {
-        let posed = self.posed_triangles(clip, time_secs);
-        if !self.is_skinned() {
-            return (build_bvh(&posed), PoseKind::Rigid);
-        }
-        if !rebuild
-            && let Some(refit) = crate::bvh::refit_bvh_from(
-                topology.unwrap_or(&self.rest_bvh),
-                &posed,
-                crate::bvh::REFIT_MAX_AREA_GROWTH,
-            )
-        {
-            return (refit, PoseKind::Refit);
-        }
-        (build_bvh(&posed), PoseKind::Rebuilt)
-    }
-
     /// The cached rest-pose BVH when this mesh has no playable animation (what
     /// [`MeshAsset::pose_bvh_clip`] clones in that case); `None` for animated meshes and for a
     /// mesh whose rest BVH is empty.
@@ -1138,9 +1056,12 @@ impl MeshAsset {
     }
 
     /// Key of the pose [`MeshAsset::pose_bvh_clip`] gives for `clip` at `time_secs`: equal keys
-    /// give the same BVH. `(u32::MAX, 0)` for a mesh without animation; `(u32::MAX - 1, 0)` for a
-    /// clip the mesh does not have or cannot play (the rest pose, whatever the time); otherwise
-    /// the clip and the bits of the wrapped time (exact, so no two different poses share a key).
+    /// give the same posed triangles (not always the same BVH: the frame builder refits animated
+    /// meshes, skinned or node-animated, against a cached topology, while `pose_bvh_clip` builds
+    /// node-animated ones with the SAH). `(u32::MAX, 0)` for a mesh without animation;
+    /// `(u32::MAX - 1, 0)` for a clip the mesh does not have or cannot play (the rest pose,
+    /// whatever the time); otherwise the clip and the bits of the wrapped time (exact, so no two
+    /// different poses share a key).
     pub(crate) fn pose_key(&self, clip: usize, time_secs: f32) -> (u32, u32) {
         if !self.is_animated() {
             return (u32::MAX, 0);
@@ -1156,10 +1077,51 @@ impl MeshAsset {
     }
 
     /// Normalised posed triangles of clip `clip` at `time_secs`, in the mesh's own order (before
-    /// BVH reordering). An unknown clip gives the rest pose.
+    /// BVH reordering). An unknown clip gives the rest pose; call [`MeshAsset::rest_triangles`]
+    /// to ask for the rest pose outright.
     pub fn posed_triangles(&self, clip: usize, time_secs: f32) -> Vec<GpuMeshTri> {
-        let clip = self.animations.get(clip).filter(|c| c.is_playable()).map(|_| clip);
-        self.normalized(self.evaluate_raw_tris(clip, time_secs))
+        let clip = self.playable_clip(clip);
+        let mut tris = Vec::new();
+        with_pose_scratch(|scratch| self.evaluate_posed_into(clip, time_secs, true, scratch, &mut tris));
+        tris
+    }
+
+    /// `Some(clip)` when the mesh has that clip and can play it (otherwise the rest pose is used).
+    pub(crate) fn playable_clip(&self, clip: usize) -> Option<usize> {
+        self.animations.get(clip).filter(|c| c.is_playable()).map(|_| clip)
+    }
+
+    /// Normalised triangles of the rest pose, in the mesh's own order: every node at its own
+    /// translation, rotation and scale (or matrix), with no animation clip applied. For an
+    /// animated mesh this is not clip 0 at time 0 (that is `posed_triangles(0, 0.0)`). Like
+    /// [`MeshAsset::posed_triangles`], the triangles carry no opacity micromaps.
+    pub fn rest_triangles(&self) -> Vec<GpuMeshTri> {
+        self.normalized(self.evaluate_raw_tris(None, 0.0))
+    }
+
+    /// World matrix of every node in the rest pose: `node_world_matrices(None, 0.0)`.
+    pub fn rest_node_world_matrices(&self) -> Vec<Mat4> {
+        self.node_world_matrices(None, 0.0)
+    }
+
+    /// BVH of the rest pose ([`MeshAsset::rest_triangles`]). The public `rest_bvh` field of an
+    /// animated mesh holds clip 0 at time 0 instead, so it is not the rest pose there.
+    ///
+    /// The triangles of the result carry opacity micromaps, for static and animated meshes
+    /// alike (it is a fixed pose). A static mesh returns a copy of its cached BVH; an animated
+    /// mesh builds a new one on every call, so keep the result instead of calling this per frame.
+    /// The animated case reads the mesh's own layers only, so cut-out triangles on shared registry
+    /// layers ([`crate::shared_layer`]) get no micromap there (they still render correctly, with
+    /// the texture read); a static mesh in a registry has them in its cached BVH.
+    pub fn rest_pose_bvh(&self) -> BuiltBvh {
+        match self.rest_bvh_ref() {
+            Some(rest) => rest.clone(),
+            None => {
+                let mut tris = self.rest_triangles();
+                pack_opacity_micromap(&mut tris, self);
+                build_bvh(&tris)
+            }
+        }
     }
 
     fn normalized(&self, mut tris: Vec<GpuMeshTri>) -> Vec<GpuMeshTri> {
@@ -1169,16 +1131,38 @@ impl MeshAsset {
             t.v0 = [(t.v0[0] + off[0]) * s, (t.v0[1] + off[1]) * s, (t.v0[2] + off[2]) * s];
             t.e1 = [t.e1[0] * s, t.e1[1] * s, t.e1[2] * s];
             t.e2 = [t.e2[0] * s, t.e2[1] * s, t.e2[2] * s];
+            crate::line::scale_line_radii(t, s);
         }
         tris
     }
 
-    /// World matrix of every node for clip `clip` at `time_secs` (`None` = rest pose).
+    /// World matrix of every node for clip `clip` at `time_secs` (`None` = rest pose). Each
+    /// channel of the clip replaces the translation, rotation or scale of its node (it is not
+    /// added to the node's own value); a node the clip has no channel for keeps its rest
+    /// transform.
     pub fn node_world_matrices(&self, clip: Option<usize>, time_secs: f32) -> Vec<Mat4> {
-        let mut local_t: Vec<[f32; 3]> = self.nodes.iter().map(|n| n.translation).collect();
-        let mut local_r: Vec<Quat> = self.nodes.iter().map(|n| n.rotation).collect();
-        let mut local_s: Vec<[f32; 3]> = self.nodes.iter().map(|n| n.scale).collect();
-        let mut animated_flag = vec![false; self.nodes.len()];
+        let mut world = Vec::new();
+        self.node_world_matrices_into(clip, time_secs, &mut NodeScratch::default(), &mut world);
+        world
+    }
+
+    /// [`MeshAsset::node_world_matrices`] written over `world`, reusing `scratch`'s buffers.
+    pub(crate) fn node_world_matrices_into(
+        &self,
+        clip: Option<usize>,
+        time_secs: f32,
+        scratch: &mut NodeScratch,
+        world: &mut Vec<Mat4>,
+    ) {
+        let NodeScratch { local_t, local_r, local_s, animated: animated_flag, visited, stack } = scratch;
+        local_t.clear();
+        local_t.extend(self.nodes.iter().map(|n| n.translation));
+        local_r.clear();
+        local_r.extend(self.nodes.iter().map(|n| n.rotation));
+        local_s.clear();
+        local_s.extend(self.nodes.iter().map(|n| n.scale));
+        animated_flag.clear();
+        animated_flag.resize(self.nodes.len(), false);
 
         if let Some(clip) = clip.and_then(|c| self.animations.get(c))
             && clip.is_playable()
@@ -1204,10 +1188,13 @@ impl MeshAsset {
             }
         }
 
-        let mut world = vec![MAT4_IDENTITY; self.nodes.len()];
+        world.clear();
+        world.resize(self.nodes.len(), MAT4_IDENTITY);
         // Iterative depth-first walk (hostile files can nest nodes very deeply).
-        let mut stack: Vec<(usize, Mat4)> = self.roots.iter().rev().map(|&r| (r, MAT4_IDENTITY)).collect();
-        let mut visited = vec![false; self.nodes.len()];
+        stack.clear();
+        stack.extend(self.roots.iter().rev().map(|&r| (r, MAT4_IDENTITY)));
+        visited.clear();
+        visited.resize(self.nodes.len(), false);
         while let Some((idx, parent)) = stack.pop() {
             if idx >= self.nodes.len() || visited[idx] {
                 continue;
@@ -1224,206 +1211,14 @@ impl MeshAsset {
                 stack.push((ch, w));
             }
         }
-        world
     }
 
-    /// Raw (un-normalised) posed triangles in Manifold Z-up space.
+    /// Raw (un-normalised) posed triangles in Manifold Z-up space (see
+    /// [`MeshAsset::evaluate_posed_into`] in `pose_eval`).
     fn evaluate_raw_tris(&self, clip: Option<usize>, time_secs: f32) -> Vec<GpuMeshTri> {
-        let world_mats = self.node_world_matrices(clip, time_secs);
-        let map_p = |p: [f32; 3]| -> [f32; 3] {
-            match self.coord_space {
-                CoordSpace::GltfYUp => [p[2], p[0], p[1]],
-                CoordSpace::ManifoldZUp => p,
-            }
-        };
-
-        let joint_mats: Vec<Vec<Mat4>> = match &self.skin {
-            Some(mesh_skin) => mesh_skin
-                .skins
-                .iter()
-                .map(|s| {
-                    s.joints
-                        .iter()
-                        .zip(&s.inverse_bind)
-                        .map(|(&jn, ibm)| {
-                            let gw = world_mats.get(jn).copied().unwrap_or(MAT4_IDENTITY);
-                            mat4_mul(&gw, ibm)
-                        })
-                        .collect()
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-
-        let pack_uv2_w = |n_enc: [u32; 3], t0: [f32; 4], t1: [f32; 4], t2: [f32; 4]| -> f32 {
-            let n0 = oct_decode_snorm16(n_enc[0]);
-            let n1 = oct_decode_snorm16(n_enc[1]);
-            let n2 = oct_decode_snorm16(n_enc[2]);
-            let valid = |n: [f32; 3], t: [f32; 4]| -> bool {
-                if !t.iter().all(|v| v.is_finite()) {
-                    return false;
-                }
-                let tv = [t[0], t[1], t[2]];
-                let nt = dot3(n, tv);
-                let ox = tv[0] - n[0] * nt;
-                let oy = tv[1] - n[1] * nt;
-                let oz = tv[2] - n[2] * nt;
-                (ox * ox + oy * oy + oz * oz) > 1.0e-12
-            };
-            if valid(n0, t0) && valid(n1, t1) && valid(n2, t2) {
-                let sign = if t0[3] + t1[3] + t2[3] >= 0.0 { 1.0_f32 } else { -1.0_f32 };
-                let packed = pack_tri_tangents(
-                    [n0, n1, n2],
-                    [[t0[0], t0[1], t0[2]], [t1[0], t1[1], t1[2]], [t2[0], t2[1], t2[2]]],
-                    sign,
-                );
-                f32::from_bits(packed)
-            } else {
-                0.0
-            }
-        };
-
-        let mut out = Vec::with_capacity(self.parts.iter().map(|p| p.tris.len()).sum());
-        for (part_idx, part) in self.parts.iter().enumerate() {
-            let has_tangents = !part.surface.tangents.is_empty() && part.surface.tangents.len() == part.vertices.len();
-            let part_skin = self.skin.as_ref().and_then(|s| s.parts.get(part_idx)).and_then(Option::as_ref);
-            if let Some(ps) = part_skin
-                && let Some(jm) = joint_mats.get(ps.skin)
-            {
-                let mut posed_pos: Vec<[f32; 3]> = Vec::with_capacity(part.vertices.len());
-                let mut posed_nrm: Vec<[f32; 3]> = Vec::with_capacity(part.vertices.len());
-                let mut posed_tan: Vec<[f32; 4]> =
-                    if has_tangents { Vec::with_capacity(part.vertices.len()) } else { Vec::new() };
-                for (vi, v) in part.vertices.iter().enumerate() {
-                    let js = ps.joints[vi];
-                    let ws = ps.weights[vi];
-                    let mut m: Mat4 = [[0.0; 4]; 4];
-                    let mut w_sum = 0.0f32;
-                    for k in 0..MAX_SKIN_INFLUENCES {
-                        let w = ws[k];
-                        if !w.is_finite() || w <= 0.0 {
-                            continue;
-                        }
-                        w_sum += w;
-                        let g = &jm[js[k] as usize];
-                        for c in 0..4 {
-                            for r in 0..4 {
-                                m[c][r] += w * g[c][r];
-                            }
-                        }
-                    }
-                    if w_sum <= 1.0e-6 {
-                        m = MAT4_IDENTITY;
-                    }
-                    let nmat = normal_matrix(&m);
-                    posed_pos.push(map_p(mat4_transform_point(&m, v.pos)));
-                    posed_nrm.push(map_p(mat3_mul_vec(&nmat, v.normal)));
-                    if has_tangents {
-                        let t = part.surface.tangents[vi];
-                        let td = map_p(mat4_transform_dir(&m, [t[0], t[1], t[2]]));
-                        posed_tan.push([td[0], td[1], td[2], t[3]]);
-                    }
-                }
-                for (tri_idx, st) in part.tris.iter().enumerate() {
-                    let [i0, i1, i2] = st.indices.map(|i| i as usize);
-                    let (Some(va), Some(vb), Some(vc)) =
-                        (part.vertices.get(i0), part.vertices.get(i1), part.vertices.get(i2))
-                    else {
-                        continue;
-                    };
-                    let p0 = posed_pos[i0];
-                    let p1 = posed_pos[i1];
-                    let p2 = posed_pos[i2];
-                    let e1 = sub3(p1, p0);
-                    let e2 = sub3(p2, p0);
-                    let face_n = normalize3(cross3(e1, e2));
-                    let vn = |n_raw: [f32; 3]| {
-                        if (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]) > 1e-12 {
-                            oct_encode_snorm16(normalize3(n_raw))
-                        } else {
-                            oct_encode_snorm16(face_n)
-                        }
-                    };
-                    let normals = [vn(posed_nrm[i0]), vn(posed_nrm[i1]), vn(posed_nrm[i2])];
-                    let uv2_w = if has_tangents {
-                        pack_uv2_w(normals, posed_tan[i0], posed_tan[i1], posed_tan[i2])
-                    } else {
-                        0.0
-                    };
-                    let tex_layer = self.absolute_layer(st.tex_layer);
-                    out.push(GpuMeshTri {
-                        v0: p0,
-                        tex_layer,
-                        e1,
-                        rgba: st.rgba,
-                        e2,
-                        rough_emit: st.rough_emit,
-                        normals,
-                        material: pack_tri_material(st.metallic, st.alpha_cutoff)
-                            | pack_material_bits(self, part_idx, tri_idx),
-                        uv01: [va.uv[0], va.uv[1], vb.uv[0], vb.uv[1]],
-                        uv2: [vc.uv[0], vc.uv[1], 0.0, uv2_w],
-                    });
-                }
-                continue;
-            }
-            let m = world_mats.get(part.node_idx).copied().unwrap_or(MAT4_IDENTITY);
-            let nmat = normal_matrix(&m);
-            let posed_tan: Vec<[f32; 4]> = if has_tangents {
-                part.surface
-                    .tangents
-                    .iter()
-                    .map(|t| {
-                        let td = map_p(mat4_transform_dir(&m, [t[0], t[1], t[2]]));
-                        [td[0], td[1], td[2], t[3]]
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            for (tri_idx, st) in part.tris.iter().enumerate() {
-                let [i0, i1, i2] = st.indices.map(|i| i as usize);
-                let (Some(va), Some(vb), Some(vc)) =
-                    (part.vertices.get(i0), part.vertices.get(i1), part.vertices.get(i2))
-                else {
-                    continue;
-                };
-                let p0 = map_p(mat4_transform_point(&m, va.pos));
-                let p1 = map_p(mat4_transform_point(&m, vb.pos));
-                let p2 = map_p(mat4_transform_point(&m, vc.pos));
-                let e1 = sub3(p1, p0);
-                let e2 = sub3(p2, p0);
-                let face_n = normalize3(cross3(e1, e2));
-                // Per-vertex normals; a vertex without one uses the face normal. Equal vertex
-                // normals (the usual case for procedural meshes) keep the triangle flat-shaded.
-                let vn = |v: &MeshVertex| {
-                    let n_raw = map_p(mat3_mul_vec(&nmat, v.normal));
-                    if (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]) > 1e-12 {
-                        oct_encode_snorm16(normalize3(n_raw))
-                    } else {
-                        oct_encode_snorm16(face_n)
-                    }
-                };
-                let normals = [vn(va), vn(vb), vn(vc)];
-                let uv2_w =
-                    if has_tangents { pack_uv2_w(normals, posed_tan[i0], posed_tan[i1], posed_tan[i2]) } else { 0.0 };
-                let tex_layer = self.absolute_layer(st.tex_layer);
-                out.push(GpuMeshTri {
-                    v0: p0,
-                    tex_layer,
-                    e1,
-                    rgba: st.rgba,
-                    e2,
-                    rough_emit: st.rough_emit,
-                    normals,
-                    material: pack_tri_material(st.metallic, st.alpha_cutoff)
-                        | pack_material_bits(self, part_idx, tri_idx),
-                    uv01: [va.uv[0], va.uv[1], vb.uv[0], vb.uv[1]],
-                    uv2: [vc.uv[0], vc.uv[1], 0.0, uv2_w],
-                });
-            }
-        }
-        out
+        let mut tris = Vec::new();
+        self.evaluate_posed_into(clip, time_secs, false, &mut PoseScratch::default(), &mut tris);
+        tris
     }
 
     /// Binary glTF 2.0 (`.glb`) of this mesh; see [`crate::gltf_export::export_glb`].
@@ -1473,6 +1268,10 @@ impl MeshAsset {
 
     /// The same mesh with `large` as its large texture layers (for builders that pick layer
     /// indices with [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] before finishing the mesh).
+    /// [`MeshAsset::rest_bvh`] keeps the triangles it had (their opacity micromaps are cleared);
+    /// `AssetRegistry::add_mesh` rebuilds it for every mesh with layers of its own, with the
+    /// layers' final places in the registry's arrays. [`MeshBuilder`] takes every texture class
+    /// before the mesh is built.
     pub fn with_large_textures(mut self, large: Vec<Vec<u8>>) -> Self {
         if !self.large_textures.is_empty() || !large.is_empty() {
             self.large_textures = large.into_iter().map(Arc::from).collect();
@@ -1483,12 +1282,16 @@ impl MeshAsset {
 
     /// The same mesh with `huge` as its huge (`2048x2048`) texture layers (for builders that pick
     /// layer words with [`crate::mesh_texture::MESH_TEX_HUGE_BITS`] before finishing the mesh).
+    /// [`MeshAsset::rest_bvh`] is not touched (nothing in it is derived from huge layers until
+    /// `AssetRegistry::add_mesh` rebuilds it with the layers' final places).
     pub fn with_huge_textures(mut self, huge: Vec<Vec<u8>>) -> Self {
         self.huge_textures = huge.into_iter().map(Arc::from).collect();
         self
     }
 
-    /// The same mesh with `materials` as its resolved material list.
+    /// The same mesh with `materials` as its resolved material list. [`MeshAsset::rest_bvh`] is
+    /// not touched: its triangles carry material table ids, which `AssetRegistry::add_mesh`
+    /// assigns (rebuilding the rest BVH when it does).
     pub fn with_materials(mut self, materials: Vec<crate::mesh_material::MeshMaterial>) -> Self {
         self.materials = materials;
         self
@@ -1554,8 +1357,15 @@ impl MeshAsset {
     /// Convert a local texture layer word of this mesh to an absolute registry layer word
     /// (`tex_base` / `large_tex_base` / `huge_tex_base` added, index clamped to
     /// `MESH_TEX_INDEX_MASK - 1`, matching triangle packing). [`NO_MESH_TEX`] and reserved words
-    /// are returned unchanged.
+    /// are returned unchanged. A word marked with [`crate::shared_layer`] already names a registry
+    /// layer: it gets no base and loses its flag.
     pub fn absolute_layer(&self, word: u32) -> u32 {
+        if crate::mesh_texture::is_shared_layer(word) {
+            return match mesh_tex_class(word) {
+                Some(class) => class.word(crate::mesh_texture::shared_layer_index(word)),
+                None => word,
+            };
+        }
         match mesh_tex_class(word) {
             None => word,
             Some(MeshTexClass::Standard) => {
@@ -1567,6 +1377,59 @@ impl MeshAsset {
             Some(MeshTexClass::Huge) => {
                 MeshTexClass::Huge.word(mesh_tex_index(word).saturating_add(self.huge_tex_base))
             }
+        }
+    }
+}
+
+/// Put node links in order: parents that do not exist (or name the node itself) and parent cycles
+/// are cut, every node's `children` is rebuilt from the parents, and the roots are returned.
+fn link_nodes(nodes: &mut [MeshNode]) -> Vec<usize> {
+    for n in nodes.iter_mut() {
+        n.children.clear();
+    }
+    let n_nodes = nodes.len();
+    for (idx, node) in nodes.iter_mut().enumerate() {
+        if node.parent.is_some_and(|p| p >= n_nodes || p == idx) {
+            node.parent = None;
+        }
+    }
+    // Break any remaining parent cycles in O(n) time so every node is reachable from `roots`.
+    let mut stamp = vec![0usize; n_nodes];
+    let mut cur_stamp = 0usize;
+    for start in 0..n_nodes {
+        if stamp[start] != 0 {
+            continue;
+        }
+        cur_stamp += 1;
+        let mut cur = start;
+        while stamp[cur] == 0 {
+            stamp[cur] = cur_stamp;
+            let Some(p) = nodes[cur].parent else {
+                break;
+            };
+            if stamp[p] == cur_stamp {
+                nodes[cur].parent = None;
+                break;
+            }
+            cur = p;
+        }
+    }
+    let mut roots = Vec::new();
+    for idx in 0..n_nodes {
+        if let Some(p) = nodes[idx].parent {
+            nodes[p].children.push(idx);
+        } else {
+            roots.push(idx);
+        }
+    }
+    roots
+}
+
+/// Unnamed clips are called `clip<N>` (`N` = the clip's index).
+fn name_unnamed_clips(animations: &mut [AnimationClip]) {
+    for (i, clip) in animations.iter_mut().enumerate() {
+        if clip.name.trim().is_empty() {
+            clip.name = format!("clip{i}");
         }
     }
 }
@@ -1590,7 +1453,7 @@ fn clip_sample_times(clip: &AnimationClip) -> Vec<f32> {
 
 /// Cofactor (adjugate-transpose) 3x3 of the upper-left of `m`: transforms normals correctly
 /// under non-uniform scale.
-fn normal_matrix(m: &Mat4) -> [[f32; 3]; 3] {
+pub(crate) fn normal_matrix(m: &Mat4) -> [[f32; 3]; 3] {
     // a[r][c] = element at row r, column c.
     let a = |r: usize, c: usize| m[c][r];
     let mut out = [[0.0f32; 3]; 3];
@@ -1604,7 +1467,12 @@ fn normal_matrix(m: &Mat4) -> [[f32; 3]; 3] {
     out
 }
 
-fn mat3_mul_vec(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+/// Determinant of the upper-left 3x3 of `m`: negative when `m` mirrors.
+pub(crate) fn mat4_linear_det(m: &Mat4) -> f32 {
+    dot3([m[0][0], m[0][1], m[0][2]], cross3([m[1][0], m[1][1], m[1][2]], [m[2][0], m[2][1], m[2][2]]))
+}
+
+pub(crate) fn mat3_mul_vec(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     [
         m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
         m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
@@ -1684,7 +1552,21 @@ fn sample_quat(times: &[f32], v: &[Quat], interp: Interpolation, t: f32) -> Quat
 /// UV conventions: box faces and quads map `0..1` across each face; cylinders, cones and frusta
 /// map `u` around the circumference (`i / sides`) and `v` up the side (`0` at the bottom), with
 /// caps mapped planar around `(0.5, 0.5)`; spheres map `u` around and `v` from the top pole (`0`)
-/// to the bottom pole (`1`); tori map `u` around the ring and `v` around the tube.
+/// to the bottom pole (`1`); tori map `u` around the ring and `v` around the tube; wires map `u`
+/// along the line and `v` around it.
+///
+/// Everything is in the space of the builder's node (see [`MeshPart::node_idx`]). By default every
+/// triangle gets three vertices of its own and one normal (flat shading). For shared vertices and
+/// smooth shading use [`PartBuilder::add_vertex`] with [`PartBuilder::add_indexed_tri`],
+/// [`PartBuilder::add_indexed_mesh`], [`PartBuilder::add_tri_smooth`],
+/// [`PartBuilder::set_smooth`] (curved primitives) or [`PartBuilder::smooth_normals`] (everything
+/// added so far). [`PartBuilder::set_transform`] turns, moves or scales what is added next, and
+/// the `*_lean` primitives make the same shapes from fewer triangles.
+///
+/// The `rough` and `emit` arguments and [`PartBuilder::set_metallic`] are per-triangle values. If
+/// the finished part is later given a material that is in the material table
+/// ([`PartSurface::material`], see [`crate::MeshMaterial`]), physical shading takes roughness,
+/// metallic and emission from that material and ignores these.
 pub struct PartBuilder {
     node_idx: usize,
     vertices: Vec<MeshVertex>,
@@ -1692,7 +1574,15 @@ pub struct PartBuilder {
     tex_layer: u32,
     metallic: f32,
     alpha_cutoff: f32,
+    /// Transform applied to what is added (`set_transform`).
+    xf: Option<part_ext::PartXf>,
+    /// Smooth normals on curved primitives (`set_smooth`).
+    smooth: bool,
+    double_sided: bool,
+    vertex_colors: bool,
 }
+
+mod part_ext;
 
 impl PartBuilder {
     pub fn new(node_idx: usize) -> Self {
@@ -1703,7 +1593,19 @@ impl PartBuilder {
             tex_layer: NO_MESH_TEX,
             metallic: 0.0,
             alpha_cutoff: 0.0,
+            xf: None,
+            smooth: false,
+            double_sided: false,
+            vertex_colors: false,
         }
+    }
+
+    /// Mark the whole part as a two-sided sheet ([`PartSurface::double_sided`]): for cloth, flags,
+    /// leaf cards and other surfaces made of single triangles seen from both sides. It does not
+    /// change how the triangles are drawn (both sides always are); it stops light probes near the
+    /// sheet from treating its back as the inside of a solid.
+    pub fn set_double_sided(&mut self, double_sided: bool) {
+        self.double_sided = double_sided;
     }
 
     /// Alpha-cutout threshold used by the triangles added from now on (`0` = opaque).
@@ -1717,7 +1619,15 @@ impl PartBuilder {
         self.tex_layer = layer;
     }
 
-    /// Metallic factor used by the triangles added from now on.
+    /// Shared registry layer used by the triangles added from now on: `registry_word` is a layer
+    /// word as `AssetRegistry::add_texture_layer_of_kind` (or its large / huge twin) returned it.
+    /// Same as `set_texture(shared_layer(registry_word))`; the mesh may also own layers.
+    pub fn set_shared_texture(&mut self, registry_word: u32) {
+        self.tex_layer = crate::mesh_texture::shared_layer(registry_word);
+    }
+
+    /// Metallic factor used by the triangles added from now on (ignored, like `rough` and `emit`,
+    /// when the part gets a material that is in the material table; see the type's documentation).
     pub fn set_metallic(&mut self, metallic: f32) {
         self.metallic = metallic.clamp(0.0, 1.0);
     }
@@ -1736,18 +1646,86 @@ impl PartBuilder {
         rough: f32,
         emit: f32,
     ) {
+        self.push_tri_full(pts, uvs, [normal; 3], [color; 3], color, rough, emit);
+    }
+
+    /// One triangle with its own normal and colour per vertex; `flat` is the triangle's
+    /// [`StaticTri::rgba`]. The current transform (`set_transform`) is applied.
+    #[allow(clippy::too_many_arguments)]
+    fn push_tri_full(
+        &mut self,
+        pts: [[f32; 3]; 3],
+        uvs: [[f32; 2]; 3],
+        normals: [[f32; 3]; 3],
+        colors: [[f32; 4]; 3],
+        flat: [f32; 4],
+        rough: f32,
+        emit: f32,
+    ) {
+        let colors = self.xf_colors(colors);
+        let (pts, uvs, normals) = self.xf_corners(pts, uvs, normals);
         let base = self.vertices.len() as u32;
         for i in 0..3 {
-            self.vertices.push(MeshVertex { pos: pts[i], normal, uv: uvs[i], color });
+            self.vertices.push(MeshVertex { pos: pts[i], normal: normals[i], uv: uvs[i], color: colors[i] });
         }
         self.tris.push(StaticTri {
             indices: [base, base + 1, base + 2],
             tex_layer: self.tex_layer,
-            rgba: pack_rgba_f32(color),
+            rgba: pack_rgba_f32(flat),
             rough_emit: pack_rough_emit(rough, emit),
             metallic: self.metallic,
             alpha_cutoff: self.alpha_cutoff,
         });
+    }
+
+    /// Triangle with a colour per corner (sRGB-encoded like every builder colour), interpolated
+    /// across the face: weathering gradients and smooth vertex shading without extra triangles or
+    /// a texture. The finished part gets [`PartSurface::vertex_colors`]; the triangle's flat colour
+    /// (used where one colour per triangle is wanted, and its alpha everywhere) is the mean of the
+    /// three. See [`PartSurface::vertex_colors`] for when a triangle falls back to the flat colour.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_tri_colors(
+        &mut self,
+        pts: [[f32; 3]; 3],
+        uvs: [[f32; 2]; 3],
+        normal: [f32; 3],
+        colors: [[f32; 4]; 3],
+        rough: f32,
+        emit: f32,
+    ) {
+        let flat = [0, 1, 2, 3].map(|k| (colors[0][k] + colors[1][k] + colors[2][k]) / 3.0);
+        self.vertex_colors = true;
+        self.push_tri_full(pts, uvs, [normal; 3], colors, flat, rough, emit);
+    }
+
+    /// Quad with a colour per corner, split into `(0,1,2)` and `(0,2,3)`; see
+    /// [`PartBuilder::add_tri_colors`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_quad_colors(
+        &mut self,
+        quad: [[f32; 3]; 4],
+        uvs: [[f32; 2]; 4],
+        normal: [f32; 3],
+        colors: [[f32; 4]; 4],
+        rough: f32,
+        emit: f32,
+    ) {
+        self.add_tri_colors(
+            [quad[0], quad[1], quad[2]],
+            [uvs[0], uvs[1], uvs[2]],
+            normal,
+            [colors[0], colors[1], colors[2]],
+            rough,
+            emit,
+        );
+        self.add_tri_colors(
+            [quad[0], quad[2], quad[3]],
+            [uvs[0], uvs[2], uvs[3]],
+            normal,
+            [colors[0], colors[2], colors[3]],
+            rough,
+            emit,
+        );
     }
 
     /// Quad with explicit per-corner UVs, split into `(0,1,2)` and `(0,2,3)`.
@@ -1881,20 +1859,23 @@ impl PartBuilder {
             let p01 = [center_xy[0] + c0 * r1, center_xy[1] + s0 * r1, z1];
             let cap = |c: f32, s: f32| [0.5 + 0.5 * c, 0.5 + 0.5 * s];
 
+            let (n0, n1) = (normalize3([c0, s0, slope_z]), normalize3([c1, s1, slope_z]));
             if r1 <= 1e-4 {
-                self.add_tri_uv(
+                self.tri_sn(
                     [p00, p10, [center_xy[0], center_xy[1], z1]],
                     [[u0, 0.0], [u1, 0.0], [0.5 * (u0 + u1), 1.0]],
                     side_n,
+                    [n0, n1, side_n],
                     color,
                     rough,
                     emit,
                 );
             } else {
-                self.add_quad_uv(
+                self.quad_sn(
                     [p00, p10, p11, p01],
                     [[u0, 0.0], [u1, 0.0], [u1, 1.0], [u0, 1.0]],
                     side_n,
+                    [n0, n1, n1, n0],
                     color,
                     rough,
                     emit,
@@ -1947,10 +1928,11 @@ impl PartBuilder {
             let p11 = [x1, cy + c1 * radius, cz + s1 * radius];
             let p01 = [x1, cy + c0 * radius, cz + s0 * radius];
             let cap = |c: f32, s: f32| [0.5 + 0.5 * c, 0.5 + 0.5 * s];
-            self.add_quad_uv(
+            self.quad_sn(
                 [p00, p01, p11, p10],
                 [[u0, 0.0], [u0, 1.0], [u1, 1.0], [u1, 0.0]],
                 [0.0, cm, sm],
+                [[0.0, c0, s0], [0.0, c0, s0], [0.0, c1, s1], [0.0, c1, s1]],
                 color,
                 rough,
                 emit,
@@ -2005,14 +1987,15 @@ impl PartBuilder {
                     ([center[0] + radius * n[0], center[1] + radius * n[1], center[2] + radius * n[2]], n)
                 };
                 let (p00, n00) = pt(sv0, cv0, su0, cu0);
-                let (p10, _) = pt(sv0, cv0, su1, cu1);
+                let (p10, n10) = pt(sv0, cv0, su1, cu1);
                 let (p11, n11) = pt(sv1, cv1, su1, cu1);
-                let (p01, _) = pt(sv1, cv1, su0, cu0);
+                let (p01, n01) = pt(sv1, cv1, su0, cu0);
                 let avg_n = normalize3([n00[0] + n11[0], n00[1] + n11[1], n00[2] + n11[2]]);
-                self.add_quad_uv(
+                self.quad_sn(
                     [p00, p01, p11, p10],
                     [[tu0, tv0], [tu0, tv1], [tu1, tv1], [tu1, tv0]],
                     avg_n,
+                    [n00, n01, n11, n10],
                     color,
                     rough,
                     emit,
@@ -2051,14 +2034,15 @@ impl PartBuilder {
                     ([center[0] + rad * ca, center[1] + rad * sa, center[2] + minor_r * sb], [cb * ca, cb * sa, sb])
                 };
                 let (p00, n00) = pt(sa0, ca0, b0);
-                let (p10, _) = pt(sa1, ca1, b0);
+                let (p10, n10) = pt(sa1, ca1, b0);
                 let (p11, n11) = pt(sa1, ca1, b1);
-                let (p01, _) = pt(sa0, ca0, b1);
+                let (p01, n01) = pt(sa0, ca0, b1);
                 let n = normalize3([n00[0] + n11[0], n00[1] + n11[1], n00[2] + n11[2]]);
-                self.add_quad_uv(
+                self.quad_sn(
                     [p00, p10, p11, p01],
                     [[tu0, tv0], [tu1, tv0], [tu1, tv1], [tu0, tv1]],
                     n,
+                    [n00, n10, n11, n01],
                     color,
                     rough,
                     emit,
@@ -2067,8 +2051,173 @@ impl PartBuilder {
         }
     }
 
+    /// A wire, rope or string: a tube of `radius` along the polyline `points`, with 4 sides
+    /// ([`PartBuilder::add_wire_sides`] chooses the count). Returns the number of triangles added.
+    pub fn add_wire(&mut self, points: &[[f32; 3]], radius: f32, color: [f32; 4], rough: f32, emit: f32) -> usize {
+        self.add_wire_sides(points, radius, 4, color, rough, emit)
+    }
+
+    /// A tube of `radius` and `sides` sides (clamped to `3..=32`) along the polyline `points`: one
+    /// ring per point, mitred at the bends (the mitre is limited to 4 radii at a sharp turn), closed
+    /// with a flat cap at each end, smooth-shaded around the tube. `u` runs `0..1` along the line by
+    /// length and `v` around it. Points with a non-finite coordinate and points closer than `1e-6`
+    /// to the one before are skipped; fewer than two points left, or a radius that is not a positive
+    /// number, adds nothing. Returns the number of triangles added:
+    /// `2 * sides * segments + 2 * sides`.
+    ///
+    /// Geometry thinner than about one traced pixel is hit by some camera rays and missed by
+    /// others, so it breaks into dots; keep a wire's radius at or above half of
+    /// `manifold_render::pixel_footprint` at the distance it is seen from.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_wire_sides(
+        &mut self,
+        points: &[[f32; 3]],
+        radius: f32,
+        sides: usize,
+        color: [f32; 4],
+        rough: f32,
+        emit: f32,
+    ) -> usize {
+        if !(radius.is_finite() && radius > 0.0) {
+            return 0;
+        }
+        let mut pts: Vec<[f32; 3]> = Vec::with_capacity(points.len());
+        for p in points {
+            if !p.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            if let Some(last) = pts.last() {
+                let d = sub3(*p, *last);
+                if dot3(d, d) < 1.0e-12 {
+                    continue;
+                }
+            }
+            pts.push(*p);
+        }
+        if pts.len() < 2 {
+            return 0;
+        }
+        let n = sides.clamp(3, 32);
+        let before = self.tris.len();
+        let segs: Vec<[f32; 3]> = pts.windows(2).map(|w| normalize3(sub3(w[1], w[0]))).collect();
+        let lens: Vec<f32> = pts
+            .windows(2)
+            .map(|w| {
+                let d = sub3(w[1], w[0]);
+                dot3(d, d).sqrt()
+            })
+            .collect();
+        let total: f32 = lens.iter().sum();
+
+        // A frame (a, b) across the first segment, carried along the line by projecting it onto
+        // the plane across each next segment, so the tube does not twist.
+        let perp = |d: [f32; 3], hint: [f32; 3]| -> [f32; 3] {
+            let h = sub3(hint, [d[0] * dot3(hint, d), d[1] * dot3(hint, d), d[2] * dot3(hint, d)]);
+            if dot3(h, h) > 1.0e-8 {
+                return normalize3(h);
+            }
+            let axis = if d[0].abs() <= d[1].abs() && d[0].abs() <= d[2].abs() {
+                [1.0, 0.0, 0.0]
+            } else if d[1].abs() <= d[2].abs() {
+                [0.0, 1.0, 0.0]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            normalize3(cross3(d, axis))
+        };
+        let mut a = perp(segs[0], [0.0; 3]);
+        let mut rings: Vec<Vec<([f32; 3], [f32; 3])>> = Vec::with_capacity(pts.len());
+        for (i, p) in pts.iter().enumerate() {
+            // The segment whose frame makes this ring, and the plane the ring lies in (across the
+            // line at an end, the bisector of the two segments at a bend).
+            let d = segs[i.min(segs.len() - 1)];
+            if i > 0 {
+                a = perp(d, a);
+            }
+            let b = cross3(d, a);
+            let plane = if i == 0 || i == segs.len() {
+                d
+            } else {
+                let s = [segs[i - 1][0] + d[0], segs[i - 1][1] + d[1], segs[i - 1][2] + d[2]];
+                if dot3(s, s) > 1.0e-8 { normalize3(s) } else { d }
+            };
+            let along = dot3(d, plane).max(0.25);
+            let ring = (0..n)
+                .map(|j| {
+                    let (s, c) = (j as f32 / n as f32 * TAU).sin_cos();
+                    let o = [0, 1, 2].map(|k| (a[k] * c + b[k] * s) * radius);
+                    // Slide the point along the segment onto the ring's plane (the mitre).
+                    let slide = dot3(o, plane) / along;
+                    let m = [0, 1, 2].map(|k| o[k] - d[k] * slide);
+                    ([p[0] + m[0], p[1] + m[1], p[2] + m[2]], normalize3(m))
+                })
+                .collect();
+            rings.push(ring);
+        }
+
+        let mut run = 0.0f32;
+        for i in 0..segs.len() {
+            let (u0, u1) = (run / total, (run + lens[i]) / total);
+            run += lens[i];
+            for j in 0..n {
+                let k = (j + 1) % n;
+                let (v0, v1) = (j as f32 / n as f32, (j + 1) as f32 / n as f32);
+                let (p00, n00) = rings[i][j];
+                let (p01, n01) = rings[i][k];
+                let (p10, n10) = rings[i + 1][j];
+                let (p11, n11) = rings[i + 1][k];
+                self.push_tri_full(
+                    [p00, p01, p11],
+                    [[u0, v0], [u0, v1], [u1, v1]],
+                    [n00, n01, n11],
+                    [color; 3],
+                    color,
+                    rough,
+                    emit,
+                );
+                self.push_tri_full(
+                    [p00, p11, p10],
+                    [[u0, v0], [u1, v1], [u1, v0]],
+                    [n00, n11, n10],
+                    [color; 3],
+                    color,
+                    rough,
+                    emit,
+                );
+            }
+        }
+        let last = pts.len() - 1;
+        let back = [-segs[0][0], -segs[0][1], -segs[0][2]];
+        for j in 0..n {
+            let k = (j + 1) % n;
+            let uv = |j: usize| {
+                let (s, c) = (j as f32 / n as f32 * TAU).sin_cos();
+                [0.5 + 0.5 * c, 0.5 + 0.5 * s]
+            };
+            self.push_tri([pts[0], rings[0][k].0, rings[0][j].0], [[0.5, 0.5], uv(k), uv(j)], back, color, rough, emit);
+            self.push_tri(
+                [pts[last], rings[last][j].0, rings[last][k].0],
+                [[0.5, 0.5], uv(j), uv(k)],
+                segs[last - 1],
+                color,
+                rough,
+                emit,
+            );
+        }
+        self.tris.len() - before
+    }
+
     pub fn finish(self) -> MeshPart {
-        MeshPart { node_idx: self.node_idx, vertices: self.vertices, tris: self.tris, surface: PartSurface::default() }
+        MeshPart {
+            node_idx: self.node_idx,
+            vertices: self.vertices,
+            tris: self.tris,
+            surface: PartSurface {
+                double_sided: self.double_sided,
+                vertex_colors: self.vertex_colors,
+                ..PartSurface::default()
+            },
+        }
     }
 }
 

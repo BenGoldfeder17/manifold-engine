@@ -86,8 +86,19 @@ pub fn pack_tri_tangents(normals: [[f32; 3]; 3], tangents: [[f32; 3]; 3], bitang
     let q0 = encode_tangent_angle(normals[0], tangents[0]);
     let q1 = encode_tangent_angle(normals[1], tangents[1]);
     let q2 = encode_tangent_angle(normals[2], tangents[2]);
+    pack_tri_tangent_angles([q0, q1, q2], bitangent_sign)
+}
+
+/// [`pack_tri_tangents`] from three angles already quantized by [`encode_tangent_angle`] (each
+/// against its own vertex normal), so a vertex shared by several triangles is encoded once.
+#[inline]
+pub fn pack_tri_tangent_angles(angles: [u32; 3], bitangent_sign: f32) -> u32 {
     let sign_bit = if bitangent_sign < 0.0 { TANGENT_SIGN_BIT } else { 0 };
-    TANGENT_PRESENT_BIT | sign_bit | q0 | (q1 << TANGENT_ANGLE_BITS) | (q2 << (2 * TANGENT_ANGLE_BITS))
+    TANGENT_PRESENT_BIT
+        | sign_bit
+        | (angles[0] & TANGENT_ANGLE_MASK)
+        | ((angles[1] & TANGENT_ANGLE_MASK) << TANGENT_ANGLE_BITS)
+        | ((angles[2] & TANGENT_ANGLE_MASK) << (2 * TANGENT_ANGLE_BITS))
 }
 
 /// Unpack a `GpuMeshTri::uv2[3]` tangent word relative to the three unit vertex normals.

@@ -38,6 +38,8 @@ struct RenderUniforms {
   vfx_counts: vec4<u32>,
   // x = local player whose view this is (sprites it owns are skipped near the camera)
   view_player: vec4<u32>,
+  // rgb = flashlight colour (linear), w = flashlight candela (physical shading)
+  flash_color_cd: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: RenderUniforms;
@@ -207,6 +209,9 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
 
   let tan_half = u.cam_pos_tan.w;
   let aspect = u.cam_fwd_aspect.w;
+  // Lines (`TRI_FLAG_LINE`) are drawn at least one traced pixel wide: one pixel's width per unit
+  // of distance.
+  let line_px = 2.0 * tan_half / rh;
   let primary_dir = normalize(
     u.cam_fwd_aspect.xyz
     + (u.cam_right_jx.xyz * (ndc_x * aspect) + u.cam_up_jy.xyz * ndc_y) * tan_half
@@ -226,7 +231,8 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
 
   let inst_count = u.counts.w;
   let cell_count = u.counts.y;
-  let t_max = select(60.0, select(160.0, env.ranges.x, env.ranges.x > 0.0), PHYSICAL);
+  // `RenderConfig::view_range` through `env.ranges.x` (60 cells stylised, 160 physical by default).
+  let t_max = select(select(60.0, 160.0, PHYSICAL), env.ranges.x, env.ranges.x > 0.0);
   let max_steps = select(u32(MAX_RAY_STEPS), GBUFFER_PHYS_MAX_RAY_STEPS, PHYSICAL);
 
   var hit_surf = SURF_MISS;
@@ -242,6 +248,10 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
   var state = WALK_CELL;
   var cur_step: CellStepOut;
   var inst_cursor = 0u;
+  // End of the instance range being scanned, and the next node of the cell's instance BVH
+  // (`cell_tlas_step`; 0 = none, the range is the whole run).
+  var scan_end = 0u;
+  var tlas_next = 0u;
   var active_inst = 0u;
   var bvh_node = BVH_SENTINEL;
   var local_o = vec3<f32>(0.0);
@@ -253,6 +263,11 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
   // as usual, and every later scan skips view models.
   var vm_phase = (u.mode_flags.w & VIEW_FLAG_VIEWMODEL) != 0u && inst_count > 0u;
   var hit_vm = false;
+
+  // Stochastic cut-out threshold for instances with opacity below 1 (`inst_passes_filter`):
+  // interleaved gradient noise in 0..1, shifted every frame so the upscaler averages it.
+  let opacity_px = floor(frag.xy) + 5.588238 * f32(u.mode_flags.z & 63u);
+  walk_opacity_threshold = fract(52.9829189 * fract(dot(opacity_px, vec2<f32>(0.06711056, 0.00583715))));
 
   var walk_cost_iters = 0u;
   var walk_cost_mesh = 0u;
@@ -293,15 +308,31 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
         let run = cell_inst_run(cell);
         if (vm_phase || (run.y > 0u && !ray_above_run(o, d, cur_step.best_t, run.z))) {
           inst_cursor = run.x;
+          scan_end = run.x + run.y;
+          tlas_next = 0u;
+          if (!vm_phase && run.w != 0u) {
+            // The run has an instance BVH: its leaves hand out the ranges to scan.
+            scan_end = inst_cursor;
+            tlas_next = run.w;
+          }
           state = WALK_SCAN_INST;
           continue;
         }
       }
     } else if (state == WALK_SCAN_INST) {
-      // Test this cell's contiguous run of instances, at most 16 per outer iteration.
+      // Test this cell's contiguous run of instances (or, with an instance BVH, the leaves the
+      // ray reaches), at most 16 instances and BVH nodes per outer iteration.
       var found_inst = false;
       var scan_done = false;
       for (var scan: u32 = 0u; scan < 16u; scan = scan + 1u) {
+        if (inst_cursor >= scan_end) {
+          if (tlas_next == 0u) { scan_done = true; break; }
+          let ts = cell_tlas_step(tlas_next, o, d, cur_step.best_t);
+          inst_cursor = ts.cursor;
+          scan_end = ts.end;
+          tlas_next = ts.next;
+          continue;
+        }
         if (inst_cursor >= inst_count) { scan_done = true; break; }
         let idx = inst_cursor;
         let inst = mesh_insts[idx];
@@ -310,7 +341,6 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
         inst_cursor = inst_cursor + 1u;
         if (is_vm == vm_phase && inst_passes_filter(inst, JOB_KIND_PRIMARY) && ray_aabb_overlap(o, d, inst.cell_aabb_min, inst.cell_aabb_max, cur_step.best_t)) {
           active_inst = idx;
-          bvh_node = inst.bvh_root;
           local_o = vec3<f32>(
             dot(inst.c2l_row0.xyz, o) + inst.c2l_row0.w,
             dot(inst.c2l_row1.xyz, o) + inst.c2l_row1.w,
@@ -321,6 +351,7 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
             dot(inst.c2l_row1.xyz, d),
             dot(inst.c2l_row2.xyz, d),
           );
+          bvh_node = mesh_bvh_entry(inst, local_d);
           state = WALK_MESH_BVH;
           found_inst = true;
           break;
@@ -362,8 +393,8 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
           if (ti >= tri_cnt) { break; }
           let tri_idx = first_tri + ti;
           let tri = mesh_tris[tri_idx];
-          let th = ray_tri_hit(local_o, local_d, tri.v0, tri.e1, tri.e2, cur_step.best_t);
-          if (th.x > 0.0 && leaf_accept(tri, th.yz, JOB_KIND_PRIMARY)) {
+          let th = mesh_leaf_hit(tri, local_o, local_d, cur_step.best_t, JOB_KIND_PRIMARY, line_px, t_total);
+          if (th.x > 0.0) {
             cur_step.best_t = th.x;
             cur_step.hit_inside = true;
             cur_step.surf = SURF_MESH;
@@ -373,7 +404,7 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
             cur_step.index = active_inst & 0xFFu;
             cur_step.part = rel_tri & 0xFFu;
             cur_step.extra = ((active_inst >> 8u) & 0xFFu) | (((rel_tri >> 8u) & 0x7FFu) << 8u);
-            cur_step.n = mesh_shading_normal(inst, tri, th.y, th.z, d);
+            cur_step.n = mesh_hit_normal(inst, tri, th, local_o, local_d, d);
           }
         }
         bvh_node = node.miss_skip;
@@ -434,10 +465,11 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
     state = WALK_CELL;
   }
 
-  // Physical run-out rule (R50a): a rising ray that runs out of range or steps inside an open-sky
-  // cell becomes SURF_SKY at the current cell and distance; every other run-out becomes far-field
-  // SURF_MISS at the current cell and t_max.
-  if (PHYSICAL && hit_surf == SURF_MISS && cell < cell_count) {
+  // Run-out rule (R50a; stylised too since #93): a rising ray that runs out of range or steps
+  // inside an open-sky cell becomes SURF_SKY at the current cell and distance. Every other run-out
+  // is a miss: in physical shading the far field at the current cell and t_max, in stylised
+  // shading as initialised above (painted in the fog colour).
+  if (hit_surf == SURF_MISS && cell < cell_count) {
     let c_end = cells[cell];
     let open_sky_cell = cell_ceil_mat(c_end) == MAT_SKY || (cell_flags(c_end) & FLAG_OPEN_BOUNDARY) != 0u;
     if (d.z >= 0.0 && open_sky_cell) {
@@ -446,7 +478,7 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
       hit_pos = o;
       hit_n = vec3<f32>(0.0, 0.0, -1.0);
       hit_t = t_total;
-    } else {
+    } else if (PHYSICAL) {
       hit_cell = cell;
       hit_pos = o;
       hit_t = t_max;

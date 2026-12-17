@@ -22,6 +22,8 @@ struct RenderUniforms {
   // x = decal kinds in `decal_rects` (with NONE), y = placed decals after them, zw unused
   vfx_counts: vec4<u32>,
   view_player: vec4<u32>,
+  // rgb = flashlight colour (linear), w = flashlight candela (physical shading)
+  flash_color_cd: vec4<f32>,
 }
 
 struct AtlasRectGpu {
@@ -80,9 +82,12 @@ struct CustomPbrSlots {
   emissive: array<vec4<f32>, 256>,
   // x = image size in cells (scale); y = normal convention, 0 = DirectX (green down, -Y; the engine's
   // own maps and the default), 1 = OpenGL (+Y) (R18a); z = image upright, 0 = today's orientation,
-  // 1 = upright (R18a); w = reserved (R46).
+  // 1 = upright (R18a); w = image drift along u in image repeats per second (0 = still; #130).
   params: array<vec4<f32>, 256>,
-  // x = world-UV scale in cells (0 = off, R19b); y = macro strength (R19b); z = detail/hex (R48); w = scroll (R51).
+  // x = world-UV scale in cells (0 = off, R19b); y = macro strength in 0..1 plus 2 * the 8-bit macro
+  // hue (slot_macro unpacks it; without hue it is the strength itself, R19b); z = stochastic tiling
+  // strength in 0..1 (0 = off; world-UV slots only); w = image drift along v in image repeats per
+  // second (any overridden slot).
   params2: array<vec4<f32>, 256>,
   // rgb = mean linear base colour (exact sRGB EOTF), a = mean roughness (R24a1).
   mean: array<vec4<f32>, 256>,
@@ -133,12 +138,14 @@ struct PrimarySurface {
   emission: vec4<f32>,  // rgb cd/m2 when a = 1; a = 0: derived from `emissive`
   occlusion: f32,       // material occlusion for indirect light only; 1 = none
   flags: u32,           // PS_FLAG_* and the class in bits 4-6
-  material: u32,        // mesh material id (GpuMeshTri.material bits 16-27) or cell material id
+  material: u32,        // mesh material id (GpuMeshTri.material bits 16-25) or cell material id
 }
 
 const PS_FLAG_VIEW_MODEL: u32 = 1u;
 const PS_FLAG_SAMPLED_EMITTER: u32 = 2u;
 const PS_FLAG_AUTHORED: u32 = 4u;
+// Reserved, never set: every mesh triangle is shaded from both sides (`mesh_shading_normal`), and
+// two-sided sheets are marked per triangle for the probes (`TRI_FLAG_DOUBLE_SIDED` in `march.wgsl`).
 const PS_FLAG_TWO_SIDED: u32 = 8u;
 const PS_CLASS_SHIFT: u32 = 4u;
 const PS_CLASS_MASK: u32 = 7u;
@@ -148,6 +155,8 @@ const SURFACE_CLASS_THIN_GLASS: u32 = 1u;
 const SURFACE_CLASS_SOLID_GLASS: u32 = 2u;
 const SURFACE_CLASS_WATER: u32 = 3u;
 const SURFACE_CLASS_FOLIAGE: u32 = 4u;
+// A mesh material with a subsurface class (skin, wax, marble) and no transmission or
+// translucency: its diffuse response is `subsurface_response` (physical shading).
 const SURFACE_CLASS_SUBSURFACE: u32 = 5u;
 
 // Return codes for `phys_resolve_step` (shared by `light.wgsl` and `light_styl.wgsl` / `light_phys_jobs.wgsl`).

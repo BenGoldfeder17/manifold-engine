@@ -54,6 +54,8 @@ pub const GAME_EVENT_SOUND_NAMES: &[&str] = &[
     "constraint_broken",
     "npc_fell",
     "player_down",
+    "player_damaged",
+    "npc_blocked",
 ];
 
 /// Names of the engine's synthesized sound cues ([`SoundKind`]) other than footsteps.
@@ -424,7 +426,9 @@ impl AudioCenter {
         e.last_time = Some(now);
         let clip_id = e.clips[pick];
         let bus = def.bus.unwrap_or(default_bus);
-        let atten = if spatial { 1.0 / (1.0 + def.rolloff.unwrap_or(0.35) * distance * distance) } else { 1.0 };
+        // The entry's own rolloff, else the one its clip was registered with, else the default.
+        let rolloff = def.rolloff.unwrap_or_else(|| self.clip_rolloff_of(clip_id));
+        let atten = if spatial { 1.0 / (1.0 + rolloff * distance * distance) } else { 1.0 };
         let catalog_gain =
             self.id_to_entry.get(&clip_id).and_then(|&i| self.entries.get(i)).map(|e| e.default_gain).unwrap_or(1.0);
         let eff = (gain * def.gain * gain_mul * catalog_gain * atten).clamp(0.0, 1.5);

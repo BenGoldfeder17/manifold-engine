@@ -1,4 +1,5 @@
-//! R55b whole-wave GPU validation tests (`ROADMAP.md` §4.2):
+//! R55b whole-wave GPU validation tests of physical shading (the realism demo's own checks are
+//! listed in `docs/ARCHITECTURE.md`, *Realism demo checks*):
 //! 1. Multi-bounce probe furnace (within 5% of analytic equilibrium).
 //! 2. Glass transmittance — thin pane and solid volume slab (within 5% of analytic).
 //! 3. Auto-exposure equality — interior (~300 lux) vs exterior (100k lux) display luminance (within 15%).

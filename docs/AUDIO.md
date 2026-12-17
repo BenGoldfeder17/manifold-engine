@@ -5,8 +5,11 @@ transitions, stingers, bindings, parameters, mix routes) and its sound effects t
 palette** (re-skinned engine sounds, variation, voice limits). Both are declared in TOML, checked
 strictly, driven from Rust or from blueprint rules, and verified headlessly with
 `manifold audio validate` and deterministic offline renders. Without `score.toml` and
-`palette.toml` the engine sounds exactly as before: the built-in stock score reproduces the old
-exploration / chase music sample for sample.
+`palette.toml` the engine sounds as before: the built-in stock score makes the same music
+decisions as the old exploration / chase music, frame for frame (its samples differ slightly
+from the old engine's where a clip is resampled, section 4). One sound is gone unless a game
+asks for it: the synthesized 60 Hz luminaire hum that used to play under every game is off by
+default (section 4, *The luminaire hum*).
 
 ## 1. Drop your files
 
@@ -23,8 +26,9 @@ catalog entry is needed. Folder defaults:
 | `music/**` | music (gain 0.8) | yes |
 
 `.ogg` means Ogg **Vorbis**. Ogg Opus, FLAC and Speex files are not decoded: loading one fails
-with an error that names the codec it holds and suggests converting it (e.g.
-`ffmpeg -i in.ogg -c:a libvorbis out.ogg`); the codec is read from the file's first Ogg page,
+with an error that names the codec it holds and suggests re-encoding it with any audio tool
+(for example Audacity, or `ffmpeg -i in.ogg -c:a libvorbis out.ogg`; neither is bundled); the
+codec is read from the file's first Ogg page,
 so a file that does not begin with one (junk before the first page) gets the decoder's own
 error instead. Ogg Vorbis files that carry other streams next to the audio (a Skeleton index,
 metadata or a video stream) are read: the first Vorbis stream is decoded and the rest is
@@ -33,6 +37,25 @@ every link has the same channel count and sample rate; one whose links differ in
 refused, with both formats in the error. When the decoder itself rejects a file, the error names
 its error kind (for example `BadHeader(HeaderBadFormat)`) and the stream's channels and sample
 rate when they could be read.
+
+An Ogg Vorbis clip is exactly as long as the file's final granule position: the frames a Vorbis
+decoder produces past the end of the stream (up to one block, a few hundred frames) are
+dropped, so a loop exported at an exact length wraps without a click. A stream whose first page
+holds more frames than its granule position loses those frames from its start, as in libvorbis.
+An Ogg Vorbis file of 10 s or more (`COMPRESSED_MIN_SECS`) is kept compressed in memory and
+decoded while it plays, with the same samples (see *Long beds kept compressed* below).
+
+A damaged file loads when enough of it is readable. An empty (zero-byte) audio packet, which
+lewton reports as `BadAudio(EndOfPacket)` and some muxers write at the end of a stream, holds no
+audio: it is passed over without a warning and the clip loses nothing. A Vorbis packet the
+decoder cannot read (cut off, or a header where audio belongs) is skipped, as libvorbis does,
+which shortens the clip by about one block. When the Ogg pages themselves break (a bad checksum,
+a file cut short), the audio before the break is kept. Both are reported as warnings, on stderr
+when the file loads and by `manifold audio list` / `manifold audio validate`
+(`AudioCenter::load_warnings` in code; `decode_ogg_report` returns the counts for one file). It
+stays an error when nothing could be decoded, or when more than 8 packets and more than a
+quarter of the audio packets are unreadable (empty packets count for neither). Stems cut by a
+skipped packet can end up with unequal lengths, which `validate` reports as usual.
 
 An entry in `audio/audio_center.toml` still overrides bus, gain and id (note that an
 `audio_center.toml` replaces the whole built-in catalog, as before; across several assets
@@ -62,7 +85,10 @@ sample_rate)`). Earlier folders win:
 - **Score and palette.** `score.toml` and `palette.toml` come from the first folder that has
   them.
 
-`manifold audio list` / `validate` still read one folder.
+`manifold audio list`, `preview`, `validate`, `score` and `timeline` read several folders the
+same way: give `--dir` once per folder, earlier folders first (`--dir assets --dir
+../../assets`); `validate` takes the levels from the first folder that exists. A folder named
+with `--dir` that does not exist is skipped with a note on stderr when more than one is given.
 
 ```
 assets/music/night_shift/explore_pad.ogg      (8 bars at 96 bpm = 20 s)
@@ -121,8 +147,10 @@ assets/audio/ambience/hvac_loop.wav
   portals) or a game `event` (with an optional `id`), and set a `state` (with `priority`), fire a
   `stinger` / `exit_stinger`, set a parameter (`set_param`, `value`) or drive one by closeness
   (`proximity_param`: 1 at the target, 0 at the radius). Event names are the snake_case game
-  events (`manifold_audio::GAME_EVENT_SOUND_NAMES`, e.g. `player_caught`, `npc_defeated`, and
-  `player_down` with `id` = the local player's index). An empty target or `id` is an error, and
+  events (`manifold_audio::GAME_EVENT_SOUND_NAMES`, e.g. `player_caught`, `npc_defeated`,
+  `player_down` with `id` = the local player's index, and `player_damaged` with `id` = the
+  damage's source: `npc:<id>`, a turret's id, `explosion`, `fall`, `rule` or the text a game
+  passed to `damage_player`). An empty target or `id` is an error, and
   `near_npc_role` must be an NPC role name (`villager`, `quest_giver`, `merchant`, `guard`,
   `companion`, `scholar`, `hostile`, `patrol`); `manifold audio validate` warns about a binding
   whose NPC id, role, faction, actor id or tag no level contains (the game may spawn one at run
@@ -234,7 +262,7 @@ transitions `* -> chase` (immediate, 0.75 s) and `chase -> *` (immediate, 1.40 s
 
 `[events.<engine sound>]` re-skins a sound the engine plays: a hard-coded engine slug, any catalog
 clip slug, a sound-cue name, `footstep` / `footstep.<material>`, or a game event by its snake_case
-name (`npc_defeated`, `weapon_fired`, `explosion`, `player_down`, ...;
+name (`npc_defeated`, `weapon_fired`, `explosion`, `player_down`, `player_damaged`, ...;
 `manifold_audio::GAME_EVENT_SOUND_NAMES` lists them). `[sounds.<any name>]` defines sounds of your
 own. An entry has `clips` (one or more), `choose` (`random`, `round_robin`, `shuffle` = random
 without immediate repeats), gain and pitch with variance, `min_gap` (seconds between retriggers,
@@ -277,6 +305,8 @@ max_distance = 10.0
 ## 4. Drive it from Rust and from blueprints
 
 ```rust
+use manifold_gameplay::AudioEmitterDef;
+
 // In ManifoldGame::on_tick or before_step; nothing here touches the audio thread.
 let s = game.session_mut();
 s.set_audio_param("intensity", hunters_close as f32 / 3.0);
@@ -326,7 +356,10 @@ count of cell crossings. The range assumes the default rolloff (0.35) and a cata
 and `play_sound_event_at` derives it from its `gain` argument alone: a palette sound with
 `rolloff = 0.1` or a larger catalog gain is still audible past it and would be cut short (the
 palette's own `max_distance` is not consulted), so play such a sound with
-`play_sfx_at_range(cell, pos, slug, gain, max_dist)` and the range you want. Built-in cues
+`play_sfx_at_range(cell, pos, slug, gain, max_dist)` or `play_sound_event_at_range(cell, pos,
+name, gain, max_dist)` and the range you want. A sound registered from code with its own gain or
+rolloff (`register_sound_with`, under *Sounds made in code*) and played by its slug needs no
+explicit range: the session uses its options. Built-in cues
 (footsteps, alerts, impacts), emitters and zone / proximity bindings keep their reach of
 10 portal steps. Where portals make a place appear more than once, the sound is heard from the
 appearance reached first through nearer squares, which can be farther than the nearest
@@ -353,6 +386,40 @@ Not pitched: built-in engine cues (footsteps, alerts and other `SoundCue`s), `qu
 literals add `..AudioEmitterDef::default()` / `..EmitterFrame::default()`, or `pitch: 1.0` (for
 `PositionalSfx` and `Sound { .. }`, which have no `Default`).
 
+**Resampling.** A clip keeps the sample rate it was made or recorded at and is converted while it
+plays, to the output rate times its pitch. The *step* is how many clip frames one output frame
+moves on: `pitch x clip rate / output rate`.
+
+- **Step 1 or less** (a clip at or below the device's rate, at pitch 1 or lower): a 4-point,
+  3rd-order Hermite (Catmull-Rom) interpolation between the clip's frames. A clip at the
+  device's rate played at pitch 1 is passed through sample for sample.
+- **Step above 1** (a pitch above 1, or a clip rate above the device's): a Kaiser-windowed sinc
+  low-pass, 8 output frames long and stretched by the step (about `8 x step` clip frames per
+  read, at most 32), so the clip is band-limited to what the output can carry before frames are
+  skipped. At any step from 1.05 to 4 the pass band is flat within 0.11 dB up to half the
+  output's Nyquist frequency (11 kHz on a 44.1 kHz device), then rolls off: -0.4 dB at 13 kHz,
+  -1.2 dB at 15 kHz, -2.6 dB at 17 kHz, -4.8 dB at 19 kHz. A tone that would land above the
+  Nyquist frequency comes out as a weakened alias: -12 dB if it would land at 23 kHz, -23 dB at
+  26 kHz, 53 dB or more down from 30 kHz up.
+- Between a step of 1 and 1.05 the two reads are crossfaded, so a pitch sweep through 1 changes
+  tone smoothly.
+
+Measured against 2-point linear interpolation (what the engine did before), as RMS error from
+the ideal tone at amplitude 0.5: a 5 kHz tone in a 44.1 kHz clip on a 48 kHz device 0.0020
+against 0.0162; in a 48 kHz clip on a 44.1 kHz device 0.0007 against 0.0137; pitched up 1.05 to
+1.5 on a 44.1 kHz device 0.0004 to 0.0008 against 0.016; and a 15 kHz tone at pitch 2, which can
+only come out as an alias at 14.1 kHz, is 54 dB down where linear interpolation passed it at full
+level. At a whole-number step (pitch 2, 3 or 4 on a clip at the device's rate) linear
+interpolation read the clip's own frames, so it lost nothing in the pass band but let every
+alias through; the low-pass trades the roll-off above for that. What it is not: nothing is
+converted when a clip is loaded, so a 22.05 kHz clip has no content above 11 kHz however it is
+played; the Hermite read softens the top octave of a clip it plays at a step below 1; and above
+a step of 4 (a clip rate above the device's, played pitched up) the kernel is squeezed into 32
+clip frames, so its cutoff rises with the step and aliases come back. Cost, 32 one-shot voices
+at once on one core of the development machine in a `dev` build (a shared machine, so give or
+take a third): 3 to 5 % of real time at a step of 1 or less, 6 to 9 % pitched up 1.2 to 2, 11 to
+15 % all at pitch 4.
+
 Blueprint rules (TOML):
 
 ```toml
@@ -374,6 +441,7 @@ file that names it must be loaded again after it is registered (see the last poi
 
 ```rust
 use manifold_audio::{AudioBus, AudioClip};
+use manifold_gameplay::AudioEmitterDef;
 
 // A 0.4 s purr made in memory (mono, any sample rate; each clip plays at its own rate).
 let sr = 22_050;
@@ -412,8 +480,142 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
   non-finite sample (it would turn the whole mix into NaN). `GameSession::register_sound` does not
   queue it and adds a warning naming the slug to `session.setup_warnings`;
   `AudioCenter::register_sound` adds one to `runtime_warnings()` and returns `u16::MAX`.
-- **The entry.** Gain 1 (scale it with the gain you play it at), no pitch variation, category
-  `"game"`, `ref_distance` 2.5, an empty `path`, the clip's duration.
+- **Mono and stereo clips.** A mono clip stores its samples once: `samples_left` holds them and
+  `samples_right` is **empty**. `AudioClip::from_mono`, a one-channel WAV and a one-channel Ogg
+  Vorbis file all give such a clip, and the Audio Center stores a stereo clip whose two channels
+  are identical the same way (`AudioClip::compact`), so a mono sound takes 4 bytes per frame, not
+  8. `clip.channels()` is 1 or 2 (`is_mono()`), `clip.right()` is the right channel of either
+  kind (the left samples for a mono clip), `clip.len_frames()` the length, and
+  `clip.memory_bytes()` the sample memory; `AudioClip::from_stereo(left, right, rate)` builds a
+  stereo clip. Code that indexes `samples_right` directly, or takes the shorter of the two
+  vectors as the length, must use `right()` / `len_frames()` instead: for a mono clip
+  `samples_right` has no samples. A struct literal with samples in `samples_left` and an empty
+  `samples_right` is a mono clip. A decoded clip is held as 32-bit floats for its whole length (a
+  30 s stereo bed at 44.1 kHz is about 10.6 MB). `AudioCenter::inspect().loaded_pcm_bytes` is the
+  total sample memory and `inspect().compressed_clips` the number of clips kept compressed.
+- **Long beds kept compressed.** An Ogg Vorbis sound can stay compressed: a
+  `manifold_audio::VorbisClip` keeps the stream's packets (about the file's size: a 3-minute
+  stereo bed at 128 kbit/s is about 3 MB instead of 64 MB) and decodes 4096 frames at a time,
+  when the mixer reaches them, into a few cached blocks. It plays exactly like the decoded clip,
+  sample for sample (music stems, the ambience deck, emitters and one-shot voices, at any pitch;
+  many voices of one clip at different places are fine), for some CPU in the audio callback
+  while it plays (measured in a debug build: about 0.2 % of real time for one 22.05 kHz stereo
+  bed, so well under 1 % at 44.1 kHz). The Audio
+  Center keeps every `.ogg` file of at least `COMPRESSED_MIN_SECS` (10 s) compressed; shorter
+  files are decoded once. From code:
+
+  ```rust
+  use manifold_audio::{AudioBus, SoundOptions, VorbisClip};
+  let bed = VorbisClip::from_ogg(include_bytes!("../sounds/forest_bed.ogg"))?; // refuses what decode_ogg refuses
+  s.register_compressed_sound("forest_bed", bed, SoundOptions::new(AudioBus::Ambience, true))?;
+  ```
+
+  `VorbisClip` has `len_frames()`, `channels()`, `sample_rate()`, `duration_secs()`,
+  `memory_bytes()`, `warnings()` (skipped damaged packets) and `decode()` / `decode_range(start,
+  frames)` (the same samples as `decode_ogg`). `AudioCenter::register_compressed_sound(slug, clip,
+  &options)` is the same on the Audio Center, `AudioCenter::compressed_clip(slug)` returns a clip
+  that is held compressed, `manifold audio list` marks it `[compressed]`, and
+  `SoundRegistration::compressed` says how a session registered it. `AudioCenter::clip(slug)`
+  still returns the decoded audio of a compressed clip, but it decodes the whole clip the first
+  time and keeps that copy, so use it only in tools. An export (`export_sounds`) writes a
+  compressed sound as a decoded WAV file. Only Ogg Vorbis is kept compressed (WAV files and clips
+  made in memory are always decoded), and nothing is read from disk while playing: the packets
+  are in memory.
+- **The entry.** Gain 1 (scale it with the gain you play it at), no pitch variation and the
+  default distance rolloff (0.35) unless the options below set them, category `"game"`,
+  `ref_distance` 2.5 (not read by the mixer), an empty `path`, the clip's duration.
+- **Gain, pitch variation and rolloff.** `register_sound_with` takes a `SoundOptions` instead of
+  bus and looping:
+
+  ```rust
+  use manifold_audio::{AudioBus, SoundOptions};
+  let opts = SoundOptions::new(AudioBus::Sfx, false)
+      .with_gain(0.7)            // the entry's gain, times the gain of every play (>= 0, default 1)
+      .with_pitch_variance(0.08) // each one-shot plays at a random rate of 1 +/- 0.08 (0..=0.9)
+      .with_rolloff(0.1);        // 1 / (1 + 0.1 d^2) with distance d in cells (>= 0; default 0.35)
+  s.register_sound_with("axe_chop", clip, opts)?; // Err(reason) when refused, also in setup_warnings
+  ```
+
+  The pitch variation is deterministic (the mixer's own seeded random numbers), applies to
+  one-shots only (not to the ambience deck, score layers or emitters), and the mixer keeps the
+  resulting rate within `0.75..=1.35`. The rolloff is used by every positional play of the sound
+  (`play_sfx_at`, `play_sound_event_at`, `AudioCenter::play_sfx` with a distance, palette entries
+  that name the clip and set no `rolloff` of their own) and by emitters of it; rolloff 0 does not
+  fade with distance. The session's hearing range follows the options when the sound is played
+  by its slug: a sound registered with rolloff 0.1 at gain 1 is heard about 50 cells away instead
+  of 27 (`session.sound_hearing_range(slug, gain)`; `manifold_audio::audible_distance_with(gain,
+  rolloff)` is the formula, still capped at `MAX_SFX_RANGE`). The session does not read the
+  palette, so a palette event of another name that picks the sound is still heard only within
+  the default range for its gain (while the mixer attenuates it with the sound's rolloff) and is
+  cut early: play such an event with `session.play_sound_event_at_range(cell, pos, name, gain,
+  audible_distance_with(gain, 0.1))`. Out-of-range options (a negative,
+  NaN or infinite gain or rolloff, a variance outside `0..=0.9`) refuse the sound, naming the
+  option. `AudioCenter::register_sound_with(slug, clip, &options) -> Result<u16, String>` is the
+  same on the Audio Center (it does not add the reason to `runtime_warnings()`), and
+  `AudioCenter::sound_rolloff(slug)` reads the rolloff back. Registering the slug again, or the
+  game's own `register_entry` for it, replaces every option (back to the default rolloff when
+  none is given). The rolloff is not a catalog field, so it is not written to
+  `audio_center.toml`.
+- **Inspecting registrations.** `session.sound_registrations()` lists every sound the session
+  registered, one `SoundRegistration` per slug in the order of first registration: `slug`,
+  `options`, `frames`, `channels`, `sample_rate`, `duration_secs` and `queued` (true until an
+  audio sync, or a `LevelManager` at the end of its tick, takes it); `sound_registration(slug)`
+  finds one. No `AudioCenter` is needed, so a test can check a game's sounds right after
+  `on_level_loaded`. The list (no samples) survives `replace_world`, `LevelManager` level loads,
+  reloads, respawns and checkpoint restores. A session the game builds itself with
+  `GameSession::new` starts with an empty list while the Audio Center still holds the earlier
+  sounds; their hearing range then falls back to the default rolloff until they are registered
+  again.
+- **Loops must meet at their ends.** A looping clip (an emitter, an ambience bed, a music stem,
+  anything registered with `looping = true`) plays its last frame and then its first, with no
+  crossfade and no gap; the interpolator reads across that seam as if the clip were a circle. So
+  the two ends must fit: the same value and the same slope, which for a synthesized tone means a
+  whole number of cycles in the clip (the 55 Hz purr above lasts 0.4 s = 22 cycles; at 0.41 s it
+  would click on every pass). For a recording, make the loop with
+  `manifold_audio::make_seamless_loop(&clip, &AudioLoopOptions::default())`, which picks the
+  steadiest stretch and crossfades its seam, or with `manifold audio loop <in.wav|.ogg>`. A
+  one-shot is different: past its last frame it holds that frame until the voice ends, so end it
+  at (or fade it to) zero.
+- **Sample rate.** Any rate from 8000 Hz works, mono or stereo, and each clip is resampled as it
+  plays (*Resampling* above), so nothing has to match the device. The device rate is usually
+  44100 or 48000 Hz (headless engines, `AudioEngine::silent`, run at 44100). Use 44100 or
+  48000 Hz for recordings; a lower rate saves memory and only costs the highs above half of it,
+  so 22050 Hz is enough for rumbles, drones and synthesized tones below about 8 kHz (the built-in
+  music is 22050 Hz). `AudioClip::from_mono` stores the samples once (a mono clip, *Mono and
+  stereo clips* above) and raises a rate below 8000 to 8000, as does
+  `AudioClip::from_stereo(left, right, rate)` (the shorter side sets the length).
+- **Level.** What reaches the speakers from one sound is `sample x entry gain x the gain you
+  play it at x distance attenuation x bus volume x pan law`, summed with everything else and
+  then put through the output limiter (*Levels, headroom and the output limiter* below, with a
+  table). A registered sound's entry gain is 1 unless its options set another
+  (`SoundOptions::with_gain`), while the built-in catalog entries have gains of
+  0.55 to 0.95 (`default_gain` in `audio_center.toml`), so a clip of yours normalised to full scale
+  and played at gain 1 is louder than any built-in clip can be. Keep the peak of a clip times the
+  gain you play it at near 0.5 (-6 dBFS); sounds that overlap themselves (growls, impacts,
+  crowds) want less.
+- **Embedding recordings.** A game that ships its sounds inside the executable decodes them from
+  memory, with no file and no catalog entry:
+
+  ```rust
+  let growl = manifold_audio::decode_ogg(include_bytes!("../assets/growl.ogg"))?;   // or decode_wav
+  game.session_mut().register_sound("growl", growl, AudioBus::Sfx, false);
+  ```
+
+  Both return `Result<AudioClip, String>`. `decode_ogg` reads Ogg Vorbis only; `decode_wav` reads
+  integer PCM at 8, 16, 24 and 32 bits and float at 32 and 64 bits (channels beyond the first two
+  are dropped). Either decodes the whole file at once on the thread that calls it, so do it at
+  start-up or in `on_level_loaded`, not in a frame that must be on time: `decode_wav` took 15 to
+  25 ms for one minute of 16-bit stereo at 44.1 kHz (10 MB) on the development machine in a `dev`
+  build; `decode_ogg` has not been timed on a whole file (the repository's Ogg Vorbis files are
+  short test fixtures) and does far more work per sample, so measure it with your own files.
+  Nothing is streamed from disk: a decoded clip stays in memory as `f32` samples, 8 bytes per
+  frame in stereo and 4 in mono (21 MB for a minute of stereo at 44.1 kHz, half that at
+  22.05 kHz or in mono, whatever the size of the compressed file), for as long as it is
+  registered, shared between all voices that play it. A long Ogg Vorbis bed can be registered
+  compressed instead (`VorbisClip::from_ogg` and `register_compressed_sound`, *Long beds kept
+  compressed* above), at about the file's size. `include_bytes!` also keeps the compressed bytes
+  in the executable; files under `assets/audio/` (section 1) are decoded the same way at engine
+  start, except Ogg Vorbis files of 10 s or more, which are kept compressed.
 - **How long it lasts.** The Audio Center outlives sessions: a registered sound stays across level
   loads, checkpoints, respawns and `GameSession::replace_world` (registrations are not part of
   checkpoints; `replace_world` carries the sounds still queued into the new session, so
@@ -435,6 +637,113 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
   `load_errors()`, and the file is not used). To use one, load the file again after the sound is
   registered: `AudioCenter::load_palette_toml` (palette) or `AudioCenter::load_score_toml`
   (score) through `AudioEngine::with_center`.
+- **Checking them with the CLI tools.** `manifold audio` hosts no game code, so it cannot run
+  `register_sound` itself; the game writes its sounds out instead. Run the game binary with
+  `--export-audio <dir>` (`cargo run -- --export-audio out/game_audio`): without a window or GPU
+  it builds the game, syncs the audio, runs 4 frames (`manifold_app::EXPORT_AUDIO_FRAMES`) with
+  no input, writes every sound registered by then to `<dir>/registered_sounds/` (one 32-bit
+  float WAV per sound, sample for sample, at the clip's own rate and channel count, plus
+  `sounds.toml` with slug, file, bus, looping, gain, pitch variation and rolloff), prints the
+  list and exits. Then, from the engine's root, `manifold audio list --dir games/<slug>/assets
+  --dir assets --dir games/<slug>/out/game_audio` (the game's own folder, the engine's, the
+  export) lists them next to the game's files (path `registered_sounds/<slug>.wav`), and
+  `preview <slug>`, `validate`,
+  `score` and `timeline` take the same `--dir`s, so a palette or score in `assets/audio/` that
+  names a sound made in code validates. Any Audio Center that loads a folder with
+  `registered_sounds/sounds.toml` (`AudioCenter::load_from_dirs`, a game run with `--assets` on
+  that folder too) registers those sounds again as `register_sound_with` does, an earlier
+  folder's sound of a slug winning, and does not change the catalog otherwise; the WAV files are
+  outside `audio/` and `music/`, so they are not also loaded as dropped files. A sound the game
+  registers later (on a level change, on demand) is exported by the game itself:
+  `manifold_app::export_game_audio(&mut game, frames, dir)` from a test or a mode of the game, or
+  `audio.with_center(|ac| ac.export_sounds(dir, ExportSounds::InMemory))` once it is registered
+  (`ExportSounds::All` also writes file-backed and built-in sounds). An export replaces
+  `sounds.toml`; WAV files of sounds no longer exported stay in the folder, unused. Category and
+  description are not exported. `AudioCenter::describe_catalog()` returns the table `list`
+  prints, for a game to print for its own Audio Center.
+
+### The luminaire hum
+
+The mixer can synthesize a mains hum on the ambience bus: 60, 120 and 240 Hz sines, the sound of
+a fluorescent ballast. It used to play under every game (louder indoors) with no way to turn it
+off; it is now **off unless the game asks for it**, per session:
+
+```rust
+use manifold_gameplay::AmbientHum;
+
+fn on_level_loaded(&mut self) {
+    self.session_mut().audio.ambient_hum = AmbientHum::Auto;   // or AmbientHum::Level(0.02)
+}
+```
+
+| `session.audio.ambient_hum` | Hum gain |
+|---|---|
+| `AmbientHum::Off` (default) | 0: none |
+| `AmbientHum::Auto` | what the engine used to play: 0.012 in a level with a sky, 0.045 in one without |
+| `AmbientHum::Level(g)` | `g`, limited to `0..=0.2` (not finite: none) |
+
+The window app reads `session.ambient_hum_gain()` every frame, paused or not, and passes it to
+`AudioEngine::set_ambient_hum`; a game with its own loop does the same, or leaves the hum off.
+`GameSession::replace_world` keeps the switch, and a checkpoint saves it: a restore puts it back
+as it was when the checkpoint was taken. A level loaded by a `LevelManager` is a new session with
+the hum off, and its entry checkpoint is taken as it loads, before `on_level_loaded` runs, so a
+respawn or restore to that checkpoint turns the hum off again. `on_level_loaded` runs after every
+load, respawn and restore, so a managed game that sets the hum there, as above, keeps it. The
+hum is a plain tone under the mix, not a clip: for a hum that belongs to a place,
+play the `ambient_fluorescent_hum` ambience (a level's `ambience_track`) or put it on an emitter.
+An `AudioCenter` you make yourself (`AudioCenter::new`, `builtin_starter`, `load_from_dirs`) has
+`ambient_hum_gain` 0, so its offline renders hold only what you play.
+
+### Levels, headroom and the output limiter
+
+Every output sample is the sum of the buses put through a limiter, per channel and per sample.
+The default limiter is `tanh`: it never clips and has no corner, but it is never transparent
+either, and it squeezes hardest where a dense mix lives.
+
+| Summed mix | `Tanh` (default) | `Knee` | `Clip` |
+|---|---|---|---|
+| 0.25 (-12 dBFS) | 0.245 (-0.2 dB) | 0.25 | 0.25 |
+| 0.5 (-6 dBFS) | 0.462 (-0.7 dB) | 0.5 | 0.5 |
+| 0.707 (-3 dBFS) | 0.609 (-1.3 dB) | 0.707 | 0.707 |
+| 1.0 (full scale) | 0.762 (-2.4 dB) | 0.928 | 1.0 |
+| 2.0 | 0.964 (-6.3 dB) | 1.000 | 1.0 (clipped) |
+
+What goes into that sum from one voice is `sample x entry gain x play gain x distance attenuation
+x bus x pan`:
+
+- **Bus volumes** (defaults, also the Audio Center sliders): master 0.82, music 0.62, ambience
+  0.55, sfx 0.88, ui 0.85. A sound effect is scaled by master x sfx = 0.72, music by 0.51, an
+  ambience bed by 0.45.
+- **Pan law**: equal power. A centred voice or emitter gets `sqrt(0.5)` = 0.707 on each side, one
+  panned hard to a side 1.0 there and 0 on the other. Music and ambience decks and score
+  stingers are not panned (1.0 on both sides).
+- **Distance**: `1 / (1 + 0.35 d^2)` for `d` cells (1.0 at the listener, 0.74 one cell away),
+  unless the sound has a rolloff of its own (a palette `rolloff`, `SoundOptions::with_rolloff`).
+
+So a full-scale clip at gain 1 with every bus at 1.0, centred and at the listener, sums to 0.707
+per side and leaves the default limiter at 0.61, 1.3 dB low; with the default bus volumes it sums
+to 0.51 and leaves at 0.47. Four such sounds at once sum to 2.0 and leave at 0.97: they are not
+four times as loud, they are squashed. To keep a dense layer intact, keep what it sums to under
+about 0.5, by playing its sounds quieter or by limiting how many play (`max_voices` in the
+palette, section 3).
+
+The limiter is the game's choice, set once on the Audio Center (it outlives sessions):
+
+```rust
+use manifold_audio::OutputLimiter;
+
+audio.with_center(|ac| ac.set_limiter(OutputLimiter::Knee));
+```
+
+- `OutputLimiter::Tanh`: the default, as described.
+- `OutputLimiter::Knee`: unchanged up to `LIMITER_KNEE` (0.7, about -3 dBFS), then
+  `0.7 + 0.3 * tanh((|x| - 0.7) / 0.3)`: smooth at the knee, never above 1. The mix below the
+  knee is exactly what was summed.
+- `OutputLimiter::Clip`: a hard clamp to `-1..=1`: unchanged below full scale, distorted above.
+
+None of the three has attack or release (each sample is shaped on its own), so none pumps and
+none looks ahead. `ac.limiter()` and `inspect().limiter` read the choice back, and offline
+renders (`render_offline_wav`, previews, timelines) use the center's limiter.
 
 ## 5. Verify without speakers
 
@@ -442,6 +751,10 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
 cargo run -p manifold-cli -- audio validate          # exit 1 on any error (names, clips, stems, tempo, rules)
 cargo run -p manifold-cli -- audio score             # the resolved state machine and palette
 cargo run -p manifold-cli -- audio timeline out/hunt.toml --out out/hunt.wav
+# sounds the game registers from code: export them from the game binary (run in games/<slug>),
+# then, from the engine's root, name the game's folder, the engine's and the export
+cargo run -- --export-audio out/game_audio
+cargo run -p manifold-cli -- audio validate --dir games/<slug>/assets --dir assets --dir games/<slug>/out/game_audio
 ```
 
 `validate` checks load errors, clips used by the score, palette, stingers and bridges that have
@@ -456,7 +769,10 @@ The score printout and validate give the metre as "N beats per bar" (the score h
 
 `out/hunt.toml`, a timeline (keys: `seconds`, `sample_rate`, `hum`, `ambience`, and `[[cue]]`
 entries with `at`, `state`, `state_now`, `fade`, `params`, `stinger`, `event`, `music`,
-`stop_music`, `level`; a `fade` or `stop_music` fade outside 0..60 s is an error):
+`stop_music`, `level`; a `fade` or `stop_music` fade outside 0..60 s is an error). `hum = true`
+adds the luminaire hum (section 4) to the render, at the center's `ambient_hum_gain` or at 0.04
+(`TIMELINE_HUM_GAIN`) when that is 0, as it is for the CLI; the default `hum = false` leaves it
+out. `AudioCenter::render_timeline` puts the center's `ambient_hum_gain` back when it returns:
 
 ```toml
 seconds = 30.0
@@ -482,6 +798,13 @@ peak, RMS per second and a click count (sample steps above 0.25); the WAV is ide
 run. `AudioCenter::inspect()` (in a game: `audio.with_center(|ac| ac.inspect())`) shows the
 current and requested state, the pending transition, layer gains and parameter values.
 
+Offline renders hold only what was played. `AudioCenter::render_offline_wav(secs)` renders the
+center as it is and moves it on by that time; a center that plays nothing renders digital
+silence. `manifold audio preview <slug>` and `AudioCenter::preview_wav(slug, secs)` render one
+asset alone, on a private copy of the center: the center's own music, ambience, voices, clock and
+hum gain are the same after the call as before it (`render_preview_wav` is the older name of the
+same call).
+
 ## 6. How it runs, and limits
 
 - Transitions are scheduled in output frames: a request computes on the game thread the frame of
@@ -493,9 +816,15 @@ current and requested state, the pending transition, layer gains and parameter v
   `audio_asset` with `actor_emitters = true`), emitter height, per-level overrides outside
   `[levels.<id>]`, a partial `audio_center.toml` that only adds entries (across several assets
   folders the catalogs are merged, section 1), pitch for built-in engine cues (footsteps,
-  alerts), for UI sounds and for music, and Doppler.
+  alerts), for UI sounds and for music, and Doppler; a steeper (longer-kernel) resampler and a
+  windowed-sinc read for steps below 1, conversion to the device rate at load time, streaming
+  of long files from disk (every clip is held in memory: decoded, or as Ogg Vorbis packets,
+  section 4, *Long beds kept compressed*), and a limiter with attack, release or look-ahead
+  (section 4).
 - **Verification status**: the score, palette and emitter behaviour is tested by deterministic
   offline renders and numeric checks (sample-exact transition frames, crossfade continuity, stem
   phase and gain, parameter smoothing, low-pass and gain routes, palette choices and limits; the
-  stock music renders bit-identically to the earlier engine). It has not been checked by ear, and
-  the live output-device path has been exercised only through the same mixer offline.
+  stock score makes the same music decisions, frame for frame, as the earlier engine's logic run
+  through the same mixer). The resampler and the `Knee` and `Clip` limiters are checked the same
+  way (error and alias level against the ideal signal, curve shape). It has not been checked by
+  ear, and the live output-device path has been exercised only through the same mixer offline.

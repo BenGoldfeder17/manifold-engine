@@ -14,9 +14,7 @@ use crate::atlas::{
     CustomDecal, CustomSpriteKind, DecalAtlas, DecalLook, SpriteAtlas, decal_atlas_with, decal_tile_from_image,
     sprite_atlas_with, sprite_sheet_from_image,
 };
-use crate::bvh::{
-    MeshGpuFrame, MeshTilt, append_bvh_to_frame, place_bvh_instance_in_world_tilted, place_view_model_instance,
-};
+use crate::bvh::{MeshGpuFrame, MeshTilt, place_bvh_instance_in_world_tilted, place_view_model_instance};
 use crate::gltf_mesh::{
     ImportReport, MeshAsset, MeshImportOptions, MeshOrigin, MeshSizing, TextureSize, TextureSizeKey,
     load_gltf_bytes_split_with_report, load_gltf_path_split_with_report,
@@ -24,8 +22,8 @@ use crate::gltf_mesh::{
 use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material_defs};
 use crate::mesh_catalog::builtin_mesh_catalog;
 use crate::mesh_texture::{
-    HUGE_MESH_TEX_BYTES, HUGE_MESH_TEX_SIZE, LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MeshTexClass, mesh_tex_class,
-    mesh_tex_index, reduce_layer_of_kind, resample_layer_of_kind, resample_rgba_box,
+    HUGE_MESH_TEX_BYTES, HUGE_MESH_TEX_SIZE, LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MeshTexClass, is_shared_layer,
+    mesh_tex_class, mesh_tex_index, reduce_layer_of_kind, resample_layer_of_kind, shared_layer_index,
 };
 use crate::starter_ext::{
     NpcTemplateManifestEntry, builtin_npc_templates, extended_audio_specs, extended_environment_presets,
@@ -77,8 +75,13 @@ use std::sync::Arc;
 /// authored = true
 /// grain = "off"                 # "auto" | "on" | "off"
 /// transmission = 0.0            # 0..1
-/// subsurface = "none"           # "none" | "skin" | "wax" | "marble"
+/// translucency = 0.35           # 0..1, light through thin sheets: leaves, cloth (physical shading)
+/// subsurface = "none"           # "none" | "skin" | "wax" | "marble" (softer diffuse, physical shading)
 /// normal_convention = "opengl"  # "gl" | "opengl" | "dx" | "directx"
+/// casts_shadow = true           # false: shadow rays pass through this material
+/// secondary = true              # false: reflection / GI / probe rays pass through it
+/// sampled_emitter = false       # true: always fit an area light from this material's glow
+/// emits_light = true            # false: the glow is seen but never lights the scene
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MeshMaterialKeys {
@@ -89,12 +92,28 @@ pub struct MeshMaterialKeys {
     pub grain: Option<crate::mesh_material::GrainMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transmission: Option<f32>,
+    /// Thin-sheet translucency in `0..=1` ([`crate::MeshMaterial::translucency`]): the share of
+    /// light a thin leaf, petal or cloth lets through to its far side. Shaded by the physical model
+    /// only; ignored on a transmissive (glass) material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translucency: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subsurface: Option<crate::mesh_material::SubsurfaceClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normal_convention: Option<crate::mesh_material::MeshNormalConvention>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampled_emitter: Option<bool>,
+    /// `false`: shadow rays pass through this material ([`crate::MeshMaterial::casts_shadow`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub casts_shadow: Option<bool>,
+    /// `false`: reflection, GI and probe rays pass through this material
+    /// ([`crate::MeshMaterial::visible_to_secondary`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary: Option<bool>,
+    /// `false`: this material's glow is never fitted into an area light and adds no bounce light
+    /// (see [`crate::mesh_material::MeshMaterial::emits_light`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emits_light: Option<bool>,
     /// Keys this engine does not know (kept on round-trip, warned about).
     #[serde(flatten)]
     pub unknown: std::collections::BTreeMap<String, toml::Value>,
@@ -115,6 +134,9 @@ pub fn apply_material_keys(mesh: &mut MeshAsset, keys: &[MeshMaterialKeys]) -> V
         if let Some(v) = mk.transmission {
             m.transmission = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
         }
+        if let Some(v) = mk.translucency {
+            m.translucency = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        }
         if let Some(v) = mk.subsurface {
             m.subsurface = v;
         }
@@ -123,6 +145,15 @@ pub fn apply_material_keys(mesh: &mut MeshAsset, keys: &[MeshMaterialKeys]) -> V
         }
         if let Some(v) = mk.sampled_emitter {
             m.sampled_emitter = v;
+        }
+        if let Some(v) = mk.casts_shadow {
+            m.casts_shadow = v;
+        }
+        if let Some(v) = mk.secondary {
+            m.visible_to_secondary = v;
+        }
+        if let Some(v) = mk.emits_light {
+            m.emits_light = v;
         }
     };
     for mk in keys {
@@ -189,6 +220,23 @@ pub struct MeshManifestEntry {
     /// (`assets/source/<slug>/..`); kept for re-imports, never loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// LOD chain: meshes drawn instead of this one from a distance on, nearest level first
+    /// (`lods = [{ mesh = "pine_far", distance = 14.0 }, { mesh = "pine_card", distance = 40.0 }]`).
+    /// See [`AssetRegistry::set_mesh_lods`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lods: Vec<crate::MeshLod>,
+    /// Mesh that casts this mesh's shadow instead of it ([`AssetRegistry::set_shadow_proxy`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_proxy: Option<String>,
+    /// Mesh that reflection, GI and probe rays see instead of this one
+    /// ([`AssetRegistry::set_secondary_proxy`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_proxy: Option<String>,
+    /// Force the direction-ordered BVH on or off for this mesh
+    /// ([`AssetRegistry::set_ordered_bvh`]); without the key, meshes with alpha cut-out
+    /// triangles get one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordered_bvh: Option<bool>,
 }
 
 impl Default for MeshManifestEntry {
@@ -208,6 +256,10 @@ impl Default for MeshManifestEntry {
             group: None,
             materials: Vec::new(),
             source: None,
+            lods: Vec::new(),
+            shadow_proxy: None,
+            secondary_proxy: None,
+            ordered_bvh: None,
         }
     }
 }
@@ -357,10 +409,14 @@ pub const MAX_CUSTOM_PBR_LAYERS: usize = 3 * 128;
 /// First material id a game may define itself (`128..=254`; 255 is `mat::SKY`).
 pub const GAME_MATERIAL_FIRST: u8 = 128;
 /// Most `1024x1024` layers the large mesh texture array holds (the registry's default
-/// [`AssetRegistry::large_texture_capacity`]). The GPU array grows with use: each layer takes
-/// 4 MiB, about 5.3 MiB with its mips, so a full array is about 341 MiB. Layers beyond the
-/// capacity are stored as `256x256` layers with a warning.
-pub const LARGE_MESH_TEXTURE_LAYERS: usize = 64;
+/// [`AssetRegistry::large_texture_capacity`]; change it with
+/// [`AssetRegistry::set_large_texture_capacity`]). Equal to [`BASELINE_TEXTURE_LAYERS`], so the
+/// default fits every device. The GPU array grows with use: each layer takes 4 MiB, about
+/// 5.3 MiB with its mips, so 64 layers are about 341 MiB and a full array about 1.37 GiB (the
+/// registry's [`AssetRegistry::texture_budget`] bounds all classes together). Layers beyond the
+/// capacity are stored as `256x256` layers with a warning, or refused under
+/// [`crate::TextureOverflow::Error`].
+pub const LARGE_MESH_TEXTURE_LAYERS: usize = 256;
 /// Most `2048x2048` layers the huge mesh texture array holds by default (1.33 GiB with mips).
 pub const HUGE_MESH_TEXTURE_LAYERS: usize = 64;
 /// Default byte budget across all three mesh texture classes including mip chains (2 GiB).
@@ -370,7 +426,10 @@ pub const DEFAULT_TEXTURE_BUDGET: u64 = 2 << 30;
 pub const MAX_CLASS_ARRAY_BYTES: u64 = 3 << 29;
 
 /// Which way the green channel of a tangent-space normal map points (side-car key
-/// `normal_convention`). The engine's own generated maps are DirectX.
+/// `normal_convention`). The built-in materials' baked maps and `manifold make material` /
+/// `manifold asset import` outputs are DirectX, which is the default; the realism kit's surfaces,
+/// glTF and Blender maps are OpenGL (see [`MaterialOverride::gl_upright`]). A map read with the
+/// wrong convention shades as if lit from the opposite side along the image's vertical axis.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NormalConvention {
     /// Green points up the image (`+Y`; glTF, Blender, Unity, most libraries' "GL" maps).
@@ -407,6 +466,30 @@ pub struct SurfaceLayout {
     /// Two-octave slow variation on texture-space coordinates (`0..=1`, world-UV slots only):
     /// shifts albedo by up to +-25 % and roughness by up to +-0.1. Both shading models.
     pub macro_strength: f32,
+    /// Stochastic tiling (`0..=1`, world-UV slots only; `0` = off): every lattice point of a
+    /// triangle grid about one image wide shows the image shifted by a random offset of up to
+    /// this fraction of the image, blended across each triangle, so the repeat is no longer
+    /// visible on large surfaces. Costs three texture reads per map instead of one on the slots
+    /// that use it. Both shading models.
+    pub anti_tiling: f32,
+    /// Drift of the image over its surfaces in cells per second along the surface's `u` and `v`
+    /// (floors and ceilings: east and north in the cell's chart, or in texture space with
+    /// `world_uv`; walls: along the wall and up), each within `+-MAX_OVERRIDE_SCROLL`. Driven by
+    /// the frame's `time_secs`; any slot, world-UV or not. Both shading models. The
+    /// `anti_tiling` grid drifts with the image; the `macro_strength` / `macro_hue` variation
+    /// stays in place. `time_secs` is an `f32`, so the drift is placed to within about one step
+    /// of it: 0.25 ms of motion after an hour, 0.002 cells at the fastest drift (8 cells per
+    /// second), which is 1/64 of an image 1/8 cell wide.
+    pub scroll: [f32; 2],
+    /// Slow warm / cool colour variation (`0..=1`, world-UV slots only): the same two-octave
+    /// noise as `macro_strength` with its own seed shifts red by up to +-30 % and blue the
+    /// opposite way, so large surfaces vary in hue and not only in brightness. Both shading models.
+    pub macro_hue: f32,
+    /// `true` (world-UV slots only): floors and ceilings blend up to three projections by their
+    /// slope (from above and from the two sides along the texture axes) instead of projecting
+    /// from above only, so steep terrain does not stretch the image. Level and gently sloped
+    /// surfaces (gradient below about 0.48) are unchanged. Both shading models.
+    pub triplanar: bool,
 }
 
 const DEFAULT_LAYOUT: SurfaceLayout = SurfaceLayout {
@@ -414,6 +497,10 @@ const DEFAULT_LAYOUT: SurfaceLayout = SurfaceLayout {
     image_upright: false,
     world_uv: false,
     macro_strength: 0.0,
+    anti_tiling: 0.0,
+    scroll: [0.0; 2],
+    macro_hue: 0.0,
+    triplanar: false,
 };
 
 pub(crate) const CUSTOM_SLOT_META_KEYS: &[&str] = &[
@@ -425,6 +512,10 @@ pub(crate) const CUSTOM_SLOT_META_KEYS: &[&str] = &[
     "image_upright",
     "world_uv",
     "macro_strength",
+    "anti_tiling",
+    "scroll",
+    "macro_hue",
+    "triplanar",
 ];
 
 /// Side-car metadata of a custom PBR slot override, stored next to its maps as
@@ -455,6 +546,22 @@ pub struct CustomSlotMeta {
     /// Two-octave slow albedo/roughness variation in `0..=1` (world-UV slots only).
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub macro_strength: f32,
+    /// Stochastic tiling strength in `0..=1` (world-UV slots only; see [`SurfaceLayout::anti_tiling`]).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub anti_tiling: f32,
+    /// Image drift in cells per second along the surface's `u` and `v` (see [`SurfaceLayout::scroll`]).
+    #[serde(default, skip_serializing_if = "is_zero_scroll")]
+    pub scroll: [f32; 2],
+    /// Slow warm / cool colour variation in `0..=1` (world-UV slots only).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub macro_hue: f32,
+    /// `true` to blend three projections on steep floors and ceilings (world-UV slots only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub triplanar: bool,
+}
+
+fn is_zero_scroll(v: &[f32; 2]) -> bool {
+    *v == [0.0, 0.0]
 }
 
 fn default_emissive_strength() -> f32 {
@@ -550,6 +657,43 @@ pub fn checked_macro_strength(raw: f32) -> Result<f32, String> {
     }
 }
 
+/// Fastest override image drift in cells per second per axis ([`SurfaceLayout::scroll`]).
+pub const MAX_OVERRIDE_SCROLL: f32 = 8.0;
+
+/// `Err` unless finite and in `0..=1` ([`SurfaceLayout::anti_tiling`]).
+pub fn checked_anti_tiling(raw: f32) -> Result<f32, String> {
+    if !raw.is_finite() {
+        Err(format!("anti_tiling {raw} is not a finite number"))
+    } else if !(0.0..=1.0).contains(&raw) {
+        Err(format!("anti_tiling {raw} is outside [0, 1]"))
+    } else {
+        Ok(raw)
+    }
+}
+
+/// `Err` unless finite and in `0..=1` ([`SurfaceLayout::macro_hue`]).
+pub fn checked_macro_hue(raw: f32) -> Result<f32, String> {
+    if !raw.is_finite() {
+        Err(format!("macro_hue {raw} is not a finite number"))
+    } else if !(0.0..=1.0).contains(&raw) {
+        Err(format!("macro_hue {raw} is outside [0, 1]"))
+    } else {
+        Ok(raw)
+    }
+}
+
+/// `Err` unless both components are finite and within `+-MAX_OVERRIDE_SCROLL`
+/// ([`SurfaceLayout::scroll`]).
+pub fn checked_scroll(raw: [f32; 2]) -> Result<[f32; 2], String> {
+    if !raw.iter().all(|v| v.is_finite()) {
+        Err(format!("scroll {raw:?} is not finite"))
+    } else if raw.iter().any(|v| v.abs() > MAX_OVERRIDE_SCROLL) {
+        Err(format!("scroll {raw:?} is outside [-{MAX_OVERRIDE_SCROLL}, {MAX_OVERRIDE_SCROLL}] cells per second"))
+    } else {
+        Ok(raw)
+    }
+}
+
 impl Default for CustomSlotMeta {
     fn default() -> Self {
         Self {
@@ -561,6 +705,10 @@ impl Default for CustomSlotMeta {
             image_upright: false,
             world_uv: false,
             macro_strength: 0.0,
+            anti_tiling: 0.0,
+            scroll: [0.0; 2],
+            macro_hue: 0.0,
+            triplanar: false,
         }
     }
 }
@@ -570,8 +718,14 @@ impl Default for CustomSlotMeta {
 pub type CustomPbrLayerSlices<'a> = (&'a [u8], &'a [u8], &'a [u8], u32);
 
 /// An image-based material for [`AssetRegistry::set_material_override`]. Build it with
-/// [`MaterialOverride::new`] and set fields; it is `#[non_exhaustive]` so later fields (more maps)
-/// do not break games.
+/// [`MaterialOverride::new`] (the engine's own conventions: DirectX normals, legacy image layout)
+/// or [`MaterialOverride::gl_upright`] (OpenGL normals, upright images: glTF, Blender and the
+/// realism kit) and set fields or chain the `with_*` setters; it is `#[non_exhaustive]` so later
+/// fields (more maps) do not break games.
+///
+/// Overrides share the registry's texture pools with mesh textures: three layers of the `256`,
+/// `1024` or `2048` class per override, within that class's capacity and
+/// [`AssetRegistry::texture_budget`]; see [`crate::texture_pools`].
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct MaterialOverride {
@@ -598,6 +752,18 @@ pub struct MaterialOverride {
     pub world_uv: bool,
     /// Two-octave slow albedo/roughness variation in `0..=1` (world-UV slots only; default `0.0`).
     pub macro_strength: f32,
+    /// Stochastic tiling in `0..=1` that hides the repeat on large surfaces (world-UV slots only;
+    /// default `0.0`; see [`SurfaceLayout::anti_tiling`]).
+    pub anti_tiling: f32,
+    /// Image drift in cells per second along the surface's `u` and `v`, for flowing water, lava,
+    /// conveyor belts (default `[0.0, 0.0]`; see [`SurfaceLayout::scroll`]).
+    pub scroll: [f32; 2],
+    /// Slow warm / cool colour variation in `0..=1` (world-UV slots only; default `0.0`).
+    pub macro_hue: f32,
+    /// `true` to blend three projections on steep floors and ceilings, so cliffs do not stretch
+    /// the image (see [`SurfaceLayout::triplanar`]; needs `world_uv`, otherwise
+    /// [`AssetRegistry::set_material_override`] returns an error; default `false`).
+    pub triplanar: bool,
 }
 
 impl MaterialOverride {
@@ -614,7 +780,89 @@ impl MaterialOverride {
             image_upright: false,
             world_uv: false,
             macro_strength: 0.0,
+            anti_tiling: 0.0,
+            scroll: [0.0; 2],
+            macro_hue: 0.0,
+            triplanar: false,
         }
+    }
+
+    /// Like [`MaterialOverride::new`] for maps authored the way glTF, Blender and the realism kit
+    /// (`KitSurfaceEntry`) write them: [`NormalConvention::OpenGl`] and `image_upright = true`
+    /// (rows top-down, columns left to right as seen from the surface's front).
+    pub fn gl_upright(albedo: AtlasImage) -> Self {
+        Self { normal_convention: NormalConvention::OpenGl, image_upright: true, ..Self::new(albedo) }
+    }
+
+    /// Set the tangent-space normal map (read with `normal_convention`).
+    pub fn with_normal(mut self, normal: AtlasImage) -> Self {
+        self.normal = Some(normal);
+        self
+    }
+
+    /// Set the occlusion / roughness / metallic map (alpha masks the emission).
+    pub fn with_orm(mut self, orm: AtlasImage) -> Self {
+        self.orm = Some(orm);
+        self
+    }
+
+    /// Set the linear emissive colour and its strength.
+    pub fn with_emissive(mut self, emissive: [f32; 3], strength: f32) -> Self {
+        self.emissive = emissive;
+        self.emissive_strength = strength;
+        self
+    }
+
+    /// Set the image size in cells for a cell-local slot (`(0, 1]`).
+    pub fn with_scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    /// Sample floors, ceilings and walls in continuous patch texture space, one image every
+    /// `scale` cells (`(0, 64]`).
+    pub fn with_world_uv(mut self, scale: f32) -> Self {
+        self.world_uv = true;
+        self.scale = scale;
+        self
+    }
+
+    /// Set the slow albedo / roughness variation (`0..=1`, world-UV slots only).
+    pub fn with_macro_strength(mut self, macro_strength: f32) -> Self {
+        self.macro_strength = macro_strength;
+        self
+    }
+
+    /// Set the stochastic tiling strength (`0..=1`, world-UV slots only).
+    pub fn with_anti_tiling(mut self, anti_tiling: f32) -> Self {
+        self.anti_tiling = anti_tiling;
+        self
+    }
+
+    /// Set the image drift in cells per second along the surface's `u` and `v`.
+    pub fn with_scroll(mut self, scroll: [f32; 2]) -> Self {
+        self.scroll = scroll;
+        self
+    }
+
+    /// Set the slow warm / cool colour variation (`0..=1`, world-UV slots only).
+    pub fn with_macro_hue(mut self, macro_hue: f32) -> Self {
+        self.macro_hue = macro_hue;
+        self
+    }
+
+    /// Blend three projections on steep floors and ceilings (world-UV slots only; see
+    /// [`SurfaceLayout::triplanar`]).
+    pub fn with_triplanar(mut self, triplanar: bool) -> Self {
+        self.triplanar = triplanar;
+        self
+    }
+
+    /// Set the normal map convention and the image layout explicitly.
+    pub fn with_conventions(mut self, normal_convention: NormalConvention, image_upright: bool) -> Self {
+        self.normal_convention = normal_convention;
+        self.image_upright = image_upright;
+        self
     }
 }
 
@@ -625,10 +873,18 @@ pub struct AssetRegistry {
     pub root_dir: Option<PathBuf>,
     meshes: Vec<MeshAsset>,
     mesh_lookup: HashMap<String, usize>,
+    /// Identity the [`crate::MeshHandle`]s of this registry carry (shared by its clones).
+    handle_uid: u64,
     /// Split mesh groups (`<slug>` -> `["<slug>__0", "<slug>__1", ...]`), expanded transparently in
     /// [`AssetRegistry::build_gpu_frame`] / [`AssetRegistry::build_gpu_frame_with_clips`].
     mesh_groups: HashMap<String, Vec<String>>,
     shadow_proxies: HashMap<usize, usize>,
+    /// Mesh index -> the mesh reflection, GI and probe rays see in its place.
+    secondary_proxies: HashMap<usize, usize>,
+    /// Mesh index -> its LOD chain as `(distance, mesh index)`, distances ascending.
+    mesh_lods: HashMap<usize, Vec<(f32, usize)>>,
+    /// Mesh index -> direction-ordered BVH forced on or off ([`AssetRegistry::set_ordered_bvh`]).
+    ordered_bvh: HashMap<usize, bool>,
     /// GPU mesh texture array layers (each mesh's own layers start at its `tex_base`, shared with
     /// [`MeshAsset::textures`] via `Arc`).
     pub mesh_textures: Vec<Arc<[u8]>>,
@@ -663,8 +919,8 @@ pub struct AssetRegistry {
     /// value outside the range as 1.0.
     pub custom_pbr_scale: [f32; 256],
     /// Per material id `0..=254`: how its override images are laid on surfaces (side-car keys
-    /// `normal_convention`, `image_upright`, `world_uv`, `macro_strength`; `MaterialOverride`
-    /// fields). Uploaded with the overrides.
+    /// `normal_convention`, `image_upright`, `world_uv`, `macro_strength`, `anti_tiling`,
+    /// `scroll`, `macro_hue`, `triplanar`; `MaterialOverride` fields). Uploaded with the overrides.
     pub custom_pbr_layout: [SurfaceLayout; 256],
     /// Per material id: `tex_layer` word of the three layers
     /// [`AssetRegistry::set_material_override`] gave the slot, kept after a clear so the layers
@@ -696,7 +952,11 @@ pub struct AssetRegistry {
     /// (games push layers directly): a missing entry is [`crate::MeshLayerKind::Colour`].
     pub large_mesh_texture_kinds: Vec<crate::MeshLayerKind>,
     /// Registry-wide GPU mesh material table (entry `0` = no material, at most
-    /// [`crate::MESH_MATERIAL_COUNT`] entries). Entries of replaced meshes stay unused.
+    /// [`crate::MESH_MATERIAL_COUNT`] entries). Materials whose records are identical share one
+    /// entry, whichever meshes they belong to, and an entry is zeroed and reused once no
+    /// registered mesh names it (see [`AssetRegistry::add_mesh`]). Editing a record in place
+    /// therefore changes every mesh that shares it. Records a game pushes here itself are never
+    /// shared, freed or reused.
     pub mesh_materials: Vec<crate::GpuMeshMaterial>,
     mesh_materials_revision: u64,
     /// `2048x2048` RGBA8 layers of the huge mesh texture array (each mesh's own layers start at
@@ -709,6 +969,9 @@ pub struct AssetRegistry {
     huge_mesh_textures_revision: u64,
     huge_texture_capacity: usize,
     texture_budget: u64,
+    /// What happens when a `1024` / `2048` layer added from code finds its class full (see
+    /// [`AssetRegistry::set_texture_overflow`]).
+    pub(crate) texture_overflow: crate::TextureOverflow,
     /// Sprite kinds added from data, ids `sprite_kind::COUNT..` in this order.
     custom_sprite_kinds: Vec<CustomSpriteKind>,
     /// Decals added from data, ids `decal::COUNT..` in this order.
@@ -716,6 +979,117 @@ pub struct AssetRegistry {
     vfx_revision: u64,
     /// Persistent static-mesh geometry pool and per-registry frame builder state.
     frame_state: crate::frame_cache::FrameStateCell,
+    /// Alpha pyramids of the layers classified last for opacity micro-maps (a speed-up only).
+    omm_pyramids: crate::opacity_micromap::PyramidCache,
+    /// Use counts of [`AssetRegistry::mesh_materials`] entries (sharing and reuse).
+    mesh_material_slots: crate::mesh_material_slots::MeshMaterialSlots,
+}
+
+/// What [`AssetRegistry::add_mesh_group`] puts back when a chunk fails after earlier chunks of the
+/// call were registered: the meshes it added go, the meshes it replaced come back with their
+/// material table entries, and the layer arrays, warnings and material table are as they were.
+struct GroupUndo {
+    meshes: usize,
+    /// Chunk ids that named no mesh before the call.
+    new_ids: Vec<String>,
+    /// Table entries of each mesh a chunk replaces, as they were before the call (a replace may
+    /// cut the old mesh's list down before it hands the mesh back).
+    material_ids: Vec<(usize, Vec<u16>)>,
+    /// Meshes the call replaced, in the order it replaced them.
+    replaced: Vec<(usize, MeshAsset)>,
+    /// Groups named like a chunk, which a replacing `add_mesh` removes.
+    groups: Vec<(String, Vec<String>)>,
+    layers: [usize; 3],
+    layer_kinds: [Vec<crate::MeshLayerKind>; 3],
+    layer_revisions: [u64; 3],
+    warnings: usize,
+    mesh_materials: Vec<crate::GpuMeshMaterial>,
+    mesh_materials_revision: u64,
+    mesh_material_slots: crate::mesh_material_slots::MeshMaterialSlots,
+}
+
+impl GroupUndo {
+    fn new(reg: &AssetRegistry, chunks: &[MeshAsset]) -> Self {
+        let mut new_ids = Vec::new();
+        let mut material_ids = Vec::new();
+        let mut groups = Vec::new();
+        for c in chunks {
+            match reg.mesh_lookup.get(&c.id) {
+                Some(&i) => material_ids.push((i, reg.meshes[i].material_ids.clone())),
+                None => new_ids.push(c.id.clone()),
+            }
+            if let Some(g) = reg.mesh_groups.get(&c.id) {
+                groups.push((c.id.clone(), g.clone()));
+            }
+        }
+        Self {
+            meshes: reg.meshes.len(),
+            new_ids,
+            material_ids,
+            replaced: Vec::new(),
+            groups,
+            layers: [
+                reg.mesh_textures.len(),
+                reg.large_mesh_textures.len(),
+                reg.huge_mesh_textures.len(),
+            ],
+            layer_kinds: [
+                reg.mesh_texture_kinds.clone(),
+                reg.large_mesh_texture_kinds.clone(),
+                reg.huge_mesh_texture_kinds.clone(),
+            ],
+            layer_revisions: [
+                reg.mesh_textures_revision,
+                reg.large_mesh_textures_revision,
+                reg.huge_mesh_textures_revision,
+            ],
+            warnings: reg.warnings.len(),
+            mesh_materials: reg.mesh_materials.clone(),
+            mesh_materials_revision: reg.mesh_materials_revision,
+            mesh_material_slots: reg.mesh_material_slots.clone(),
+        }
+    }
+
+    /// Keep the mesh a chunk replaced at index `idx`, if it replaced one.
+    fn replaced(&mut self, idx: u16, old: Option<MeshAsset>) {
+        if let Some(old) = old {
+            self.replaced.push((usize::from(idx), old));
+        }
+    }
+
+    fn roll_back(self, reg: &mut AssetRegistry) {
+        for (i, old) in self.replaced.into_iter().rev() {
+            // Its pool entry, fitted lights and poses were dropped for the chunk; drop the chunk's.
+            reg.invalidate_mesh_geometry(i);
+            reg.meshes[i] = old;
+        }
+        for (i, ids) in self.material_ids {
+            reg.meshes[i].material_ids = ids;
+        }
+        reg.meshes.truncate(self.meshes);
+        for id in &self.new_ids {
+            reg.mesh_lookup.remove(id);
+        }
+        reg.mesh_groups.extend(self.groups);
+        let [std, large, huge] = self.layers;
+        reg.mesh_textures.truncate(std);
+        reg.large_mesh_textures.truncate(large);
+        reg.huge_mesh_textures.truncate(huge);
+        [
+            reg.mesh_texture_kinds,
+            reg.large_mesh_texture_kinds,
+            reg.huge_mesh_texture_kinds,
+        ] = self.layer_kinds;
+        [
+            reg.mesh_textures_revision,
+            reg.large_mesh_textures_revision,
+            reg.huge_mesh_textures_revision,
+        ] = self.layer_revisions;
+        reg.warnings.truncate(self.warnings);
+        reg.mesh_materials = self.mesh_materials;
+        reg.mesh_materials_revision = self.mesh_materials_revision;
+        reg.mesh_material_slots = self.mesh_material_slots;
+    }
 }
 
 /// One mesh to draw this frame. Build it with `..Default::default()` so new fields keep working.
@@ -743,6 +1117,14 @@ pub struct MeshPlacement<'a> {
     /// Which rays see the mesh (default [`crate::bvh::RayMask::ALL`]). `casts_shadow: false` and
     /// `ray_mask.shadow: false` both disable shadows. Ignored for view models.
     pub ray_mask: crate::bvh::RayMask,
+    /// The mesh's glowing parts light the scene (default `true`). In physical shading a mesh
+    /// brighter than [`crate::EMISSIVE_MESH_THRESHOLD_NITS`] is fitted with area lights
+    /// (`MeshGpuFrame::emissive_lights`); with `false` this placement gets none, and its emission
+    /// is also dropped on diffuse bounce, rough-reflection and probe hits, so it still glows to
+    /// the camera and in sharp reflections but adds no light. For flames, LEDs and dials that the
+    /// game lights itself. Unlike a `ray_mask` without `secondary`, the mesh stays visible in
+    /// reflections and still blocks bounce rays.
+    pub emits_light: bool,
     /// First-person view model: one instance flagged [`crate::INST_FLAG_VIEWMODEL`] at
     /// `(pose.x, pose.y, z_offset)` in `pose.cell` (the camera's cell), which may lie outside
     /// the cell; see [`crate::place_view_model_instance`]. `false` by default.
@@ -750,7 +1132,29 @@ pub struct MeshPlacement<'a> {
     /// Persistent entity key for per-object motion vectors (`0` = untracked/static, default).
     /// Non-zero keys track the instance's previous local-to-cell transform per cell across frames
     /// so primary hits carry exact object-space motion vectors. Ignored for view models.
+    ///
+    /// Give each moving thing its own key, the same every frame, unique among all placements of
+    /// the frame (the engine assigns none itself, so only a game's own keys can clash). Two
+    /// placements with one key are told apart only by mesh and, for the same mesh in the same
+    /// cell, by the nearest previous position; skinned or animated copies of one mesh under one
+    /// key share one previous shape. A clash gives wrong motion vectors (smearing), never a crash.
+    /// A keyed animated placement gets a posed copy of its own instead of sharing one with other
+    /// placements at the same clip and time.
     pub motion_key: u64,
+    /// Colour multiplied into the mesh's base colour (default `[1.0; 3]`, no change). Each
+    /// component is `0.0..=2.0` and multiplies the sRGB-encoded base colour, as a glTF base
+    /// colour factor does here; the result is clamped to a valid albedo, so values above 1
+    /// brighten dark colours but cannot exceed white. Emission is not tinted. A non-finite or
+    /// negative component counts as 1. Per placement, so many placements of one mesh still
+    /// share its geometry.
+    pub tint: [f32; 3],
+    /// Opacity in `0.0..=1.0` (default `1.0`). Below 1 the camera sees the mesh as a stochastic
+    /// cut-out: each pixel either hits it or passes through, with a pattern that changes every
+    /// frame, which TSR blends over the frames into a steady translucency with a fine fixed
+    /// grain left (without a temporal upscaler the mesh looks dithered). Shadow, reflection, GI and probe rays, and the CPU tracers, do not dither:
+    /// they treat the mesh as solid at `0.5` and above and pass through it below. `0.0` places
+    /// nothing. A non-finite value counts as 1.
+    pub opacity: f32,
 }
 
 impl Default for MeshPlacement<'_> {
@@ -766,8 +1170,11 @@ impl Default for MeshPlacement<'_> {
             absolute_z: false,
             casts_shadow: true,
             ray_mask: crate::bvh::RayMask::ALL,
+            emits_light: true,
             view_model: false,
             motion_key: 0,
+            tint: [1.0; 3],
+            opacity: 1.0,
         }
     }
 }
@@ -824,8 +1231,12 @@ impl AssetRegistry {
             root_dir: None,
             meshes: builtins,
             mesh_lookup,
+            handle_uid: crate::mesh_handle::next_registry_uid(),
             mesh_groups: HashMap::new(),
             shadow_proxies: HashMap::new(),
+            secondary_proxies: HashMap::new(),
+            mesh_lods: HashMap::new(),
+            ordered_bvh: HashMap::new(),
             mesh_textures: Vec::new(),
             materials: builtin_material_defs(),
             custom_pbr_layers: Vec::new(),
@@ -855,10 +1266,13 @@ impl AssetRegistry {
             huge_mesh_textures_revision: 0,
             huge_texture_capacity: HUGE_MESH_TEXTURE_LAYERS,
             texture_budget: DEFAULT_TEXTURE_BUDGET,
+            texture_overflow: crate::TextureOverflow::Demote,
             custom_sprite_kinds: Vec::new(),
             custom_decals: Vec::new(),
             vfx_revision: 0,
             frame_state: crate::frame_cache::FrameStateCell::default(),
+            omm_pyramids: Default::default(),
+            mesh_material_slots: Default::default(),
         }
     }
 
@@ -869,8 +1283,12 @@ impl AssetRegistry {
             root_dir: None,
             meshes: Vec::new(),
             mesh_lookup: HashMap::new(),
+            handle_uid: crate::mesh_handle::next_registry_uid(),
             mesh_groups: HashMap::new(),
             shadow_proxies: HashMap::new(),
+            secondary_proxies: HashMap::new(),
+            mesh_lods: HashMap::new(),
+            ordered_bvh: HashMap::new(),
             mesh_textures: Vec::new(),
             materials: Vec::new(),
             custom_pbr_layers: Vec::new(),
@@ -900,16 +1318,41 @@ impl AssetRegistry {
             huge_mesh_textures_revision: 0,
             huge_texture_capacity: HUGE_MESH_TEXTURE_LAYERS,
             texture_budget: DEFAULT_TEXTURE_BUDGET,
+            texture_overflow: crate::TextureOverflow::Demote,
             custom_sprite_kinds: Vec::new(),
             custom_decals: Vec::new(),
             vfx_revision: 0,
             frame_state: crate::frame_cache::FrameStateCell::default(),
+            omm_pyramids: Default::default(),
+            mesh_material_slots: Default::default(),
         }
     }
 
     fn warn(&mut self, msg: String) {
         eprintln!("manifold-assets: warning: {msg}");
         self.warnings.push(msg);
+    }
+
+    /// Why a `1024` / `2048` layer does not fit its class array, naming the setter that raises it.
+    fn class_full_reason(&self, class: MeshTexClass) -> String {
+        match class {
+            MeshTexClass::Huge => format!(
+                "the 2048 array is full ({} layers; raise it with AssetRegistry::set_huge_texture_capacity)",
+                self.huge_texture_capacity
+            ),
+            _ => format!(
+                "the 1024 array is full ({} layers; raise it with AssetRegistry::set_large_texture_capacity)",
+                self.large_texture_capacity
+            ),
+        }
+    }
+
+    /// Why a layer does not fit [`AssetRegistry::texture_budget`], naming its setter.
+    fn budget_used_reason(&self) -> String {
+        format!(
+            "the texture budget of {} MiB is used (raise it with AssetRegistry::set_texture_budget)",
+            self.texture_budget / (1 << 20)
+        )
     }
 
     /// Load from `assets_dir`: every `.glb`/`.gltf` in `assets/meshes/` (replacing a built-in
@@ -1150,6 +1593,32 @@ impl AssetRegistry {
                         0.0
                     }
                 };
+                let mut world_only = |key: &str, checked: Option<Result<f32, String>>| match checked {
+                    None => 0.0,
+                    Some(Ok(v)) => {
+                        if v > 0.0 && !world_uv {
+                            reg.warn(format!("'{}': {key} needs world_uv", meta_path.display()));
+                        }
+                        v
+                    }
+                    Some(Err(e)) => {
+                        reg.warn(format!("'{}': {e}; using 0.0", meta_path.display()));
+                        0.0
+                    }
+                };
+                let anti_tiling = world_only("anti_tiling", meta.as_ref().map(|m| checked_anti_tiling(m.anti_tiling)));
+                let macro_hue = world_only("macro_hue", meta.as_ref().map(|m| checked_macro_hue(m.macro_hue)));
+                let scroll = match meta.as_ref().map(|m| checked_scroll(m.scroll)) {
+                    None => [0.0; 2],
+                    Some(Ok(v)) => v,
+                    Some(Err(e)) => {
+                        reg.warn(format!("'{}': {e}; using [0, 0]", meta_path.display()));
+                        [0.0; 2]
+                    }
+                };
+                if meta.as_ref().is_some_and(|m| m.triplanar) && !world_uv {
+                    reg.warn(format!("'{}': triplanar needs world_uv", meta_path.display()));
+                }
                 let layout = meta
                     .as_ref()
                     .map(|m| SurfaceLayout {
@@ -1157,6 +1626,10 @@ impl AssetRegistry {
                         image_upright: m.image_upright,
                         world_uv: m.world_uv,
                         macro_strength,
+                        anti_tiling,
+                        scroll,
+                        macro_hue,
+                        triplanar: m.triplanar && world_uv,
                     })
                     .unwrap_or(DEFAULT_LAYOUT);
                 let (e, s) = meta.map(|m| (m.emissive, m.emissive_strength)).unwrap_or(([0.0; 3], 1.0));
@@ -1172,6 +1645,7 @@ impl AssetRegistry {
                     emissive,
                     scale,
                     layout,
+                    crate::TextureOverflow::Demote,
                 ) {
                     reg.warn(format!("skipped custom PBR override '{}': {e}", def.slug));
                 }
@@ -1193,6 +1667,34 @@ impl AssetRegistry {
             }
         }
         reg.load_custom_vfx(assets_dir);
+
+        // LOD chains and ray proxies of `assets.toml`, once every mesh they may name is loaded
+        // (in id order, so the warnings come out the same every run).
+        let mut linked: Vec<&MeshManifestEntry> = manifest_mesh_meta
+            .values()
+            .filter(|e| {
+                !e.lods.is_empty() || e.shadow_proxy.is_some() || e.secondary_proxy.is_some() || e.ordered_bvh.is_some()
+            })
+            .collect();
+        linked.sort_by(|a, b| a.id.cmp(&b.id));
+        for entry in linked {
+            let mut problems = Vec::new();
+            if !entry.lods.is_empty() {
+                problems.extend(reg.set_mesh_lods(&entry.id, &entry.lods).err());
+            }
+            if let Some(proxy) = entry.shadow_proxy.as_deref() {
+                problems.extend(reg.set_shadow_proxy(&entry.id, Some(proxy)).err());
+            }
+            if let Some(proxy) = entry.secondary_proxy.as_deref() {
+                problems.extend(reg.set_secondary_proxy(&entry.id, Some(proxy)).err());
+            }
+            if entry.ordered_bvh.is_some() {
+                problems.extend(reg.set_ordered_bvh(&entry.id, entry.ordered_bvh).err());
+            }
+            for problem in problems {
+                reg.warn(format!("assets.toml: mesh '{}': {problem} (key ignored)", entry.id));
+            }
+        }
         reg
     }
 
@@ -1201,8 +1703,34 @@ impl AssetRegistry {
         self.meshes.get(idx)
     }
 
+    /// Duration in seconds of an animation clip of mesh `mesh_id`: the clip called `clip`, or
+    /// clip 0 (what plays by default) for `None`. `None` when the mesh is unknown, has no such
+    /// clip, or has no clips at all. `anim_time` values wrap to this length. For more
+    /// (`clip_count`, `clip_name`, `clip_index`) read the mesh with [`AssetRegistry::mesh`].
+    pub fn clip_duration(&self, mesh_id: &str, clip: Option<&str>) -> Option<f32> {
+        let mesh = self.mesh(mesh_id)?;
+        let index = match clip {
+            Some(name) => mesh.clip_index(name)?,
+            None => 0,
+        };
+        mesh.animations.get(index).map(|c| c.duration)
+    }
+
     pub fn mesh_index(&self, id: &str) -> Option<u16> {
         self.mesh_lookup.get(id).map(|&i| i as u16)
+    }
+
+    /// A `Copy` handle to mesh `id` of this registry (`None` for an unknown id), for code that
+    /// names the same mesh every frame without building a `String` (`ExtraMesh::mesh`).
+    pub fn mesh_handle(&self, id: &str) -> Option<crate::MeshHandle> {
+        let &idx = self.mesh_lookup.get(id)?;
+        Some(crate::MeshHandle { registry: self.handle_uid, index: idx as u32 })
+    }
+
+    /// The mesh `handle` names; `None` when the handle came from another registry (see
+    /// [`crate::MeshHandle`]).
+    pub fn mesh_by_handle(&self, handle: crate::MeshHandle) -> Option<&MeshAsset> {
+        (handle.registry == self.handle_uid).then(|| self.meshes.get(handle.index())).flatten()
     }
 
     /// Chunk mesh ids registered under split group `id` (`<id>__0`, `<id>__1`, ...), or an empty
@@ -1236,6 +1764,11 @@ impl AssetRegistry {
     ///   entries whenever chunks share identical `Arc` texture buffers and materials) and records
     ///   `group_id` in [`AssetRegistry::mesh_group`] so placements of `group_id` expand cleanly in
     ///   [`AssetRegistry::build_gpu_frame`].
+    ///
+    /// Errors: those of [`AssetRegistry::add_mesh`] for any chunk, or a chunk id or `group_id`
+    /// that exists while `replace` is false. As with `add_mesh`, an error leaves the registry as it
+    /// was: no chunk, layer, material table entry or group of the call stays, and a group or
+    /// chunks it was to replace are kept.
     pub fn add_mesh_group(
         &mut self,
         group_id: impl Into<String>,
@@ -1249,6 +1782,11 @@ impl AssetRegistry {
         if chunks.len() == 1 && chunks[0].id == group_id {
             let idx = self.add_mesh(chunks.into_iter().next().unwrap(), replace)?;
             return Ok(vec![idx]);
+        }
+        // Every chunk is checked before the first one is added (chunks that share chunk 0's
+        // layers do not go through `add_mesh`).
+        for c in &chunks {
+            c.validate()?;
         }
 
         if !replace {
@@ -1266,6 +1804,38 @@ impl AssetRegistry {
             return Err("the registry holds the maximum of 65535 meshes".into());
         }
 
+        // The layer checks of a chunk run against the registry as the chunks before it left it,
+        // so they can fail only once earlier chunks are in: undo those then.
+        let mut undo = GroupUndo::new(self, &chunks);
+        let (indices, chunk_ids) = match self.add_group_chunks(chunks, replace, &mut undo) {
+            Ok(added) => added,
+            Err(e) => {
+                undo.roll_back(self);
+                return Err(e);
+            }
+        };
+
+        if replace && let Some(old_idx) = self.mesh_lookup.remove(&group_id) {
+            self.invalidate_mesh_geometry(old_idx);
+            // The single mesh the group replaces leaves the registry: give its table entries back.
+            if !indices.contains(&(old_idx as u16)) {
+                let ids = std::mem::take(&mut self.meshes[old_idx].material_ids);
+                self.release_mesh_materials(&ids);
+            }
+        }
+        self.mesh_groups.insert(group_id, chunk_ids);
+        Ok(indices)
+    }
+
+    /// Register the chunks of [`AssetRegistry::add_mesh_group`] in order (chunk 0 through
+    /// `add_mesh`, later chunks that share its layers and materials directly), handing every mesh
+    /// they replace to `undo`. Returns their indices and ids.
+    fn add_group_chunks(
+        &mut self,
+        chunks: Vec<MeshAsset>,
+        replace: bool,
+        undo: &mut GroupUndo,
+    ) -> Result<(Vec<u16>, Vec<String>), String> {
         let mut iter = chunks.into_iter();
         let first = iter.next().unwrap();
         let orig_std: Vec<Arc<[u8]>> = first.textures.clone();
@@ -1274,7 +1844,8 @@ impl AssetRegistry {
         let orig_mats = first.materials.clone();
 
         let first_id = first.id.clone();
-        let first_idx = self.add_mesh(first, replace)?;
+        let (first_idx, old) = self.add_mesh_keeping_old(first, replace)?;
+        undo.replaced(first_idx, old);
         let c0 = &self.meshes[first_idx as usize];
         let no_demotion = c0.textures.len() == orig_std.len()
             && c0.large_textures.len() == orig_large.len()
@@ -1301,13 +1872,31 @@ impl AssetRegistry {
                 chunk.tex_base = shared_bases.0;
                 chunk.large_tex_base = shared_bases.1;
                 chunk.huge_tex_base = shared_bases.2;
+                // The layer checks `add_mesh` runs, for this chunk's own triangles.
+                self.check_flagged_shared_layers(&chunk)?;
+                if chunk.textures.is_empty() {
+                    self.check_shared_layers(&chunk, MeshTexClass::Standard)?;
+                }
+                if chunk.large_textures.is_empty() {
+                    self.check_shared_layers(&chunk, MeshTexClass::Large)?;
+                }
+                if chunk.huge_textures.is_empty() {
+                    self.check_shared_layers(&chunk, MeshTexClass::Huge)?;
+                }
+                self.warn_if_stale_clips(&chunk);
                 chunk.material_ids = shared_mat_ids.clone();
-                chunk.rest_bvh = chunk.compute_rest_bvh();
+                // Each chunk counts as a user of the entries it shares with chunk 0.
+                for &id in &shared_mat_ids {
+                    self.mesh_material_slots.retain(&self.mesh_materials, id);
+                }
+                chunk.rest_bvh = self.registry_rest_bvh(&chunk);
                 let existing = self.mesh_lookup.get(&chunk.id).copied();
                 match existing {
                     Some(i) => {
                         self.invalidate_mesh_geometry(i);
-                        self.meshes[i] = chunk;
+                        let old = std::mem::replace(&mut self.meshes[i], chunk);
+                        self.release_mesh_materials(&old.material_ids);
+                        undo.replaced(i as u16, Some(old));
                         i as u16
                     }
                     None => {
@@ -1318,17 +1907,14 @@ impl AssetRegistry {
                     }
                 }
             } else {
-                self.add_mesh(chunk, replace)?
+                let (idx, old) = self.add_mesh_keeping_old(chunk, replace)?;
+                undo.replaced(idx, old);
+                idx
             };
             indices.push(idx);
             chunk_ids.push(cid);
         }
-
-        if replace && let Some(old_idx) = self.mesh_lookup.remove(&group_id) {
-            self.invalidate_mesh_geometry(old_idx);
-        }
-        self.mesh_groups.insert(group_id, chunk_ids);
-        Ok(indices)
+        Ok((indices, chunk_ids))
     }
 
     /// Import a glTF/GLB from memory, splitting oversized meshes automatically when
@@ -1382,20 +1968,31 @@ impl AssetRegistry {
     }
 
     /// Mark registry mesh `mesh`'s static pool entry dead so the next frame build appends its
-    /// updated rest BVH. Must be called whenever a registered mesh's triangles or rest BVH change
-    /// outside [`AssetRegistry::add_mesh`].
+    /// updated rest BVH, drop the emissive lights fitted to its old triangles and forget its cached
+    /// poses. Must be called whenever a registered mesh's triangles or rest BVH change outside
+    /// [`AssetRegistry::add_mesh`].
     pub(crate) fn invalidate_mesh_geometry(&self, mesh: usize) {
         let mut state = self.frame_state.lock();
         if state.pool.entry(mesh).is_some() {
             std::sync::Arc::make_mut(&mut state.pool).invalidate(mesh);
         }
         state.topologies.retain(|&(m, _), _| m != mesh);
+        // A replace that only shares or keeps table entries changes no revision, so the fitted
+        // lights of the mesh index must go here.
+        state.emissive_cache.remove(&mesh);
+        state.pose_cache.invalidate_mesh(mesh);
     }
 
     /// Counted work performed by the most recent [`AssetRegistry::build_gpu_frame`] /
     /// [`AssetRegistry::build_gpu_frame_with_clips`] call.
     pub fn frame_build_stats(&self) -> crate::FrameBuildStats {
         self.frame_state.lock().stats
+    }
+
+    /// Wall time of the most recent [`AssetRegistry::build_gpu_frame`] /
+    /// [`AssetRegistry::build_gpu_frame_with_clips`] call, split by phase.
+    pub fn frame_build_timings(&self) -> crate::FrameBuildTimings {
+        self.frame_state.lock().timings
     }
 
     /// Most triangles the static-mesh pool keeps (default [`crate::DEFAULT_MESH_POOL_BUDGET_TRIS`]).
@@ -1414,10 +2011,13 @@ impl AssetRegistry {
         self.frame_state.lock().pool_budget_tris
     }
 
-    /// Worker threads for posing animated meshes in [`AssetRegistry::build_gpu_frame`] /
-    /// [`AssetRegistry::build_gpu_frame_with_clips`] (`0` = automatic:
-    /// `std::thread::available_parallelism()`, capped at [`crate::MAX_POSE_THREADS`]). Frame
-    /// contents are byte-identical regardless of thread count.
+    /// Threads for posing animated meshes in [`AssetRegistry::build_gpu_frame`] /
+    /// [`AssetRegistry::build_gpu_frame_with_clips`]: the calling thread and workers of one
+    /// persistent pool shared by the process. `0` = automatic: one per
+    /// [`crate::POSE_MIN_TRIS_PER_THREAD`] triangles to pose, capped at the core count and
+    /// [`crate::MAX_POSE_THREADS`]. A build never uses more than [`crate::MAX_POSE_THREADS`]
+    /// threads, so a larger count acts as that many. Frame contents are byte-identical regardless
+    /// of thread count.
     pub fn set_pose_threads(&mut self, threads: usize) {
         self.frame_state.get_mut().pose_threads = threads;
     }
@@ -1425,6 +2025,32 @@ impl AssetRegistry {
     /// Configured worker thread count for animated posing (`0` = automatic).
     pub fn pose_threads(&self) -> usize {
         self.frame_state.lock().pose_threads
+    }
+
+    /// Hand back a frame this registry built, once nothing reads it any more, so that the next
+    /// [`AssetRegistry::build_gpu_frame`] / [`AssetRegistry::build_gpu_frame_with_clips`] writes
+    /// into its allocations instead of making new ones. Optional: a frame that is simply dropped
+    /// costs the next build a fresh allocation the size of its posed triangles (which the system
+    /// has to page in again, about 0.6 ms for 77,000 posed triangles). Up to four frames
+    /// are kept (one per split-screen view); a frame larger than
+    /// [`AssetRegistry::mesh_pool_budget`] triangles is dropped.
+    pub fn recycle_gpu_frame(&self, frame: MeshGpuFrame) {
+        let mut state = self.frame_state.lock();
+        if state.spare_frames.len() < crate::pose_pool::MAX_SPARE_FRAMES
+            && frame.tris.capacity() <= state.pool_budget_tris
+        {
+            state.spare_frames.push(crate::pose_pool::emptied_for_reuse(frame));
+        }
+    }
+
+    /// Triangles the frame builder holds between builds for animated meshes: the posed BVHs of
+    /// the last [`crate::POSE_KEEP_BUILDS`] builds (a placement whose mesh, clip and wrapped time
+    /// are unchanged reuses its pose instead of posing again) and spare buffers the next poses
+    /// are written into. With everything moving that is about twice the posed triangles of one
+    /// frame (96 bytes each), and the spare buffers shrink with the scene; never more than
+    /// [`AssetRegistry::mesh_pool_budget`] (held apart from the static pool's own budget).
+    pub fn pose_cache_tris(&self) -> usize {
+        self.frame_state.lock().pose_cache.held_tris()
     }
 
     /// Current persistent static geometry pool shared by frames built from this registry.
@@ -1437,23 +2063,58 @@ impl AssetRegistry {
     /// `tex_base` set to where they start, and likewise its [`MeshAsset::large_textures`] to
     /// [`AssetRegistry::large_mesh_textures`] (`large_tex_base`). Large layers beyond
     /// [`AssetRegistry::large_texture_capacity`] are reduced to `256x256` layers (area filter)
-    /// with a warning in [`AssetRegistry::warnings`]. For each array in which a mesh has no
-    /// layers of its own it keeps that base, and its triangles of that kind must name existing
-    /// GPU layers (e.g. from [`AssetRegistry::add_texture_layer`] /
-    /// [`AssetRegistry::add_large_texture_layer`]). (A mesh whose large layers are reduced to
-    /// `256x256` layers owns `256x256` layers from then on, so it should not also name shared
-    /// ones.)
+    /// with a warning in [`AssetRegistry::warnings`].
+    ///
+    /// **Shared layers.** A layer added once with [`AssetRegistry::add_texture_layer_of_kind`]
+    /// (or its large / huge twin) can be used by any number of meshes: write
+    /// [`crate::shared_layer`]`(word)` into the triangles
+    /// ([`crate::PartBuilder::set_shared_texture`]) and into the layer fields of
+    /// [`crate::MeshMaterial`]. Such a word names the registry layer as it is, whatever the mesh
+    /// owns, so one mesh can own its leaf atlas and use a shared bark atlas of the same size.
+    /// Cut-out triangles on shared `256` and `1024` layers get opacity micro-maps like those on
+    /// own layers. Shared layers are not written by `export_glb` (the triangles export
+    /// untextured).
+    ///
+    /// Older rule, still valid for words without the flag: for each array in which a mesh has no
+    /// layers of its own it keeps that base (0 unless set by hand), and its triangles of that
+    /// class name existing GPU layers by index plus that base. (A mesh whose large layers are
+    /// reduced to `256x256` layers owns `256x256` layers from then on, so unflagged words of that
+    /// class then mean its own layers.)
     /// Returns the mesh index.
     ///
     /// Errors: the id exists and `replace` is false; the texture layers would exceed
     /// [`MAX_MESH_TEXTURE_LAYERS`]; a layer has the wrong size; a triangle names a layer that
-    /// does not exist; more than 65 535 meshes. Layers of a replaced mesh stay in the arrays
-    /// (unused).
-    pub fn add_mesh(&mut self, mut mesh: MeshAsset, replace: bool) -> Result<u16, String> {
+    /// does not exist; more than 65 535 meshes; a non-finite vertex position, texture
+    /// coordinate, colour or tangent, triangle `metallic` or `alpha_cutoff`, node transform,
+    /// clip key, skin value or normalisation, or a rest pose that overflows
+    /// ([`MeshAsset::validate`]; the error names the mesh and the part and vertex or triangle,
+    /// node or clip). An error leaves the registry as it was. Layers of
+    /// a replaced mesh stay in the arrays (unused).
+    ///
+    /// A mesh whose clips were changed by hand after it was finished
+    /// ([`MeshAsset::needs_refresh`]) is added with its rest BVH rebuilt for its current clips and
+    /// a warning in [`AssetRegistry::warnings`]; its size and grounding stay as they were (call
+    /// [`MeshAsset::refresh`], or add clips with [`MeshAsset::add_animation`], to measure again).
+    ///
+    /// **Material table.** Each material that needs one gets an entry of
+    /// [`AssetRegistry::mesh_materials`] (1,023 usable). Materials with identical records
+    /// (same factors, flags and absolute layer words, so untextured materials and materials on
+    /// shared layers) share one entry across meshes, and a replaced mesh gives its entries back
+    /// for reuse (at a full table, in time for its replacement's new materials);
+    /// [`AssetRegistry::mesh_material_slots_used`] reports the count. A material that
+    /// finds the table full renders without its maps, with a warning.
+    pub fn add_mesh(&mut self, mesh: MeshAsset, replace: bool) -> Result<u16, String> {
+        self.add_mesh_keeping_old(mesh, replace).map(|(idx, _)| idx)
+    }
+
+    /// [`AssetRegistry::add_mesh`], also handing back the mesh it replaced (whose
+    /// `material_ids` may have been cut down to the entries its replacement shares).
+    fn add_mesh_keeping_old(&mut self, mut mesh: MeshAsset, replace: bool) -> Result<(u16, Option<MeshAsset>), String> {
         let existing = self.mesh_lookup.get(&mesh.id).copied();
         if existing.is_some() && !replace {
             return Err(format!("a mesh called '{}' already exists", mesh.id));
         }
+        mesh.validate()?;
         if existing.is_none() && self.meshes.len() >= u16::MAX as usize {
             return Err("the registry holds the maximum of 65535 meshes".into());
         }
@@ -1478,6 +2139,7 @@ impl AssetRegistry {
                 bad.len()
             ));
         }
+        self.check_flagged_shared_layers(&mesh)?;
         let has_own_layers =
             !mesh.textures.is_empty() || !mesh.large_textures.is_empty() || !mesh.huge_textures.is_empty();
         if !has_own_layers {
@@ -1507,7 +2169,6 @@ impl AssetRegistry {
             let base_bytes = self.texture_bytes();
             let mut pending_bytes = 0u64;
             let mut admission_warnings: Vec<String> = Vec::new();
-            let budget_mib = self.texture_budget / (1 << 20);
 
             // 2. Huge (2048) layers in order: keep within huge capacity & texture budget, else demote to 1024.
             if !mesh.huge_textures.is_empty() {
@@ -1523,9 +2184,9 @@ impl AssetRegistry {
                     } else if self.huge_mesh_textures.len() + self.custom_pbr_huge_layers.len() + new_huge.len()
                         >= self.huge_texture_capacity
                     {
-                        Some(format!("the 2048 array is full ({} layers)", self.huge_texture_capacity))
+                        Some(self.class_full_reason(MeshTexClass::Huge))
                     } else if base_bytes + pending_bytes + MeshTexClass::Huge.bytes_with_mips() > self.texture_budget {
-                        Some(format!("the texture budget of {budget_mib} MiB is used"))
+                        Some(self.budget_used_reason())
                     } else {
                         None
                     };
@@ -1567,9 +2228,9 @@ impl AssetRegistry {
                         + new_large.len()
                         >= self.large_texture_capacity
                     {
-                        Some(format!("the 1024 array is full ({} layers)", self.large_texture_capacity))
+                        Some(self.class_full_reason(MeshTexClass::Large))
                     } else if base_bytes + pending_bytes + MeshTexClass::Large.bytes_with_mips() > self.texture_budget {
-                        Some(format!("the texture budget of {budget_mib} MiB is used"))
+                        Some(self.budget_used_reason())
                     } else {
                         None
                     };
@@ -1649,18 +2310,42 @@ impl AssetRegistry {
             }
         }
         // Assign registry-wide GPU mesh material table entries (entry 0 = none).
+        // Identical records share one entry; entries freed by replaced meshes are used first.
         let mut assigned_ids = false;
         let mut pushed_materials = false;
         let mut mat_ids = Vec::with_capacity(mesh.materials.len());
         let mut overflow_warnings: Vec<String> = Vec::new();
-        for mat in &mesh.materials {
-            if mat.needs_table_entry() {
-                if self.mesh_materials.len() < crate::MESH_MATERIAL_COUNT {
-                    let id = self.mesh_materials.len() as u16;
-                    self.mesh_materials.push(mat.to_gpu(|w| mesh.absolute_layer(w)));
+        let records: Vec<Option<crate::GpuMeshMaterial>> = mesh
+            .materials
+            .iter()
+            .map(|m| m.needs_table_entry().then(|| m.to_gpu(|w| mesh.absolute_layer(w))))
+            .collect();
+        let mut made_room = false;
+        for (mat, record) in mesh.materials.iter().zip(&records) {
+            let see_through = (mat.transmission.is_finite() && mat.transmission > 0.0)
+                || (mat.translucency.is_finite() && mat.translucency > 0.0);
+            if mat.subsurface != crate::mesh_material::SubsurfaceClass::None && see_through {
+                overflow_warnings.push(format!(
+                    "mesh '{}': material '{}' sets subsurface = {:?} together with transmission or translucency; the subsurface class is ignored (it applies to opaque materials only)",
+                    mesh.id, mat.name, mat.subsurface
+                ));
+            }
+            if let Some(gpu) = *record {
+                let mut got = self.mesh_material_slots.acquire(&mut self.mesh_materials, gpu);
+                if got.is_none()
+                    && !made_room
+                    && let Some(i) = existing
+                {
+                    // Full table: the mesh being replaced gives back first what its replacement
+                    // does not use, so its new materials can take those entries.
+                    made_room = true;
+                    self.release_replaced_mesh_materials(i, &records);
+                    got = self.mesh_material_slots.acquire(&mut self.mesh_materials, gpu);
+                }
+                if let Some((id, changed)) = got {
                     mat_ids.push(id);
                     assigned_ids = true;
-                    pushed_materials = true;
+                    pushed_materials |= changed;
                 } else {
                     overflow_warnings.push(format!(
                         "mesh '{}': material '{}' did not fit the mesh material table ({} entries); it renders without its maps",
@@ -1681,27 +2366,125 @@ impl AssetRegistry {
         if pushed_materials {
             self.mesh_materials_revision += 1;
         }
-        if has_own_layers || assigned_ids {
-            // The cached rest pose holds absolute layers and material ids: rebuild it.
-            mesh.rest_bvh = mesh.compute_rest_bvh();
+        let stale_clips = self.warn_if_stale_clips(&mesh);
+        let textured_cutout = mesh
+            .parts
+            .iter()
+            .flat_map(|p| p.tris.iter())
+            .any(|t| t.alpha_cutoff > 0.0 && t.tex_layer != crate::NO_MESH_TEX);
+        let masked_material = mesh.materials.iter().any(|m| !m.casts_shadow || !m.visible_to_secondary);
+        if has_own_layers || assigned_ids || textured_cutout || stale_clips || masked_material {
+            // The cached rest pose holds absolute layers, material ids, per-material ray-mask
+            // bits, the opacity micro-maps of cut-out triangles (read from the registry's layers,
+            // own and shared) and the pose of the clips the mesh was finished with: rebuild it.
+            mesh.rest_bvh = self.registry_rest_bvh(&mesh);
         }
         if replace {
             self.mesh_groups.remove(&mesh.id);
         }
-        let idx = match existing {
+        let (idx, old) = match existing {
             Some(i) => {
                 self.invalidate_mesh_geometry(i);
-                self.meshes[i] = mesh;
-                i
+                // The new mesh took its entries first, so materials it kept stay where they are.
+                let old = std::mem::replace(&mut self.meshes[i], mesh);
+                self.release_mesh_materials(&old.material_ids);
+                (i, Some(old))
             }
             None => {
                 let i = self.meshes.len();
                 self.mesh_lookup.insert(mesh.id.clone(), i);
                 self.meshes.push(mesh);
-                i
+                (i, None)
             }
         };
-        Ok(idx as u16)
+        Ok((idx as u16, old))
+    }
+
+    /// Warn when `mesh`'s clips or skin were changed by hand after it was finished
+    /// ([`MeshAsset::needs_refresh`]); `true` when they were (its rest BVH must be rebuilt).
+    fn warn_if_stale_clips(&mut self, mesh: &MeshAsset) -> bool {
+        let stale = mesh.needs_refresh();
+        if stale {
+            self.warn(format!(
+                "mesh '{}': its animation clips or skin changed after it was finished; the rest BVH was rebuilt for them, but the size and grounding still come from the old ones (use MeshAsset::add_animation, or call MeshAsset::refresh() after editing)",
+                mesh.id
+            ));
+        }
+        stale
+    }
+
+    /// Give back the material table entries a mesh that left the registry held.
+    fn release_mesh_materials(&mut self, ids: &[u16]) {
+        let mut freed = false;
+        for &id in ids {
+            freed |= self.mesh_material_slots.release(&mut self.mesh_materials, id);
+        }
+        if freed {
+            self.mesh_materials_revision += 1;
+        }
+    }
+
+    /// Before registered mesh `i` is replaced, give back its entries whose records are not among
+    /// `kept` (its replacement's records); the rest stay with it until the replace, so the
+    /// replacement finds them where they are.
+    fn release_replaced_mesh_materials(&mut self, i: usize, kept: &[Option<crate::GpuMeshMaterial>]) {
+        let old = std::mem::take(&mut self.meshes[i].material_ids);
+        let (release, keep): (Vec<u16>, Vec<u16>) = old.into_iter().partition(|&id| {
+            // Compared byte for byte, as the table's lookup compares records.
+            let record = self.mesh_materials.get(id as usize).map(bytemuck::bytes_of);
+            !kept.iter().flatten().any(|r| Some(bytemuck::bytes_of(r)) == record)
+        });
+        self.meshes[i].material_ids = keep;
+        self.release_mesh_materials(&release);
+    }
+
+    /// Number of [`AssetRegistry::mesh_materials`] entries in use, out of
+    /// [`crate::MESH_MATERIAL_COUNT`]` - 1` (entry 0 means "no material"; entries freed by
+    /// replaced meshes are not counted).
+    pub fn mesh_material_slots_used(&self) -> usize {
+        self.mesh_material_slots.used(&self.mesh_materials)
+    }
+
+    /// Rest-pose BVH of `mesh` (bases and material ids already assigned) with opacity micro-maps
+    /// read from this registry's layers.
+    fn registry_rest_bvh(&mut self, mesh: &MeshAsset) -> crate::BuiltBvh {
+        let src = crate::opacity_micromap::LayerSource {
+            std: &self.mesh_textures,
+            std_kinds: &self.mesh_texture_kinds,
+            large: &self.large_mesh_textures,
+            large_kinds: &self.large_mesh_texture_kinds,
+        };
+        mesh.compute_rest_bvh_with(&src, &mut self.omm_pyramids)
+    }
+
+    /// Recompute the opacity micro-maps of registered mesh `mesh_id` (and of every chunk when it
+    /// is a split group) from the registry's current layers. Call it after replacing the pixels of
+    /// a layer that cut-out triangles of the mesh use (an entry of
+    /// [`AssetRegistry::mesh_textures`] or [`AssetRegistry::large_mesh_textures`]): the words
+    /// decide cut-outs without a texel fetch, so stale ones draw the old outline. Returns `false`
+    /// for an unknown id.
+    pub fn refresh_mesh_micromaps(&mut self, mesh_id: &str) -> bool {
+        let indices: Vec<usize> = match self.mesh_groups.get(mesh_id) {
+            Some(chunks) => chunks.iter().filter_map(|c| self.mesh_lookup.get(c).copied()).collect(),
+            None => self.mesh_lookup.get(mesh_id).copied().into_iter().collect(),
+        };
+        if indices.is_empty() {
+            return false;
+        }
+        for i in indices {
+            let rebuilt = {
+                let src = crate::opacity_micromap::LayerSource {
+                    std: &self.mesh_textures,
+                    std_kinds: &self.mesh_texture_kinds,
+                    large: &self.large_mesh_textures,
+                    large_kinds: &self.large_mesh_texture_kinds,
+                };
+                self.meshes[i].compute_rest_bvh_with(&src, &mut self.omm_pyramids)
+            };
+            self.meshes[i].rest_bvh = rebuilt;
+            self.invalidate_mesh_geometry(i);
+        }
+        true
     }
 
     /// Shadow proxy for `mesh_id`: with `Some(proxy_id)`, every placement of the mesh that casts
@@ -1737,9 +2520,210 @@ impl AssetRegistry {
         self.meshes.get(pidx).map(|m| m.id.as_str())
     }
 
+    /// Error when a triangle or material of `mesh` names, with [`crate::shared_layer`], a registry
+    /// layer that does not exist, or a triangle uses such a huge layer with an alpha cut-off.
+    fn check_flagged_shared_layers(&self, mesh: &MeshAsset) -> Result<(), String> {
+        let check = |word: u32, what: &str| -> Result<(), String> {
+            if !is_shared_layer(word) {
+                return Ok(());
+            }
+            let index = shared_layer_index(word) as usize;
+            let (have, kind) = match mesh_tex_class(word) {
+                Some(MeshTexClass::Standard) => (self.mesh_textures.len(), ""),
+                Some(MeshTexClass::Large) => (self.large_mesh_textures.len(), "large "),
+                Some(MeshTexClass::Huge) => (self.huge_mesh_textures.len(), "huge "),
+                None => return Ok(()),
+            };
+            if index >= have {
+                return Err(format!(
+                    "mesh '{}': {what} uses shared {kind}texture layer {index} but only {have} {kind}layers exist",
+                    mesh.id
+                ));
+            }
+            Ok(())
+        };
+        for t in mesh.parts.iter().flat_map(|p| p.tris.iter()) {
+            check(t.tex_layer, "a triangle")?;
+            if t.alpha_cutoff > 0.0
+                && is_shared_layer(t.tex_layer)
+                && mesh_tex_class(t.tex_layer) == Some(MeshTexClass::Huge)
+            {
+                return Err(format!(
+                    "mesh '{}' uses a huge (2048x2048) texture layer on an alpha-cutout triangle (cut-out layers stay at 1024 or below)",
+                    mesh.id
+                ));
+            }
+        }
+        for m in &mesh.materials {
+            let what = format!("material '{}'", m.name);
+            for word in [m.base_layer, m.normal_layer, m.orm_layer, m.emissive_layer] {
+                check(word, &what)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Secondary-ray proxy for `mesh_id`: with `Some(proxy_id)`, every placement of the mesh that
+    /// secondary rays see is hidden from them ([`crate::bvh::RayMask::secondary`] off) and
+    /// `proxy_id` is placed at the same pose, seen only by reflection, GI, near-field,
+    /// transmission and probe rays ([`crate::bvh::RayMask::SECONDARY_ONLY`]), with the placement's
+    /// tint and opacity. A cheap stand-in (a few opaque boxes, one alpha card) keeps an expensive
+    /// mesh in water reflections and bounce light without those rays walking its full detail.
+    /// When the mesh's shadow proxy is the same mesh, one proxy placement serves both
+    /// ([`crate::bvh::RayMask::NO_PRIMARY`]). `None` removes it. Errors: either id unknown, or
+    /// `proxy_id == mesh_id`. A proxy's own proxy is not followed. A proxied placement is not
+    /// extracted as an emissive area light.
+    pub fn set_secondary_proxy(&mut self, mesh_id: &str, proxy_id: Option<&str>) -> Result<(), String> {
+        let Some(&idx) = self.mesh_lookup.get(mesh_id) else {
+            return Err(format!("unknown mesh '{mesh_id}'"));
+        };
+        match proxy_id {
+            None => {
+                self.secondary_proxies.remove(&idx);
+                Ok(())
+            }
+            Some(pid) => {
+                if pid == mesh_id {
+                    return Err(format!("mesh '{mesh_id}' cannot be its own secondary proxy"));
+                }
+                let Some(&pidx) = self.mesh_lookup.get(pid) else {
+                    return Err(format!("unknown secondary proxy mesh '{pid}'"));
+                };
+                self.secondary_proxies.insert(idx, pidx);
+                Ok(())
+            }
+        }
+    }
+
+    /// Secondary-ray proxy mesh id registered for `mesh_id`, if any.
+    pub fn secondary_proxy(&self, mesh_id: &str) -> Option<&str> {
+        let &idx = self.mesh_lookup.get(mesh_id)?;
+        let &pidx = self.secondary_proxies.get(&idx)?;
+        self.meshes.get(pidx).map(|m| m.id.as_str())
+    }
+
+    /// LOD chain of `mesh_id`: from each level's `distance` (cells from the view's camera) on,
+    /// that level's mesh is drawn instead of `mesh_id`, until the next level's distance. An
+    /// impostor is simply the last level (a mesh of a few alpha cards). An empty list removes the
+    /// chain. `GameSession` applies the chain to NPCs, actors and `extra_meshes`
+    /// ([`AssetRegistry::lod_mesh`] does the lookup for other callers); the frame builder itself
+    /// places exactly the mesh a [`MeshPlacement`] names.
+    ///
+    /// Errors (nothing is changed): an unknown id, a level naming `mesh_id` itself, a distance
+    /// that is not a positive finite number, distances not strictly ascending, or more than
+    /// [`crate::MAX_MESH_LODS`] levels. A level's own chain is not followed.
+    pub fn set_mesh_lods(&mut self, mesh_id: &str, lods: &[crate::MeshLod]) -> Result<(), String> {
+        let Some(&idx) = self.mesh_lookup.get(mesh_id) else {
+            return Err(format!("unknown mesh '{mesh_id}'"));
+        };
+        if lods.len() > crate::MAX_MESH_LODS {
+            return Err(format!(
+                "mesh '{mesh_id}': {} LOD levels, at most {} are allowed",
+                lods.len(),
+                crate::MAX_MESH_LODS
+            ));
+        }
+        let mut chain = Vec::with_capacity(lods.len());
+        let mut prev = 0.0f32;
+        for lod in lods {
+            if lod.mesh == mesh_id {
+                return Err(format!("mesh '{mesh_id}' cannot be its own LOD"));
+            }
+            let Some(&lidx) = self.mesh_lookup.get(lod.mesh.as_str()) else {
+                return Err(format!("mesh '{mesh_id}': unknown LOD mesh '{}'", lod.mesh));
+            };
+            if !(lod.distance.is_finite() && lod.distance > 0.0) {
+                return Err(format!(
+                    "mesh '{mesh_id}': LOD '{}' distance {} is not a positive number",
+                    lod.mesh, lod.distance
+                ));
+            }
+            if lod.distance <= prev {
+                return Err(format!(
+                    "mesh '{mesh_id}': LOD '{}' distance {} is not above the previous level's {prev}",
+                    lod.mesh, lod.distance
+                ));
+            }
+            prev = lod.distance;
+            chain.push((lod.distance, lidx));
+        }
+        if chain.is_empty() {
+            self.mesh_lods.remove(&idx);
+        } else {
+            self.mesh_lods.insert(idx, chain);
+        }
+        Ok(())
+    }
+
+    /// The LOD chain registered for `mesh_id` (empty when it has none or is unknown).
+    pub fn mesh_lods(&self, mesh_id: &str) -> Vec<crate::MeshLod> {
+        let chain = self.mesh_lookup.get(mesh_id).and_then(|idx| self.mesh_lods.get(idx));
+        chain
+            .into_iter()
+            .flatten()
+            .filter_map(|&(distance, i)| Some(crate::MeshLod { mesh: self.meshes.get(i)?.id.clone(), distance }))
+            .collect()
+    }
+
+    /// The mesh to draw for `mesh` seen from `distance` cells away: `mesh` itself without a chain
+    /// or nearer than its first level, else the level that applies. `distance: None` means
+    /// "farther than anything measured" and gives the last level.
+    pub fn lod_mesh<'a>(&'a self, mesh: &'a MeshAsset, distance: Option<f32>) -> &'a MeshAsset {
+        let chain = self.mesh_lookup.get(mesh.id.as_str()).and_then(|idx| self.mesh_lods.get(idx));
+        let Some(chain) = chain else {
+            return mesh;
+        };
+        crate::mesh_lod::lod_level(chain.iter().map(|&(d, _)| d), distance)
+            .and_then(|level| self.meshes.get(chain[level].1))
+            .unwrap_or(mesh)
+    }
+
+    /// Direction-ordered BVH of `mesh_id` ([`crate::bvh_ordered`]): `Some(true)` / `Some(false)`
+    /// force it on or off, `None` restores the default, which orders the BVH of a static mesh
+    /// that has alpha cut-out triangles (foliage cards), where rays cross many overlapping boxes.
+    /// An ordered BVH lets a ray reach the near side of the mesh first whatever its direction,
+    /// for eight times the mesh's BVH nodes in memory (32 bytes each); animated meshes and trees
+    /// with more than [`crate::bvh_ordered::ORDERED_BVH_MAX_NODES`] nodes are never ordered.
+    /// Takes effect in the next frame built. Error: an unknown id.
+    pub fn set_ordered_bvh(&mut self, mesh_id: &str, ordered: Option<bool>) -> Result<(), String> {
+        let Some(&idx) = self.mesh_lookup.get(mesh_id) else {
+            return Err(format!("unknown mesh '{mesh_id}'"));
+        };
+        let before = self.ordered_bvh.get(&idx).copied();
+        match ordered {
+            Some(on) => self.ordered_bvh.insert(idx, on),
+            None => self.ordered_bvh.remove(&idx),
+        };
+        if before != ordered {
+            // The pooled copy of the mesh's nodes has the old layout.
+            self.invalidate_mesh_geometry(idx);
+        }
+        Ok(())
+    }
+
+    /// Whether the rest BVH `bvh` of mesh `idx` goes into the pool direction-ordered.
+    fn wants_ordered_bvh(&self, idx: usize, bvh: &crate::bvh::BuiltBvh) -> bool {
+        match self.ordered_bvh.get(&idx) {
+            Some(&forced) => forced,
+            None => bvh.tris.iter().any(|t| t.alpha_cutoff() > 0.0),
+        }
+    }
+
+    /// Whether `mesh` has a LOD chain.
+    pub fn has_mesh_lods(&self, mesh: &MeshAsset) -> bool {
+        self.mesh_lookup.get(mesh.id.as_str()).is_some_and(|idx| self.mesh_lods.contains_key(idx))
+    }
+
+    /// The largest distance of any registered LOD level (`0.0` without chains): how far a caller
+    /// has to measure to pick every level.
+    pub fn max_lod_distance(&self) -> f32 {
+        self.mesh_lods.values().filter_map(|c| c.last()).map(|&(d, _)| d).fold(0.0, f32::max)
+    }
+
     /// Error when a triangle of `mesh` names a layer of `class` (relative to the mesh's base for
     /// that class) that the registry does not hold, or uses a shared huge layer on an alpha-cutout
-    /// triangle.
+    /// triangle. Words made with [`crate::shared_layer`] are checked by
+    /// `check_flagged_shared_layers` instead.
     fn check_shared_layers(&self, mesh: &MeshAsset, class: MeshTexClass) -> Result<(), String> {
         if class == MeshTexClass::Huge
             && mesh
@@ -1762,7 +2746,7 @@ impl AssetRegistry {
             .parts
             .iter()
             .flat_map(|p| p.tris.iter())
-            .filter(|t| mesh_tex_class(t.tex_layer) == Some(class))
+            .filter(|t| mesh_tex_class(t.tex_layer) == Some(class) && !is_shared_layer(t.tex_layer))
             .map(|t| mesh_tex_index(t.tex_layer) as u64 + base)
             .max();
         let (have, kind) = match class {
@@ -1778,8 +2762,24 @@ impl AssetRegistry {
         }
     }
 
-    /// Append one `256x256` RGBA8 layer to the GPU mesh texture array and return its layer index.
+    /// Append one `256x256` RGBA8 colour layer to the GPU mesh texture array and return its layer
+    /// index ([`AssetRegistry::add_texture_layer_of_kind`] with [`crate::MeshLayerKind::Colour`]).
     pub fn add_texture_layer(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        self.add_texture_layer_of_kind(rgba, crate::MeshLayerKind::Colour)
+    }
+
+    /// Append one `256x256` RGBA8 layer holding `kind` to the GPU mesh texture array and return
+    /// its layer word (the plain layer index). The kind decides how the renderer filters the
+    /// layer into mips: [`crate::MeshLayerKind::Colour`] (base colour, emissive) in linear light,
+    /// [`crate::MeshLayerKind::Normal`] as vectors with the mean length in alpha (Toksvig), and
+    /// [`crate::MeshLayerKind::Data`] (ORM) byte by byte. The bytes are stored as given: a normal
+    /// layer holds unit vectors in `rgb` and `255` in alpha (alpha is the length of the mean, so a
+    /// smaller value reads as a rougher surface).
+    ///
+    /// The layer belongs to no mesh. Any number of meshes name it with
+    /// [`crate::shared_layer`]`(word)` in their triangles ([`crate::PartBuilder::set_shared_texture`])
+    /// and materials, next to layers of their own. Errors: wrong byte size, or the array is full.
+    pub fn add_texture_layer_of_kind(&mut self, rgba: Vec<u8>, kind: crate::MeshLayerKind) -> Result<u32, String> {
         if rgba.len() != crate::gltf_mesh::MESH_TEX_BYTES {
             return Err(format!(
                 "texture layers must be 256x256 RGBA8 ({} bytes), got {} bytes",
@@ -1790,18 +2790,49 @@ impl AssetRegistry {
         if self.mesh_textures.len() + self.custom_pbr_layers.len() >= MAX_MESH_TEXTURE_LAYERS {
             return Err(format!("all {MAX_MESH_TEXTURE_LAYERS} mesh texture layers are in use"));
         }
+        self.mesh_texture_kinds.resize(self.mesh_textures.len(), crate::MeshLayerKind::Colour);
+        self.mesh_texture_kinds.push(kind);
         self.mesh_textures.push(Arc::from(rgba));
         self.mesh_textures_revision += 1;
         Ok((self.mesh_textures.len() - 1) as u32)
     }
 
-    /// Append one `1024x1024` RGBA8 layer to the large mesh texture array and return the value
-    /// a triangle's `tex_layer` should hold: the layer index with
+    /// Append one `1024x1024` RGBA8 colour layer to the large mesh texture array
+    /// ([`AssetRegistry::add_large_texture_layer_of_kind`] with [`crate::MeshLayerKind::Colour`])
+    /// and return the value a triangle's `tex_layer` should hold: the layer index with
     /// [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] set. When the large array is at
     /// [`AssetRegistry::large_texture_capacity`], the picture is reduced to a `256x256` layer
     /// instead (area filter, with a warning in [`AssetRegistry::warnings`]) and that layer's
-    /// plain index is returned. Errors: wrong byte size, or no room in either array.
+    /// plain index is returned (a new `256x256` layer of its own; test the result with
+    /// [`crate::is_large_layer`] to see which it was). Under
+    /// [`crate::TextureOverflow::Error`] ([`AssetRegistry::set_texture_overflow`]), and always
+    /// with [`AssetRegistry::try_add_large_texture_layer`], a full array or a used-up
+    /// [`AssetRegistry::texture_budget`] is an error instead and nothing is stored. Errors: wrong
+    /// byte size, or no room in either array.
     pub fn add_large_texture_layer(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        self.add_large_texture_layer_of_kind(rgba, crate::MeshLayerKind::Colour)
+    }
+
+    /// [`AssetRegistry::add_texture_layer_of_kind`] for one `1024x1024` RGBA8 layer of the large
+    /// array. Returns the layer word (class bits and index): use it as returned, because a layer
+    /// that did not fit the large array or the texture budget is reduced to a `256x256` layer with
+    /// the filter of its kind (a normal layer stays a normal layer, with the mean length in alpha)
+    /// and the word then names that layer. Under [`crate::TextureOverflow::Error`] that is an error
+    /// instead and nothing is stored.
+    pub fn add_large_texture_layer_of_kind(
+        &mut self,
+        rgba: Vec<u8>,
+        kind: crate::MeshLayerKind,
+    ) -> Result<u32, String> {
+        self.add_large_texture_layer_with(rgba, kind, self.texture_overflow)
+    }
+
+    pub(crate) fn add_large_texture_layer_with(
+        &mut self,
+        rgba: Vec<u8>,
+        kind: crate::MeshLayerKind,
+        overflow: crate::TextureOverflow,
+    ) -> Result<u32, String> {
         if rgba.len() != LARGE_MESH_TEX_BYTES {
             return Err(format!(
                 "large texture layers must be 1024x1024 RGBA8 ({LARGE_MESH_TEX_BYTES} bytes), got {} bytes",
@@ -1812,27 +2843,52 @@ impl AssetRegistry {
             && self.texture_bytes() + MeshTexClass::Large.bytes_with_mips() <= self.texture_budget
         {
             self.large_mesh_texture_kinds.resize(self.large_mesh_textures.len(), crate::MeshLayerKind::Colour);
-            self.large_mesh_texture_kinds.push(crate::MeshLayerKind::Colour);
+            self.large_mesh_texture_kinds.push(kind);
             self.large_mesh_textures.push(Arc::from(rgba));
             self.large_mesh_textures_revision += 1;
             return Ok(MeshTexClass::Large.word((self.large_mesh_textures.len() - 1) as u32));
         }
         let reason =
             if self.large_mesh_textures.len() + self.custom_pbr_large_layers.len() >= self.large_texture_capacity {
-                format!("the 1024 array is full ({} layers)", self.large_texture_capacity)
+                self.class_full_reason(MeshTexClass::Large)
             } else {
-                format!("the texture budget of {} MiB is used", self.texture_budget / (1 << 20))
+                self.budget_used_reason()
             };
-        let small = resample_rgba_box(LARGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, &rgba, crate::bvh::MESH_TEX_SIZE);
-        let layer = self.add_texture_layer(small)?;
+        if overflow == crate::TextureOverflow::Error {
+            return Err(format!("large texture layer 1024x1024 not stored: {reason}"));
+        }
+        let small =
+            resample_layer_of_kind(LARGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, &rgba, crate::bvh::MESH_TEX_SIZE, kind);
+        let layer = self.add_texture_layer_of_kind(small, kind)?;
         self.warn(format!("large texture layer 1024x1024 stored at 256x256 (layer {layer}): {reason}"));
         Ok(layer)
     }
 
-    /// Append one `2048x2048` RGBA8 layer to the huge mesh texture array and return its class-`11`
-    /// layer word. Demotes to `1024x1024` (and `256x256` if needed) with warnings when the huge
-    /// array capacity or texture budget would be exceeded.
+    /// Append one `2048x2048` RGBA8 colour layer to the huge mesh texture array and return its
+    /// class-`11` layer word ([`AssetRegistry::add_huge_texture_layer_of_kind`] with
+    /// [`crate::MeshLayerKind::Colour`]). Demotes to `1024x1024` (and `256x256` if needed) with
+    /// warnings when the huge array capacity or texture budget would be exceeded; under
+    /// [`crate::TextureOverflow::Error`], and always with
+    /// [`AssetRegistry::try_add_huge_texture_layer`], that is an error and nothing is stored.
     pub fn add_huge_texture_layer(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        self.add_huge_texture_layer_of_kind(rgba, crate::MeshLayerKind::Colour)
+    }
+
+    /// [`AssetRegistry::add_texture_layer_of_kind`] for one `2048x2048` RGBA8 layer of the huge
+    /// array. A layer that does not fit is reduced to `1024x1024` (and `256x256` if needed) with
+    /// the filter of its kind and a warning (an error, with nothing stored, under
+    /// [`crate::TextureOverflow::Error`]); use the returned word. Huge layers cannot be used on
+    /// alpha-cut-out triangles.
+    pub fn add_huge_texture_layer_of_kind(&mut self, rgba: Vec<u8>, kind: crate::MeshLayerKind) -> Result<u32, String> {
+        self.add_huge_texture_layer_with(rgba, kind, self.texture_overflow)
+    }
+
+    pub(crate) fn add_huge_texture_layer_with(
+        &mut self,
+        rgba: Vec<u8>,
+        kind: crate::MeshLayerKind,
+        overflow: crate::TextureOverflow,
+    ) -> Result<u32, String> {
         if rgba.len() != HUGE_MESH_TEX_BYTES {
             return Err(format!(
                 "huge texture layers must be 2048x2048 RGBA8 ({HUGE_MESH_TEX_BYTES} bytes), got {} bytes",
@@ -1843,37 +2899,81 @@ impl AssetRegistry {
             && self.texture_bytes() + MeshTexClass::Huge.bytes_with_mips() <= self.texture_budget
         {
             self.huge_mesh_texture_kinds.resize(self.huge_mesh_textures.len(), crate::MeshLayerKind::Colour);
-            self.huge_mesh_texture_kinds.push(crate::MeshLayerKind::Colour);
+            self.huge_mesh_texture_kinds.push(kind);
             self.huge_mesh_textures.push(Arc::from(rgba));
             self.huge_mesh_textures_revision += 1;
             return Ok(MeshTexClass::Huge.word((self.huge_mesh_textures.len() - 1) as u32));
         }
         let reason = if self.huge_mesh_textures.len() + self.custom_pbr_huge_layers.len() >= self.huge_texture_capacity
         {
-            format!("the 2048 array is full ({} layers)", self.huge_texture_capacity)
+            self.class_full_reason(MeshTexClass::Huge)
         } else {
-            format!("the texture budget of {} MiB is used", self.texture_budget / (1 << 20))
+            self.budget_used_reason()
         };
+        if overflow == crate::TextureOverflow::Error {
+            return Err(format!("huge texture layer 2048x2048 not stored: {reason}"));
+        }
         self.warn(format!("huge texture layer 2048x2048 stored at 1024x1024: {reason}"));
-        let large = resample_rgba_box(HUGE_MESH_TEX_SIZE, HUGE_MESH_TEX_SIZE, &rgba, LARGE_MESH_TEX_SIZE);
-        self.add_large_texture_layer(large)
+        let large = reduce_layer_of_kind(&rgba, HUGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, kind);
+        self.add_large_texture_layer_with(large, kind, overflow)
+    }
+
+    /// Set the kind of the registry layer `word` (a layer word as the `add_*_texture_layer`
+    /// functions return it), for a layer whose kind was not given when it was added. A layer the
+    /// renderer has already uploaded keeps its old mips until the next full upload (a level load,
+    /// or `Renderer::upload_mesh_assets`), because the per-frame upload only appends layers.
+    /// Errors: `word` names no layer of the registry.
+    pub fn set_mesh_layer_kind(&mut self, word: u32, kind: crate::MeshLayerKind) -> Result<(), String> {
+        let index = mesh_tex_index(word) as usize;
+        let (kinds, have, revision) = match mesh_tex_class(word) {
+            Some(MeshTexClass::Standard) => {
+                (&mut self.mesh_texture_kinds, self.mesh_textures.len(), &mut self.mesh_textures_revision)
+            }
+            Some(MeshTexClass::Large) => (
+                &mut self.large_mesh_texture_kinds,
+                self.large_mesh_textures.len(),
+                &mut self.large_mesh_textures_revision,
+            ),
+            Some(MeshTexClass::Huge) => (
+                &mut self.huge_mesh_texture_kinds,
+                self.huge_mesh_textures.len(),
+                &mut self.huge_mesh_textures_revision,
+            ),
+            None => return Err(format!("layer word {word:#010x} names no texture layer")),
+        };
+        if index >= have {
+            return Err(format!("texture layer {index} does not exist (the array holds {have} layers)"));
+        }
+        if kinds.len() < have {
+            kinds.resize(have, crate::MeshLayerKind::Colour);
+        }
+        if kinds[index] != kind {
+            kinds[index] = kind;
+            *revision += 1;
+        }
+        Ok(())
     }
 
     /// Override material `slot` (`0..=254`) with images, in this registry only (a built-in slot
     /// changes for this registry, not for other games or registries). Native sizes above `256`
     /// enter the `1024` or `2048` texture-pool class (`custom_pbr_large_layers` /
     /// `custom_pbr_huge_layers`), demoting with a warning if the class capacity or
-    /// [`AssetRegistry::texture_budget`] would be exceeded; re-setting a slot reuses its layers.
+    /// [`AssetRegistry::texture_budget`] would be exceeded (an error under
+    /// [`crate::TextureOverflow::Error`]; [`AssetRegistry::material_override_side`] tells what a
+    /// slot got); re-setting a slot reuses its layers.
     /// Overrides set on `GameSession::assets` last for that session; set them on
     /// `LevelManager::assets_mut()` to keep them across level loads. Errors: slot 255; no free
     /// layers (`MAX_CUSTOM_PBR_LAYERS`); an image with zero size or whose `rgba` length is not
     /// `width * height * 4`; non-finite `emissive`, a negative or non-finite `emissive_strength`; a
-    /// `scale` outside `[0.001, 1]` (or `[0.001, 64]` with `world_uv`). On an error the registry is
-    /// unchanged.
+    /// `scale` outside `[0.001, 1]` (or `[0.001, 64]` with `world_uv`); a `macro_strength`,
+    /// `anti_tiling` or `macro_hue` outside `[0, 1]`; a `scroll` component that is not finite or
+    /// beyond `+-MAX_OVERRIDE_SCROLL`. On an error the registry is unchanged.
     ///
     /// Game ids (`GAME_MATERIAL_FIRST..=254`) can be any cell's `floor_mat`, `wall_mat` or
     /// `ceil_mat` (not a per-edge `EdgeVisuals::wall_mat`, which takes built-in ids only);
-    /// without an override they render with built-in material 127's look. The renderer picks a
+    /// without an override they render with built-in material 127's look and metallic 0 (a game id
+    /// never takes a built-in material's metallic; with an override and no ORM map it is roughness
+    /// 0.8, metallic 0, so an ORM map is only needed for per-texel values). The renderer picks a
     /// change up on the app's next frame (`Renderer::sync_material_overrides`), writing only this
     /// slot's three layers.
     pub fn set_material_override(&mut self, slot: u8, o: MaterialOverride) -> Result<(), String> {
@@ -1895,6 +2995,12 @@ impl AssetRegistry {
         }
         let scale = checked_slot_scale(o.scale, o.world_uv)?;
         let macro_strength = checked_macro_strength(o.macro_strength)?;
+        let anti_tiling = checked_anti_tiling(o.anti_tiling)?;
+        let scroll = checked_scroll(o.scroll)?;
+        let macro_hue = checked_macro_hue(o.macro_hue)?;
+        if o.triplanar && !o.world_uv {
+            return Err("triplanar needs world_uv".into());
+        }
         let own = self.materials.iter().find(|d| d.id == slot && slot < GAME_MATERIAL_FIRST);
         let (default_rough, default_metal) = own.map(|d| (d.roughness, d.metallic)).unwrap_or((0.8, 0.0));
         let (e, s) = (o.emissive, o.emissive_strength);
@@ -1903,6 +3009,10 @@ impl AssetRegistry {
             image_upright: o.image_upright,
             world_uv: o.world_uv,
             macro_strength,
+            anti_tiling,
+            scroll,
+            macro_hue,
+            triplanar: o.triplanar,
         };
         let label = format!("slot {slot}");
         self.put_override_images(
@@ -1916,8 +3026,22 @@ impl AssetRegistry {
             [e[0] * s, e[1] * s, e[2] * s, 1.0],
             scale,
             layout,
+            self.texture_overflow,
         )
-        .map_err(|e| format!("material slot {slot}: {e}"))
+        .map_err(|e| format!("material slot {slot}: {e}"))?;
+        // As for side-car files: the world-UV-only fields do nothing on a cell-local slot.
+        if !o.world_uv {
+            for (key, v) in [
+                ("macro_strength", macro_strength),
+                ("anti_tiling", anti_tiling),
+                ("macro_hue", macro_hue),
+            ] {
+                if v > 0.0 {
+                    self.warn(format!("material slot {slot}: {key} needs world_uv and is ignored"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Back to the procedural material; `false` when the slot had no override. Its layers stay
@@ -2127,6 +3251,7 @@ impl AssetRegistry {
                     emissive,
                     scale,
                     layout,
+                    crate::TextureOverflow::Demote,
                 )
                 .is_ok()
             {
@@ -2186,7 +3311,8 @@ impl AssetRegistry {
     /// from the native image sizes, demoting with a warning if the class capacity or
     /// [`AssetRegistry::texture_budget`] would be exceeded, reuses the slot's own or a freed triple
     /// in that class when available, and stamps the registry and layers with one new revision. On
-    /// an error (no free layers in the standard class) nothing changes.
+    /// an error (no free layers in the standard class, or a demotion under
+    /// `TextureOverflow::Error`) nothing changes.
     #[allow(clippy::too_many_arguments)]
     fn put_override_images(
         &mut self,
@@ -2200,13 +3326,13 @@ impl AssetRegistry {
         emissive: [f32; 4],
         scale: f32,
         layout: SurfaceLayout,
+        overflow: crate::TextureOverflow,
     ) -> Result<(), String> {
         let s = slot as usize;
         let requested = override_target_class(albedo, normal, orm);
         let mut class = requested;
         let mut reuse: Option<(usize, OverrideReuse)> = None;
         let mut demote_warnings: Vec<String> = Vec::new();
-        let budget_mib = self.texture_budget / (1 << 20);
 
         if class == MeshTexClass::Huge {
             if let Some(r) = self.find_reusable_override_triple(s, MeshTexClass::Huge) {
@@ -2214,13 +3340,14 @@ impl AssetRegistry {
             } else if self.huge_mesh_textures.len() + self.custom_pbr_huge_layers.len() + 3 > self.huge_texture_capacity
             {
                 demote_warnings.push(format!(
-                    "material override '{label}': 2048x2048 stored at 1024x1024: the 2048 array is full ({} layers)",
-                    self.huge_texture_capacity
+                    "material override '{label}': 2048x2048 stored at 1024x1024: {}",
+                    self.class_full_reason(MeshTexClass::Huge)
                 ));
                 class = MeshTexClass::Large;
             } else if self.texture_bytes() + 3 * MeshTexClass::Huge.bytes_with_mips() > self.texture_budget {
                 demote_warnings.push(format!(
-                    "material override '{label}': 2048x2048 stored at 1024x1024: the texture budget of {budget_mib} MiB is used"
+                    "material override '{label}': 2048x2048 stored at 1024x1024: {}",
+                    self.budget_used_reason()
                 ));
                 class = MeshTexClass::Large;
             }
@@ -2232,16 +3359,23 @@ impl AssetRegistry {
                 > self.large_texture_capacity
             {
                 demote_warnings.push(format!(
-                    "material override '{label}': 1024x1024 stored at 256x256: the 1024 array is full ({} layers)",
-                    self.large_texture_capacity
+                    "material override '{label}': 1024x1024 stored at 256x256: {}",
+                    self.class_full_reason(MeshTexClass::Large)
                 ));
                 class = MeshTexClass::Standard;
             } else if self.texture_bytes() + 3 * MeshTexClass::Large.bytes_with_mips() > self.texture_budget {
                 demote_warnings.push(format!(
-                    "material override '{label}': 1024x1024 stored at 256x256: the texture budget of {budget_mib} MiB is used"
+                    "material override '{label}': 1024x1024 stored at 256x256: {}",
+                    self.budget_used_reason()
                 ));
                 class = MeshTexClass::Standard;
             }
+        }
+        if overflow == crate::TextureOverflow::Error
+            && let Some(first) = demote_warnings.first()
+        {
+            // "... stored at ..." names what the lenient policy would have done.
+            return Err(first.replacen(" stored at ", " does not fit (it would be stored at ", 1) + ")");
         }
         if class == MeshTexClass::Standard {
             if let Some(r) = self.find_reusable_override_triple(s, MeshTexClass::Standard) {
@@ -2373,7 +3507,8 @@ impl AssetRegistry {
         self.huge_mesh_textures_revision
     }
 
-    /// Counter bumped whenever [`AssetRegistry::mesh_materials`] gains entries.
+    /// Counter bumped whenever the registry changes [`AssetRegistry::mesh_materials`] (a record
+    /// added, or an entry freed or reused; not when a mesh shares an existing entry).
     pub fn mesh_materials_revision(&self) -> u64 {
         self.mesh_materials_revision
     }
@@ -2474,26 +3609,39 @@ impl AssetRegistry {
     }
 
     /// `None` when no placement needs a proxy (no allocation). Otherwise the placements with every
-    /// proxied, shadow-casting, non-view-model placement given `casts_shadow: false`, followed by
-    /// one proxy placement per such placement in the same order (same pose, z_offset, absolute_z,
-    /// scale, tilt, anim_time; mesh = proxy; ray_mask = SHADOW_ONLY; highlighted false), and the
-    /// clips list extended with each original's clip for its proxy.
-    fn with_shadow_proxies<'p>(
+    /// proxied, non-view-model placement adjusted (`casts_shadow: false` when its mesh has a shadow
+    /// proxy and it casts shadows; `ray_mask.secondary: false` when it has a secondary proxy and
+    /// secondary rays see it), followed by the proxy placements of each such placement in the same
+    /// order (same pose, z_offset, absolute_z, scale, tilt, anim_time, opacity, emits_light; highlighted false;
+    /// no motion key): the shadow proxy with `RayMask::SHADOW_ONLY` and no tint, then the
+    /// secondary proxy with `RayMask::SECONDARY_ONLY` and the placement's tint, or, when both are
+    /// the same mesh, one placement with `RayMask::NO_PRIMARY` and the tint. The clips list is
+    /// extended with each original's clip for its proxies.
+    fn with_ray_proxies<'p>(
         &'p self,
         placements: &[MeshPlacement<'p>],
         clips: &[usize],
     ) -> Option<(Vec<MeshPlacement<'p>>, Vec<usize>)> {
-        if self.shadow_proxies.is_empty() {
+        if self.shadow_proxies.is_empty() && self.secondary_proxies.is_empty() {
             return None;
         }
-        let proxy_of = |p: &MeshPlacement<'_>| -> Option<usize> {
-            if p.view_model || !p.casts_shadow || !p.ray_mask.shadow {
-                return None;
+        // (shadow proxy, secondary proxy) mesh indices of a placement.
+        let proxies_of = |p: &MeshPlacement<'_>| -> (Option<usize>, Option<usize>) {
+            if p.view_model {
+                return (None, None);
             }
-            let &idx = self.mesh_lookup.get(p.mesh_id)?;
-            self.shadow_proxies.get(&idx).copied()
+            let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
+                return (None, None);
+            };
+            let shadow = (p.casts_shadow && p.ray_mask.shadow).then(|| self.shadow_proxies.get(&idx).copied());
+            let secondary = p.ray_mask.secondary.then(|| self.secondary_proxies.get(&idx).copied());
+            (shadow.flatten(), secondary.flatten())
         };
-        let extra_count = placements.iter().filter(|p| proxy_of(p).is_some()).count();
+        let proxy_count = |(shadow, secondary): (Option<usize>, Option<usize>)| match (shadow, secondary) {
+            (Some(a), Some(b)) if a == b => 1,
+            (a, b) => usize::from(a.is_some()) + usize::from(b.is_some()),
+        };
+        let extra_count: usize = placements.iter().map(|p| proxy_count(proxies_of(p))).sum();
         if extra_count == 0 {
             return None;
         }
@@ -2507,10 +3655,20 @@ impl AssetRegistry {
             if has_clips {
                 out_c.push(clip);
             }
-            if let Some(pidx) = proxy_of(p) {
-                let mut orig = p.clone();
+            let (shadow, secondary) = proxies_of(p);
+            if shadow.is_none() && secondary.is_none() {
+                out_p.push(p.clone());
+                continue;
+            }
+            let mut orig = p.clone();
+            if shadow.is_some() {
                 orig.casts_shadow = false;
-                out_p.push(orig);
+            }
+            if secondary.is_some() {
+                orig.ray_mask.secondary = false;
+            }
+            out_p.push(orig);
+            let mut push_proxy = |pidx: usize, ray_mask: crate::bvh::RayMask, tinted: bool| {
                 proxies.push(MeshPlacement {
                     mesh_id: self.meshes[pidx].id.as_str(),
                     pose: p.pose,
@@ -2521,15 +3679,27 @@ impl AssetRegistry {
                     tilt: p.tilt,
                     absolute_z: p.absolute_z,
                     casts_shadow: true,
-                    ray_mask: crate::bvh::RayMask::SHADOW_ONLY,
+                    ray_mask,
+                    emits_light: p.emits_light,
                     view_model: false,
                     motion_key: 0,
+                    tint: if tinted { p.tint } else { [1.0; 3] },
+                    opacity: p.opacity,
                 });
                 if has_clips {
                     proxy_clips.push(clip);
                 }
-            } else {
-                out_p.push(p.clone());
+            };
+            match (shadow, secondary) {
+                (Some(a), Some(b)) if a == b => push_proxy(a, crate::bvh::RayMask::NO_PRIMARY, true),
+                (shadow, secondary) => {
+                    if let Some(a) = shadow {
+                        push_proxy(a, crate::bvh::RayMask::SHADOW_ONLY, false);
+                    }
+                    if let Some(b) = secondary {
+                        push_proxy(b, crate::bvh::RayMask::SECONDARY_ONLY, true);
+                    }
+                }
             }
         }
         out_p.extend(proxies);
@@ -2621,12 +3791,13 @@ impl AssetRegistry {
         placements: &[MeshPlacement<'_>],
         clips: &[usize],
     ) -> MeshGpuFrame {
+        let build_start = std::time::Instant::now();
         let group_expanded = self.expand_mesh_groups(placements, clips);
         let (placements, clips) = match &group_expanded {
             Some((p, c)) => (p.as_slice(), c.as_slice()),
             None => (placements, clips),
         };
-        let expanded = self.with_shadow_proxies(placements, clips);
+        let expanded = self.with_ray_proxies(placements, clips);
         let (placements, clips) = match &expanded {
             Some((p, c)) => (p.as_slice(), c.as_slice()),
             None => (placements, clips),
@@ -2636,6 +3807,7 @@ impl AssetRegistry {
         let build_num = state.builds;
         state.instance_cache.begin(world.len());
         let mut stats = crate::FrameBuildStats { placements: placements.len(), ..Default::default() };
+        let pool_start = std::time::Instant::now();
 
         // 1. Pool pass (placement order): collect missing static meshes and mark every used
         //    static mesh with the current build number before checking pool budget eviction.
@@ -2643,7 +3815,7 @@ impl AssetRegistry {
         let mut insert_seen: Vec<bool> = Vec::new();
         let mut used_static: Vec<usize> = Vec::new();
         for p in placements {
-            if !p.view_model && !p.ray_mask.any() {
+            if (!p.view_model && !p.ray_mask.any()) || crate::inst_tint::sanitize_opacity(p.opacity) <= 0.0 {
                 continue;
             }
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
@@ -2707,11 +3879,23 @@ impl AssetRegistry {
                 }
                 stats.pool_compactions += 1;
             }
+            let node_budget = crate::bvh_clip::pool_node_budget(st.pool_budget_tris);
             for idx in to_insert {
-                if let Some(bvh) = self.meshes[idx].rest_bvh_ref()
-                    && pool.insert(idx, bvh).is_some()
-                {
-                    stats.pool_appends += 1;
+                if let Some(bvh) = self.meshes[idx].rest_bvh_ref() {
+                    // Foliage-like meshes enter the pool with their nodes in direction-ordered
+                    // copies (same triangles), clipped where their cards are transparent.
+                    let (layout, flags) = if self.wants_ordered_bvh(idx, bvh) {
+                        crate::bvh_clip::pooled_bvh_layout(bvh, node_budget.saturating_sub(pool.nodes().len()))
+                    } else {
+                        (None, 0)
+                    };
+                    if pool.insert(idx, layout.as_ref().unwrap_or(bvh)).is_some() {
+                        stats.pool_appends += 1;
+                        if st.pool_layout.len() <= idx {
+                            st.pool_layout.resize(idx + 1, 0);
+                        }
+                        st.pool_layout[idx] = flags;
+                    }
                 }
             }
         }
@@ -2725,11 +3909,22 @@ impl AssetRegistry {
             );
         }
 
-        let mut frame = MeshGpuFrame { pool: Some(state.pool.clone()), ..MeshGpuFrame::new() };
+        let mut frame = MeshGpuFrame { pool: Some(state.pool.clone()), ..state.spare_frames.pop().unwrap_or_default() };
+        let pose_start = std::time::Instant::now();
 
-        // 2. Dynamic posing: plan distinct poses in first-appearance order, pose in parallel on
-        //    worker threads balanced by triangle count, then append to the dynamic tail in job
-        //    order so output bytes are independent of thread count.
+        // 2. Dynamic posing: plan distinct poses in first-appearance order, take the ones an
+        //    earlier build already posed from the pose cache, pose the rest on the posing pool
+        //    (costliest first, each thread claiming the next), then append everything to the
+        //    dynamic tail in job order so output bytes are independent of thread count.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PoseSource {
+            /// A mesh without animation that the pool refused: its rest BVH.
+            Rest,
+            /// Posed by an earlier build.
+            Cached,
+            /// Posed by this build (index into `work`).
+            Posed(usize),
+        }
         struct PoseJob {
             mesh: usize,
             clip: usize,
@@ -2737,12 +3932,13 @@ impl AssetRegistry {
             key: (usize, u32, u32),
             tkey: (usize, u32),
             rebuild: bool,
+            source: PoseSource,
         }
         let mut jobs: Vec<PoseJob> = Vec::new();
         let mut planned: std::collections::HashSet<(usize, u32, u32)> = std::collections::HashSet::new();
         let mut tracked_pose_keys: std::collections::HashSet<(usize, u32, u32)> = std::collections::HashSet::new();
         for (i, p) in placements.iter().enumerate() {
-            if !p.view_model && !p.ray_mask.any() {
+            if (!p.view_model && !p.ray_mask.any()) || crate::inst_tint::sanitize_opacity(p.opacity) <= 0.0 {
                 continue;
             }
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
@@ -2762,15 +3958,44 @@ impl AssetRegistry {
                 tracked_pose_keys.insert(key);
             }
             if planned.insert(key) {
-                jobs.push(PoseJob { mesh: idx, clip, time: p.anim_time, key, tkey: (idx, key_clip), rebuild: false });
+                jobs.push(PoseJob {
+                    mesh: idx,
+                    clip,
+                    time: p.anim_time,
+                    key,
+                    tkey: (idx, key_clip),
+                    rebuild: false,
+                    source: PoseSource::Rest,
+                });
             }
         }
-        let mut rebuild_marked: std::collections::HashSet<(usize, u32)> = std::collections::HashSet::new();
-        for job in &mut jobs {
-            if !self.meshes[job.mesh].is_skinned() {
+
+        let meshes = &self.meshes;
+        let st = &mut *state;
+        st.pose_cache.begin(build_num);
+        // Jobs this build has to pose, with the signature their pose is cached under.
+        let mut work: Vec<(usize, u64)> = Vec::new();
+        for (ji, job) in jobs.iter_mut().enumerate() {
+            let asset = &meshes[job.mesh];
+            if asset.rest_bvh_ref().is_some() {
                 continue;
             }
-            let is_current = state
+            let signature = crate::pose_pool::pose_signature(asset);
+            if st.pose_cache.reuse(job.key, signature, build_num) {
+                job.source = PoseSource::Cached;
+            } else {
+                job.source = PoseSource::Posed(work.len());
+                work.push((ji, signature));
+            }
+        }
+        st.pose_cache.retire_unreachable(build_num);
+        let mut rebuild_marked: std::collections::HashSet<(usize, u32)> = std::collections::HashSet::new();
+        for &(ji, _) in &work {
+            let job = &mut jobs[ji];
+            if !meshes[job.mesh].is_animated() {
+                continue;
+            }
+            let is_current = st
                 .topologies
                 .get(&job.tkey)
                 .is_some_and(|top| build_num.saturating_sub(top.built_at) < crate::TOPOLOGY_MAX_AGE_BUILDS);
@@ -2779,87 +4004,101 @@ impl AssetRegistry {
             }
         }
 
-        let total_pose_tris: usize = jobs.iter().map(|j| self.meshes[j.mesh].rest_bvh.tris.len()).sum();
-        let threads = if jobs.len() < 2 || total_pose_tris < crate::POSE_PARALLEL_MIN_TRIS {
+        let work_tris = |ji: usize| meshes[jobs[ji].mesh].rest_bvh.tris.len();
+        let total_pose_tris: usize = work.iter().map(|&(ji, _)| work_tris(ji)).sum();
+        let threads = if work.len() < 2 || total_pose_tris < crate::POSE_PARALLEL_MIN_TRIS {
             1
+        } else if st.pose_threads == 0 {
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            crate::pose_pool::auto_pose_threads(work.len(), total_pose_tris, cores)
         } else {
-            let resolved = if state.pose_threads == 0 {
-                std::thread::available_parallelism().map_or(1, |n| n.get()).min(crate::MAX_POSE_THREADS)
-            } else {
-                state.pose_threads
-            };
-            resolved.max(1).min(jobs.len())
+            st.pose_threads.min(work.len())
         };
 
-        let meshes = &self.meshes;
-        let results: Vec<(crate::BuiltBvh, crate::gltf_mesh::PoseKind)> = {
-            let topologies = &state.topologies;
-            let run_chunk = |slice: &[PoseJob]| -> Vec<(crate::BuiltBvh, crate::gltf_mesh::PoseKind)> {
-                slice
-                    .iter()
-                    .map(|job| {
-                        let asset = &meshes[job.mesh];
-                        if let Some(rest) = asset.rest_bvh_ref() {
-                            (rest.clone(), crate::gltf_mesh::PoseKind::Rigid)
-                        } else {
-                            let top = topologies.get(&job.tkey).map(|t| &t.bvh);
-                            asset.pose_for_frame(job.clip, job.time, top, job.rebuild)
-                        }
-                    })
-                    .collect()
-            };
-            if threads <= 1 {
-                run_chunk(&jobs)
-            } else {
-                let n = jobs.len();
-                let target = (total_pose_tris / threads).max(1);
-                let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(threads);
-                let mut start = 0usize;
-                for chunk_idx in 0..threads {
-                    if chunk_idx + 1 == threads {
-                        ranges.push(start..n);
-                        break;
-                    }
-                    let remaining_chunks = threads - chunk_idx - 1;
-                    let max_end = n - remaining_chunks;
-                    let mut acc = 0usize;
-                    let mut end = start;
-                    while end < max_end {
-                        acc += meshes[jobs[end].mesh].rest_bvh.tris.len();
-                        end += 1;
-                        if acc >= target {
-                            break;
-                        }
-                    }
-                    ranges.push(start..end);
-                    start = end;
-                }
-                std::thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(ranges.len().saturating_sub(1));
-                    for range in &ranges[1..] {
-                        let slice = &jobs[range.clone()];
-                        handles.push(s.spawn(move || run_chunk(slice)));
-                    }
-                    let mut out = Vec::with_capacity(jobs.len());
-                    out.extend(run_chunk(&jobs[ranges[0].clone()]));
-                    for h in handles {
-                        match h.join() {
-                            Ok(chunk_res) => out.extend(chunk_res),
-                            Err(payload) => std::panic::resume_unwind(payload),
-                        }
-                    }
-                    out
+        // A SAH build costs several refits: hand those out first.
+        let mut claim_order: Vec<usize> = (0..work.len()).collect();
+        let cost = |wi: usize| {
+            let job = &jobs[work[wi].0];
+            let heavy = job.rebuild || !meshes[job.mesh].is_animated();
+            work_tris(work[wi].0) * if heavy { 8 } else { 1 }
+        };
+        claim_order.sort_by_key(|&wi| std::cmp::Reverse(cost(wi)));
+        let outputs: Vec<std::sync::Mutex<crate::pose_pool::PoseOutput>> = work
+            .iter()
+            .map(|&(ji, _)| {
+                std::sync::Mutex::new(crate::pose_pool::PoseOutput {
+                    bvh: st.pose_cache.take_buffer(work_tris(ji)),
+                    kind: crate::gltf_mesh::PoseKind::Rigid,
                 })
-            }
+            })
+            .collect();
+        let threads = {
+            let topologies = &st.topologies;
+            crate::pose_pool::run_claimed(threads, work.len(), &|n| {
+                let wi = claim_order[n];
+                let job = &jobs[work[wi].0];
+                let top = topologies.get(&job.tkey).map(|t| &t.bvh);
+                let mut out = outputs[wi].lock().unwrap_or_else(|e| e.into_inner());
+                let out = &mut *out;
+                out.kind = crate::pose_eval::with_pose_scratch(|scratch| {
+                    meshes[job.mesh].pose_for_frame_into(job.clip, job.time, top, job.rebuild, scratch, &mut out.bvh)
+                });
+            })
         };
 
-        let total_nodes: usize = results.iter().map(|(bvh, _)| bvh.nodes.len()).sum();
-        let total_tris: usize = results.iter().map(|(bvh, _)| bvh.tris.len()).sum();
-        frame.nodes.reserve(total_nodes);
-        frame.tris.reserve(total_tris);
+        // Keep this build's poses for the next one and update per-clip refit topologies (in job
+        // order: the first rebuilt pose of a clip becomes its topology).
+        let mut kinds: Vec<crate::gltf_mesh::PoseKind> = Vec::with_capacity(work.len());
+        for (&(ji, signature), output) in work.iter().zip(outputs) {
+            let output = output.into_inner().unwrap_or_else(|e| e.into_inner());
+            kinds.push(output.kind);
+            st.pose_cache.insert(jobs[ji].key, output.bvh, signature, build_num);
+        }
+        let mut adopted: std::collections::HashSet<(usize, u32)> = std::collections::HashSet::new();
+        for job in &jobs {
+            match job.source {
+                PoseSource::Rest => stats.poses_rigid += 1,
+                PoseSource::Cached => stats.poses_reused += 1,
+                PoseSource::Posed(wi) => match kinds[wi] {
+                    crate::gltf_mesh::PoseKind::Rigid => stats.poses_rigid += 1,
+                    crate::gltf_mesh::PoseKind::Refit => stats.poses_refit += 1,
+                    crate::gltf_mesh::PoseKind::Rebuilt => stats.poses_rebuilt += 1,
+                },
+            }
+            if !meshes[job.mesh].is_animated() {
+                continue;
+            }
+            let rebuilt =
+                matches!(job.source, PoseSource::Posed(wi) if kinds[wi] == crate::gltf_mesh::PoseKind::Rebuilt);
+            if rebuilt
+                && adopted.insert(job.tkey)
+                && let Some(bvh) = st.pose_cache.get(&job.key)
+            {
+                match st.topologies.get_mut(&job.tkey) {
+                    Some(top) => {
+                        top.bvh.clone_from(bvh);
+                        top.built_at = build_num;
+                        top.last_used = build_num;
+                    }
+                    None => {
+                        st.topologies.insert(
+                            job.tkey,
+                            crate::frame_cache::PoseTopology {
+                                bvh: bvh.clone(),
+                                built_at: build_num,
+                                last_used: build_num,
+                            },
+                        );
+                    }
+                }
+            } else if let Some(top) = st.topologies.get_mut(&job.tkey) {
+                top.last_used = build_num;
+            }
+        }
+        st.topologies.retain(|_, t| build_num.saturating_sub(t.last_used) < crate::CACHE_KEEP_BUILDS);
 
-        // Append posed BVHs in job (first-appearance) order and update per-clip skinned topologies.
-        // Only looked up, never iterated.
+        // Append posed BVHs in job (first-appearance) order. `posed` is only looked up, never
+        // iterated.
         #[derive(Clone, Copy)]
         struct PosedSpan {
             root: u32,
@@ -2870,43 +4109,53 @@ impl AssetRegistry {
             aabb_max: [f32; 3],
         }
         let mut posed: HashMap<(usize, u32, u32), PosedSpan> = HashMap::with_capacity(jobs.len());
-        let mut adopted: std::collections::HashSet<(usize, u32)> = std::collections::HashSet::new();
-        for (job, (bvh, kind)) in jobs.iter().zip(results) {
-            let first_tri = frame.tri_count() as u32;
-            let tri_count = bvh.tris.len();
-            let (root, count) = append_bvh_to_frame(&mut frame, &bvh);
-            stats.tail_bvhs += 1;
-            stats.tail_tris += tri_count;
-            match kind {
-                crate::gltf_mesh::PoseKind::Rigid => stats.poses_rigid += 1,
-                crate::gltf_mesh::PoseKind::Refit => stats.poses_refit += 1,
-                crate::gltf_mesh::PoseKind::Rebuilt => stats.poses_rebuilt += 1,
-            }
-            posed.insert(
-                job.key,
-                PosedSpan { root, count, first_tri, tri_count, aabb_min: bvh.aabb_min, aabb_max: bvh.aabb_max },
-            );
-            if tracked_pose_keys.contains(&job.key) && !bvh.tris.is_empty() && bvh.order.len() == bvh.tris.len() {
-                frame.deform_bvhs.push(crate::DeformBvhMeta {
-                    first_tri,
-                    tri_count: bvh.tris.len() as u32,
-                    order: bvh.order.clone(),
-                });
-            }
-            if self.meshes[job.mesh].is_skinned() {
-                if kind == crate::gltf_mesh::PoseKind::Rebuilt && adopted.insert(job.tkey) {
-                    state.topologies.insert(
-                        job.tkey,
-                        crate::frame_cache::PoseTopology { bvh, built_at: build_num, last_used: build_num },
-                    );
-                } else if let Some(top) = state.topologies.get_mut(&job.tkey) {
-                    top.last_used = build_num;
+        let mut cached_tail_tris = 0usize;
+        {
+            let empty = crate::BuiltBvh::empty();
+            let sources: Vec<&crate::BuiltBvh> = jobs
+                .iter()
+                .map(|job| match job.source {
+                    PoseSource::Rest => meshes[job.mesh].rest_bvh_ref().unwrap_or(&empty),
+                    PoseSource::Cached | PoseSource::Posed(_) => st.pose_cache.get(&job.key).unwrap_or(&empty),
+                })
+                .collect();
+            let append_threads = if st.pose_threads == 0 {
+                std::thread::available_parallelism().map_or(1, |n| n.get()).min(crate::MAX_POSE_THREADS)
+            } else {
+                st.pose_threads
+            };
+            let spans = crate::pose_pool::fill_frame_tail(&mut frame, &sources, append_threads);
+            for ((job, bvh), (root, first_tri)) in jobs.iter().zip(&sources).zip(spans) {
+                let tri_count = bvh.tris.len();
+                stats.tail_bvhs += 1;
+                stats.tail_tris += tri_count;
+                if job.source != PoseSource::Rest {
+                    cached_tail_tris += tri_count;
+                }
+                posed.insert(
+                    job.key,
+                    PosedSpan {
+                        root,
+                        count: bvh.nodes.len() as u32,
+                        first_tri,
+                        tri_count,
+                        aabb_min: bvh.aabb_min,
+                        aabb_max: bvh.aabb_max,
+                    },
+                );
+                if tracked_pose_keys.contains(&job.key) && !bvh.tris.is_empty() && bvh.order.len() == bvh.tris.len() {
+                    frame.deform_bvhs.push(crate::DeformBvhMeta {
+                        first_tri,
+                        tri_count: bvh.tris.len() as u32,
+                        order: bvh.order.clone(),
+                    });
                 }
             }
         }
-        state.topologies.retain(|_, t| build_num.saturating_sub(t.last_used) < crate::CACHE_KEEP_BUILDS);
+        st.pose_cache.end(build_num, st.pool_budget_tris, cached_tail_tris);
         stats.poses = jobs.len();
         stats.pose_threads = threads;
+        let instances_start = std::time::Instant::now();
 
         // 3. Placement pass: static meshes read from the pool and reuse cached instances when
         //    unchanged; animated meshes (and any static mesh whose pool insert was refused) read
@@ -2927,7 +4176,7 @@ impl AssetRegistry {
         let any_motion_key = placements.iter().any(|p| p.motion_key != 0 && !p.view_model);
         let mut visited: Vec<manifold_core::world::CellId> = Vec::new();
         for (i, p) in placements.iter().enumerate() {
-            if !p.view_model && !p.ray_mask.any() {
+            if (!p.view_model && !p.ray_mask.any()) || crate::inst_tint::sanitize_opacity(p.opacity) <= 0.0 {
                 continue;
             }
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
@@ -2938,6 +4187,8 @@ impl AssetRegistry {
             }
             let asset = &self.meshes[idx];
             let pool_entry = if asset.rest_bvh_ref().is_some() { state.pool.entry(idx) } else { None };
+            // How the pool entry's nodes are laid out (direction-ordered, clipped).
+            let ordered_flag = if pool_entry.is_some() { state.pool_layout.get(idx).copied().unwrap_or(0) } else { 0 };
             let (from_pool, root, count, first_tri, tri_count, aabb_min, aabb_max) = match pool_entry {
                 Some(entry) => (
                     true,
@@ -2977,7 +4228,13 @@ impl AssetRegistry {
                 if any_motion_key {
                     frame.instance_motion_keys.resize(frame.instances.len(), 0);
                 }
-                let _ = first_inst;
+                let tint_word = crate::inst_tint::pack_inst_tint(p.tint, p.opacity);
+                if tint_word != 0 || ordered_flag != 0 {
+                    for inst in &mut frame.instances[first_inst..] {
+                        inst.extra[0] = tint_word;
+                        inst.meta[2] |= ordered_flag;
+                    }
+                }
                 continue;
             }
             let floor_z = world.cell(p.pose.cell).floor.at(p.pose.x, p.pose.y);
@@ -3061,8 +4318,20 @@ impl AssetRegistry {
                     inst.meta[2] &= !(crate::bvh::INST_RAY_MASK_BITS | crate::bvh::INST_FLAG_SAMPLED_EMITTER);
                 }
             }
-            if p.ray_mask.primary && p.ray_mask.secondary && first_inst < frame.instances.len() {
-                let locals_owned: Option<Vec<crate::bvh::EmissiveMeshLocal>> = if from_pool {
+            // Stamped after the instance cache, like the mask bits, so a changing tint does not
+            // miss the cache (cached instances always hold `extra[0] == 0`).
+            let tint_word = crate::inst_tint::pack_inst_tint(p.tint, p.opacity);
+            if tint_word != 0 || ordered_flag != 0 {
+                for inst in &mut frame.instances[first_inst..] {
+                    inst.extra[0] = tint_word;
+                    inst.meta[2] |= ordered_flag;
+                }
+            }
+            // Area lights come from placements the camera and secondary rays both see. One that
+            // only secondary rays see (a secondary proxy, `RayMask::SECONDARY_ONLY`) and that opts
+            // out of lighting is still flagged, so its glow is dropped on bounce hits too.
+            if p.ray_mask.secondary && (p.ray_mask.primary || !p.emits_light) && first_inst < frame.instances.len() {
+                let fit_owned: Option<crate::bvh::EmissiveFit> = if from_pool {
                     if !state.emissive_cache.contains_key(&idx) {
                         let st = &mut *state;
                         let tex_cache = &mut st.tex_mean_cache;
@@ -3092,14 +4361,20 @@ impl AssetRegistry {
                         None
                     }
                 };
-                let locals: &[crate::bvh::EmissiveMeshLocal] = match &locals_owned {
-                    Some(v) => v.as_slice(),
-                    None => state.emissive_cache.get(&idx).map_or(&[], Vec::as_slice),
+                let fit: Option<&crate::bvh::EmissiveFit> = match &fit_owned {
+                    Some(v) => Some(v),
+                    None => state.emissive_cache.get(&idx),
                 };
-                if !locals.is_empty() {
+                if fit.is_some_and(|f| f.flags_instances(p.emits_light)) {
                     for inst in &mut frame.instances[first_inst..] {
                         inst.meta[2] |= crate::bvh::INST_FLAG_SAMPLED_EMITTER;
                     }
+                }
+                let locals: &[crate::bvh::EmissiveMeshLocal] = match fit {
+                    Some(f) if p.emits_light => f.lights.as_slice(),
+                    _ => &[],
+                };
+                if !locals.is_empty() {
                     let eff_scale = p.scale.max(0.05);
                     let eff_tilt = if p.tilt.is_none() { MeshTilt::NONE } else { p.tilt };
                     let axes = crate::bvh::mesh_axes(p.pose.yaw, eff_tilt, p.pose.mirror);
@@ -3121,6 +4396,16 @@ impl AssetRegistry {
         }
         state.instance_cache.end(build_num);
         state.stats = stats;
+        let build_end = std::time::Instant::now();
+        let ns = |from: std::time::Instant, to: std::time::Instant| {
+            u64::try_from(to.saturating_duration_since(from).as_nanos()).unwrap_or(u64::MAX)
+        };
+        state.timings = crate::FrameBuildTimings {
+            total_ns: ns(build_start, build_end),
+            pool_ns: ns(pool_start, pose_start),
+            pose_ns: ns(pose_start, instances_start),
+            instances_ns: ns(instances_start, build_end),
+        };
         frame
     }
 }
@@ -3887,6 +5172,8 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
         post_profile: PostProfile::CleanModern,
         sky: SkySettings {
             enabled: true,
+            // The shipped level file's sun (the default was 2.6 when it was baked).
+            sun_intensity: 2.6,
             ..SkySettings::default()
         },
         fog_color: [0.06, 0.08, 0.11],
@@ -4245,6 +5532,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 flicker: 0.04,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "obelisk_gold_light".into(),
@@ -4258,6 +5546,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 flicker: 0.08,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "holo_cyan_light".into(),
@@ -4271,6 +5560,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 flicker: 0.02,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
         ],
         triggers: vec![BlueprintTriggerDef {
@@ -4335,6 +5625,8 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
         post_profile: PostProfile::RetroCamcorder,
         sky: SkySettings {
             enabled: false,
+            // The shipped level file's sun (the default was 2.6 when it was baked).
+            sun_intensity: 2.6,
             ..SkySettings::default()
         },
         fog_color: [0.05, 0.045, 0.028],
@@ -4623,6 +5915,7 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
             flicker: 0.25,
             spot_dir: [0.0; 3],
             spot_cos: 0.0,
+            ..BlueprintLightDef::default()
         }],
         triggers: vec![BlueprintTriggerDef {
             id: "mobius_entry".into(),
@@ -4662,6 +5955,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
         post_profile: PostProfile::HighContrastSciFi,
         sky: SkySettings {
             enabled: false,
+            // The shipped level file's sun (the default was 2.6 when it was baked).
+            sun_intensity: 2.6,
             ..SkySettings::default()
         },
         fog_color: [0.02, 0.05, 0.09],
@@ -5060,6 +6355,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 flicker: 0.06,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "sentry_south_red".into(),
@@ -5073,6 +6369,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 flicker: 0.12,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "cryo_medbay_teal".into(),
@@ -5086,6 +6383,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 flicker: 0.02,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
         ],
         triggers: vec![BlueprintTriggerDef {
@@ -5173,6 +6471,8 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
         post_profile: PostProfile::CinematicFilmic,
         sky: SkySettings {
             enabled: false,
+            // The shipped level file's sun (the default was 2.6 when it was baked).
+            sun_intensity: 2.6,
             ..SkySettings::default()
         },
         fog_color: [0.06, 0.032, 0.020],
@@ -5501,6 +6801,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 flicker: 0.30,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "nave_crystal_violet".into(),
@@ -5514,6 +6815,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 flicker: 0.08,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "altar_amber_glow".into(),
@@ -5527,6 +6829,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 flicker: 0.16,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "reliquary_gold_pulse".into(),
@@ -5540,6 +6843,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 flicker: 0.10,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
         ],
         triggers: vec![],
@@ -5920,6 +7224,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
             flicker: 0.04,
             spot_dir: [0.0; 3],
             spot_cos: 0.0,
+            ..BlueprintLightDef::default()
         }],
         triggers: vec![],
         doors: vec![],
@@ -6328,6 +7633,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 flicker: 0.05,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "hazard_beacon_red".into(),
@@ -6341,6 +7647,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 flicker: 0.35,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
         ],
         triggers: vec![],

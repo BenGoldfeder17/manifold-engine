@@ -5,7 +5,7 @@ use super::manifest::KitSurfaceEntry;
 use super::maps::{encode_png_rgba8, height_to_normal_map, luminance_rec709};
 use super::surfaces::{SurfaceKind, build_surface, surface_size};
 use super::{KitGroup, KitOptions, KitSink, group_rng};
-use crate::math::{linear_to_srgb, srgb_to_linear};
+use crate::math::{linear_to_srgb, srgb_u8_to_linear};
 use std::collections::BTreeMap;
 
 const HUE_SHIFTS_DEG: [f32; 8] = [-12.0, -6.0, 6.0, 12.0, -10.0, -4.0, 4.0, 10.0];
@@ -59,11 +59,7 @@ pub(crate) fn generate_variants(opts: &KitOptions, sink: &mut dyn KitSink) -> Re
         // Pre-decode base linear RGB once per base set so 8 variants reuse it cleanly.
         let mut base_lin = Vec::with_capacity(texel_count);
         for px in base.albedo.as_chunks::<4>().0 {
-            base_lin.push([
-                srgb_to_linear(px[0] as f32 / 255.0),
-                srgb_to_linear(px[1] as f32 / 255.0),
-                srgb_to_linear(px[2] as f32 / 255.0),
-            ]);
+            base_lin.push([srgb_u8_to_linear(px[0]), srgb_u8_to_linear(px[1]), srgb_u8_to_linear(px[2])]);
         }
 
         for k in 0..8usize {
