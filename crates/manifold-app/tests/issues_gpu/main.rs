@@ -1,8 +1,9 @@
 //! The issue regression tests of `manifold-app` that render on the GPU (headless contexts, scripted
 //! shots, or a `manifold shot` subprocess), one module per issue test, in one test binary: `cargo
 //! fmt` hands every test target's root file to rustfmt on one command line, and Windows caps a
-//! command line at 32,767 characters. Every test takes [`gpu_lock`] first, so they run one at a
-//! time, as they did when each file was a test binary of its own.
+//! command line at 32,767 characters. Every test takes [`gpu_lock`] first, so the tests of this
+//! binary run one at a time. The lock covers only this binary: the older GPU test files directly
+//! under `tests/` have no lock and run their tests on parallel threads.
 
 use std::sync::{Mutex, MutexGuard};
 
