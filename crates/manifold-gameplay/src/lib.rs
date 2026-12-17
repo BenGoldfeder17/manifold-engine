@@ -752,8 +752,8 @@ pub struct ExtraMesh {
     /// component is `0.0..=2.0` and multiplies the sRGB-encoded base colour, clamped to a valid
     /// albedo (see `MeshPlacement::tint`). `[1.0, 0.35, 0.35]` reddens, `[0.4; 3]` darkens.
     pub tint: [f32; 3],
-    /// Opacity in `0.0..=1.0` (default `1.0`). Below 1 the camera sees a stochastic cut-out the
-    /// temporal upscaler resolves to translucency; shadows, reflections and GI treat the mesh
+    /// Opacity in `0.0..=1.0` (default `1.0`). Below 1 the camera sees a stochastic cut-out that
+    /// TSR blends into a steady, slightly grainy translucency; shadows, reflections and GI treat the mesh
     /// as solid from `0.5` up and as absent below (see `MeshPlacement::opacity`). `0.0` draws
     /// nothing.
     pub opacity: f32,

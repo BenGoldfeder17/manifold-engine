@@ -149,7 +149,7 @@ fn mesh_inst_opacity(inst: GpuMeshInst) -> f32 {
 // An instance is tested only when its opacity is above this. Shadow, secondary and probe walks
 // keep the fixed 0.5 (`manifold_assets::inst_tint::INST_OPACITY_SOLID`: no noise in lighting);
 // the G-buffer sets a per-pixel, per-frame value in 0..1 so a primary ray passes a translucent
-// instance with probability 1 - opacity, which the temporal upscaler resolves.
+// instance with probability 1 - opacity, which TSR blends over the frames.
 var<private> walk_opacity_threshold: f32 = 0.5;
 
 struct CellStepOut {

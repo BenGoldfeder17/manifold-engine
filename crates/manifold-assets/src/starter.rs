@@ -813,8 +813,8 @@ pub struct MeshPlacement<'a> {
     pub tint: [f32; 3],
     /// Opacity in `0.0..=1.0` (default `1.0`). Below 1 the camera sees the mesh as a stochastic
     /// cut-out: each pixel either hits it or passes through, with a pattern that changes every
-    /// frame, which the temporal upscaler resolves to translucency (without it the mesh looks
-    /// dithered). Shadow, reflection, GI and probe rays, and the CPU tracers, do not dither:
+    /// frame, which TSR blends over the frames into a steady translucency with a fine fixed
+    /// grain left (without a temporal upscaler the mesh looks dithered). Shadow, reflection, GI and probe rays, and the CPU tracers, do not dither:
     /// they treat the mesh as solid at `0.5` and above and pass through it below. `0.0` places
     /// nothing. A non-finite value counts as 1.
     pub opacity: f32,
