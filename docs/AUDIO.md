@@ -498,14 +498,28 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
   total sample memory and `inspect().compressed_clips` the number of clips kept compressed.
 - **Long beds kept compressed.** An Ogg Vorbis sound can stay compressed: a
   `manifold_audio::VorbisClip` keeps the stream's packets (about the file's size: a 3-minute
-  stereo bed at 128 kbit/s is about 3 MB instead of 64 MB) and decodes 4096 frames at a time,
-  when the mixer reaches them, into a few cached blocks. It plays exactly like the decoded clip,
-  sample for sample (music stems, the ambience deck, emitters and one-shot voices, at any pitch;
-  many voices of one clip at different places are fine), for some CPU in the audio callback
-  while it plays (measured in a debug build: about 0.2 % of real time for one 22.05 kHz stereo
-  bed, so well under 1 % at 44.1 kHz). The Audio
-  Center keeps every `.ogg` file of at least `COMPRESSED_MIN_SECS` (10 s) compressed; shorter
-  files are decoded once. From code:
+  stereo bed at 128 kbit/s is about 3 MB instead of 64 MB), plus the decoder's tables built from
+  the stream's headers (130 to 370 KB per chain link on the test files, not counted by
+  `memory_bytes()`), and decodes 4096 frames at a time, when the mixer reaches them, into a few
+  cached blocks (more while many voices play the clip at different places, up to two per
+  voice, emitter and deck track the mixer can have; a block is never dropped while it is in
+  use, so such voices do not take turns decoding). It plays exactly like the decoded clip,
+  sample for sample (music stems, the ambience deck, emitters and one-shot voices, at any
+  pitch). The Audio Center keeps every `.ogg` file of at least `COMPRESSED_MIN_SECS` (10 s)
+  compressed; shorter files are decoded once.
+
+  The decoding is done **in the audio callback**, while the Audio Center is locked: when a
+  reader reaches a block that is not cached, that callback decodes the whole block (and the
+  packet before it) before it goes on, and the decoder allocates while it does (about 600 small
+  allocations per block). A decoded clip allocates nothing on the audio thread; a compressed one
+  does. Measured in a `dev` build with 256-frame buffers (5.8 ms at 44.1 kHz): one 44.1 kHz mono
+  bed costs about 0.35 % of real time, and the buffer in which it decodes a block takes 0.15 to
+  0.25 ms longer. Compressed clips that started together (the stems of a music state do) reach
+  their next block in the same callback, every 93 ms at 44.1 kHz: with 8 of them that buffer
+  took 2.3 to 2.5 ms, with 16 of them 3.4 to 4.2 ms, against under 0.25 ms for the same mix
+  decoded, and a game thread calling `AudioEngine::with_center` meanwhile waits for it. With
+  small device buffers, or many stems in sync, decode the stems once instead (`decode_ogg` and
+  `register_sound_with`, or keep each file under 10 s). From code:
 
   ```rust
   use manifold_audio::{AudioBus, SoundOptions, VorbisClip};
@@ -813,7 +827,9 @@ same call).
 - Transitions are scheduled in output frames: a request computes on the game thread the frame of
   the next beat, bar or loop end and stores a fully built deck track; the audio callback swaps it
   in on that exact frame. The callback never parses, reads files, formats strings or looks up
-  names (states, clips and parameters are indices; stems live in fixed arrays).
+  names (states, clips and parameters are indices; stems live in fixed arrays). It allocates
+  nothing for decoded clips; a clip kept compressed is decoded there, a block at a time, which
+  allocates and takes time (*Long beds kept compressed*, section 4).
 - Limits: 8 stems per state, 8 curve points, 8 pending stingers, 16 emitters playing at once.
 - Not available yet: an `[[emitters]]` blueprint section (use `add_audio_emitter`, or actor
   `audio_asset` with `actor_emitters = true`), emitter height, per-level overrides outside

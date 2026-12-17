@@ -25,10 +25,19 @@ pub const COMPRESSED_MIN_SECS: f32 = 10.0;
 
 /// Frames a compressed clip decodes at a time while it plays.
 pub(crate) const BLOCK_FRAMES: usize = 4096;
+/// Readers the mixer can have on one clip at once: every one-shot voice, every emitter, every
+/// stem of every music deck track and every ambience deck track (91).
+const MAX_READERS: usize = crate::MAX_VOICES
+    + crate::emitters::MAX_EMITTERS
+    + crate::director::MAX_DECK_TRACKS * crate::director::MAX_STEMS
+    + crate::MAX_DECK_TRACKS;
 /// Decoded blocks a clip keeps at least, and at most (when that many are in use at once, for
-/// example by many voices of one clip at different positions).
+/// example by many voices of one clip at different positions). The most is two per reader (a
+/// read near a block's edge takes frames of the next block too), so as many readers as the mixer
+/// can have on one clip do not take turns decoding (a block in use would be dropped to make room
+/// for another, and decoded again on the next read).
 const MIN_BLOCKS: usize = 4;
-const MAX_BLOCKS: usize = 64;
+const MAX_BLOCKS: usize = 2 * MAX_READERS;
 /// A block read within this many sample reads of the clip (one per voice, deck track or
 /// emitter per output frame, however many frames the resampler takes) is still in use: the
 /// cache grows rather than drop it.
@@ -39,8 +48,19 @@ const BUSY_READS: u64 = 512;
 /// [`crate::decode_ogg`] gives for the same bytes (same length, granule trim, mono or stereo,
 /// skipped damaged packets), but holds about the file's size in memory instead of
 /// `4 * channels` bytes per frame: a 3-minute stereo bed at 44.1 kHz and 128 kbit/s takes about
-/// 3 MB instead of 64 MB. Decoding costs some CPU in the audio callback while it plays (a block
-/// of 4096 frames about every 93 ms at 44.1 kHz per position being played).
+/// 3 MB instead of 64 MB, plus the decoder's tables for each link (130 to 370 KB on the test
+/// files).
+///
+/// Decoding happens in the audio callback, with the Audio Center locked: a read that reaches a
+/// block the cache does not hold decodes the whole block (4096 frames, about every 93 ms at
+/// 44.1 kHz per position being played, and the packet before it) before the callback goes on,
+/// and lewton allocates while it decodes (about 600 allocations per block on the test files).
+/// So unlike a decoded clip, a compressed one allocates on the audio thread, and the buffer in
+/// which a block is decoded takes longer: measured in a `dev` build with 256-frame buffers
+/// (5.8 ms at 44.1 kHz), a block of a 44.1 kHz mono bed adds 0.15 to 0.25 ms. Compressed clips
+/// that started together (music stems do) reach their next block in the same callback: 8 of
+/// them made that buffer take 2.3 to 2.5 ms, 16 of them 3.4 to 4.2 ms, against under 0.25 ms
+/// for the same mix decoded.
 ///
 /// Cloning is cheap: clones share the packets and the cache of decoded blocks.
 #[derive(Clone)]
@@ -102,9 +122,12 @@ impl VorbisClip {
         self.len_frames() as f64 / self.sample_rate().max(1) as f64
     }
 
-    /// Bytes the clip holds now: its packets, their table, and the blocks decoded so far (at
-    /// most 64 blocks of 4096 frames; usually 4). The stream's setup header (its codebooks, a
-    /// few kilobytes per link of a chained file) is not counted.
+    /// Bytes the clip holds now: its packets, their table, and the blocks decoded so far (4096
+    /// frames each; usually 4, more while many voices play the clip at different places, at most
+    /// 182, about 6 MB in stereo, and they are kept once decoded). The decoder's tables made from
+    /// each link's headers (mostly the codebooks of its setup header) are not counted: 130 to
+    /// 370 KB per link of the test files (libvorbis, mono and stereo, 8 to 44.1 kHz), more than
+    /// the packets of a short file.
     pub fn memory_bytes(&self) -> usize {
         let p = &self.data.plan;
         let blocks: usize = self
@@ -541,6 +564,62 @@ mod tests {
             one.frame(&v.data, i);
         }
         assert!(one.blocks.len() <= MIN_BLOCKS, "{}", one.blocks.len());
+    }
+
+    /// `copies` copies of the fixture `name` chained one after the other (each link with a
+    /// serial of its own, page checksums fixed).
+    fn chained(name: &str, copies: u32) -> Vec<u8> {
+        let one = fixture(name);
+        let mut out = Vec::new();
+        for c in 0..copies {
+            let mut link = one.clone();
+            let mut at = 0;
+            while at + 27 <= link.len() {
+                let segments = link[at + 26] as usize;
+                let end =
+                    at + 27 + segments + link[at + 27..at + 27 + segments].iter().map(|&l| l as usize).sum::<usize>();
+                let serial = u32::from_le_bytes(link[at + 14..at + 18].try_into().unwrap()).wrapping_add(c);
+                link[at + 14..at + 18].copy_from_slice(&serial.to_le_bytes());
+                link[at + 22..at + 26].fill(0);
+                let mut crc = 0u32;
+                for &b in &link[at..end] {
+                    crc ^= (b as u32) << 24;
+                    for _ in 0..8 {
+                        crc = if crc & 0x8000_0000 != 0 { (crc << 1) ^ 0x04c1_1db7 } else { crc << 1 };
+                    }
+                }
+                link[at + 22..at + 26].copy_from_slice(&crc.to_le_bytes());
+                at = end;
+            }
+            out.extend_from_slice(&link);
+        }
+        out
+    }
+
+    #[test]
+    fn as_many_readers_as_the_mixer_has_never_make_the_cache_take_turns() {
+        // Every voice, emitter, music stem and ambience track reading one clip, each in a block
+        // of its own (and some across a block edge, which reads two blocks): every block in use
+        // stays in the cache, so each is decoded once, instead of the least recently read one
+        // being decoded again on every pass.
+        let v = VorbisClip::from_ogg(&chained("bursts_mono.ogg", 10)).unwrap();
+        let n = v.len_frames();
+        let blocks = n.div_ceil(BLOCK_FRAMES);
+        let readers = MAX_READERS.min(blocks - 1);
+        assert!(readers > 64, "{readers} readers in {blocks} blocks");
+        let mut cache = BlockCache::default();
+        let mut decoded = 0;
+        for step in 0..100 {
+            for r in 0..readers {
+                // The first ten readers move on from their block into the next one.
+                let at = if r < 10 { (r + 1) * BLOCK_FRAMES - 50 + step } else { r * BLOCK_FRAMES + step };
+                let before = cache.blocks.iter().map(|b| b.index).collect::<Vec<_>>();
+                cache.frame(&v.data, at);
+                decoded += usize::from(cache.blocks.iter().map(|b| b.index).collect::<Vec<_>>() != before);
+            }
+        }
+        assert_eq!(decoded, readers, "each block is decoded once");
+        assert!(cache.blocks.len() <= MAX_BLOCKS);
     }
 
     #[test]
