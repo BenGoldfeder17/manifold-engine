@@ -379,7 +379,9 @@ pub struct MeshVertex {
 pub struct StaticTri {
     pub indices: [u32; 3],
     /// Index into [`MeshAsset::textures`]; with [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] set,
-    /// the other bits index [`MeshAsset::large_textures`]; or [`NO_MESH_TEX`].
+    /// the other bits index [`MeshAsset::large_textures`]; or [`NO_MESH_TEX`]. A word made with
+    /// [`crate::shared_layer`] names a layer of the registry instead (one added with
+    /// `AssetRegistry::add_texture_layer_of_kind` and shared by many meshes).
     pub tex_layer: u32,
     /// sRGB-encoded base colour and alpha (RGBA8), multiplied with the texture.
     pub rgba: u32,
@@ -483,7 +485,8 @@ pub struct MeshAsset {
     pub textures: Vec<Arc<[u8]>>,
     /// Offset of `textures[0]` in the GPU texture array; set by `AssetRegistry::add_mesh` (or by the
     /// legacy loaders that append to a caller-provided list). When `textures` is empty, triangle
-    /// layers are taken as absolute GPU layers plus this offset.
+    /// layers are taken as absolute GPU layers plus this offset. Words made with
+    /// [`crate::shared_layer`] never get the offset, whether or not the mesh owns layers.
     pub tex_base: u32,
     /// The mesh's own `1024x1024` RGBA8 layers for the large texture array (shared with
     /// [`crate::AssetRegistry`] via `Arc`); a triangle whose `tex_layer` has
@@ -816,6 +819,22 @@ impl MeshAsset {
         } else {
             let mut tris = self.normalized(self.evaluate_raw_tris(None, 0.0));
             pack_opacity_micromap(&mut tris, self);
+            build_bvh(&tris)
+        }
+    }
+
+    /// [`MeshAsset::compute_rest_bvh`] for a mesh of a registry: the opacity micro-maps are read
+    /// from the registry's layer lists, so triangles on shared layers get them too.
+    pub(crate) fn compute_rest_bvh_with(
+        &self,
+        src: &crate::opacity_micromap::LayerSource<'_>,
+        cache: &mut crate::opacity_micromap::PyramidCache,
+    ) -> BuiltBvh {
+        if self.is_animated() {
+            build_bvh(&self.posed_triangles(0, 0.0))
+        } else {
+            let mut tris = self.normalized(self.evaluate_raw_tris(None, 0.0));
+            crate::opacity_micromap::fill_micromaps_from(&mut tris, src, cache);
             build_bvh(&tris)
         }
     }
@@ -1403,8 +1422,15 @@ impl MeshAsset {
     /// Convert a local texture layer word of this mesh to an absolute registry layer word
     /// (`tex_base` / `large_tex_base` / `huge_tex_base` added, index clamped to
     /// `MESH_TEX_INDEX_MASK - 1`, matching triangle packing). [`NO_MESH_TEX`] and reserved words
-    /// are returned unchanged.
+    /// are returned unchanged. A word marked with [`crate::shared_layer`] already names a registry
+    /// layer: it gets no base and loses its flag.
     pub fn absolute_layer(&self, word: u32) -> u32 {
+        if crate::mesh_texture::is_shared_layer(word) {
+            return match mesh_tex_class(word) {
+                Some(class) => class.word(crate::mesh_texture::shared_layer_index(word)),
+                None => word,
+            };
+        }
         match mesh_tex_class(word) {
             None => word,
             Some(MeshTexClass::Standard) => {
@@ -1617,6 +1643,13 @@ impl PartBuilder {
     /// from now on; [`NO_MESH_TEX`] for untextured.
     pub fn set_texture(&mut self, layer: u32) {
         self.tex_layer = layer;
+    }
+
+    /// Shared registry layer used by the triangles added from now on: `registry_word` is a layer
+    /// word as `AssetRegistry::add_texture_layer_of_kind` (or its large / huge twin) returned it.
+    /// Same as `set_texture(shared_layer(registry_word))`; the mesh may also own layers.
+    pub fn set_shared_texture(&mut self, registry_word: u32) {
+        self.tex_layer = crate::mesh_texture::shared_layer(registry_word);
     }
 
     /// Metallic factor used by the triangles added from now on.

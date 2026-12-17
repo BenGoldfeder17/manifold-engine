@@ -35,6 +35,7 @@ pub mod mesh_catalog;
 pub mod mesh_catalog_ext;
 pub mod mesh_catalog_mega;
 pub mod mesh_material;
+mod mesh_material_slots;
 pub mod mesh_texture;
 pub mod opacity_micromap;
 pub mod realism_kit;
@@ -119,6 +120,7 @@ pub use mesh_texture::{
     HUGE_MESH_TEX_BYTES, HUGE_MESH_TEX_SIZE, MeshTexClass, is_huge_layer, mesh_tex_class, mesh_tex_index,
     reduce_layer_of_kind,
 };
+pub use mesh_texture::{MESH_TEX_SHARED_BIT, is_shared_layer, shared_layer, shared_layer_index};
 pub use opacity_micromap::pack_opacity_micromap;
 pub use starter::LARGE_MESH_TEXTURE_LAYERS;
 pub use starter::{

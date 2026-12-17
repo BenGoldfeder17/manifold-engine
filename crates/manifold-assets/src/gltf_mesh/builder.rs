@@ -5,7 +5,9 @@ use super::{
 };
 use crate::bvh::NO_MESH_TEX;
 use crate::mesh_material::MeshMaterial;
-use crate::mesh_texture::{HUGE_MESH_TEX_BYTES, LARGE_MESH_TEX_BYTES, MeshTexClass, mesh_tex_class, mesh_tex_index};
+use crate::mesh_texture::{
+    HUGE_MESH_TEX_BYTES, LARGE_MESH_TEX_BYTES, MeshTexClass, is_shared_layer, mesh_tex_class, mesh_tex_index,
+};
 use std::sync::Arc;
 
 /// Builds a [`MeshAsset`] from code: nodes, parts, any number of clips, texture layers of every
@@ -248,7 +250,8 @@ impl MeshBuilder {
     /// - a triangle index outside its part's vertices;
     /// - a triangle or material layer word that names no layer of the mesh, in a class the mesh
     ///   has layers of (a class without own layers may name registry layers from
-    ///   `AssetRegistry::add_texture_layer`, which `add_mesh` checks), or a reserved word;
+    ///   `AssetRegistry::add_texture_layer`, and a word made with [`crate::shared_layer`] names a
+    ///   registry layer in any class; `add_mesh` checks both), or a reserved word;
     /// - a part's `surface.material` above the number of materials, or tangents that are neither
     ///   empty nor one per vertex;
     /// - a non-finite vertex position, normal, texture coordinate, colour or tangent, and
@@ -269,7 +272,8 @@ impl MeshBuilder {
         }
         let own = [self.textures.len(), self.large_textures.len(), self.huge_textures.len()];
         let check_word = |word: u32, what: &dyn Fn() -> String| -> Result<(), String> {
-            if word == NO_MESH_TEX {
+            // A shared word names a registry layer whatever the mesh owns; `add_mesh` checks it.
+            if word == NO_MESH_TEX || is_shared_layer(word) {
                 return Ok(());
             }
             let Some(class) = mesh_tex_class(word) else {

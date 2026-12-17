@@ -24,8 +24,8 @@ use crate::gltf_mesh::{
 use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material_defs};
 use crate::mesh_catalog::builtin_mesh_catalog;
 use crate::mesh_texture::{
-    HUGE_MESH_TEX_BYTES, HUGE_MESH_TEX_SIZE, LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MeshTexClass, mesh_tex_class,
-    mesh_tex_index, reduce_layer_of_kind, resample_layer_of_kind, resample_rgba_box,
+    HUGE_MESH_TEX_BYTES, HUGE_MESH_TEX_SIZE, LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MeshTexClass, is_shared_layer,
+    mesh_tex_class, mesh_tex_index, reduce_layer_of_kind, resample_layer_of_kind, shared_layer_index,
 };
 use crate::starter_ext::{
     NpcTemplateManifestEntry, builtin_npc_templates, extended_audio_specs, extended_environment_presets,
@@ -696,7 +696,11 @@ pub struct AssetRegistry {
     /// (games push layers directly): a missing entry is [`crate::MeshLayerKind::Colour`].
     pub large_mesh_texture_kinds: Vec<crate::MeshLayerKind>,
     /// Registry-wide GPU mesh material table (entry `0` = no material, at most
-    /// [`crate::MESH_MATERIAL_COUNT`] entries). Entries of replaced meshes stay unused.
+    /// [`crate::MESH_MATERIAL_COUNT`] entries). Materials whose records are identical share one
+    /// entry, whichever meshes they belong to, and an entry is zeroed and reused once no
+    /// registered mesh names it (see [`AssetRegistry::add_mesh`]). Editing a record in place
+    /// therefore changes every mesh that shares it. Records a game pushes here itself are never
+    /// shared, freed or reused.
     pub mesh_materials: Vec<crate::GpuMeshMaterial>,
     mesh_materials_revision: u64,
     /// `2048x2048` RGBA8 layers of the huge mesh texture array (each mesh's own layers start at
@@ -716,6 +720,10 @@ pub struct AssetRegistry {
     vfx_revision: u64,
     /// Persistent static-mesh geometry pool and per-registry frame builder state.
     frame_state: crate::frame_cache::FrameStateCell,
+    /// Alpha pyramids of the layers classified last for opacity micro-maps (a speed-up only).
+    omm_pyramids: crate::opacity_micromap::PyramidCache,
+    /// Use counts of [`AssetRegistry::mesh_materials`] entries (sharing and reuse).
+    mesh_material_slots: crate::mesh_material_slots::MeshMaterialSlots,
 }
 
 /// One mesh to draw this frame. Build it with `..Default::default()` so new fields keep working.
@@ -867,6 +875,8 @@ impl AssetRegistry {
             custom_decals: Vec::new(),
             vfx_revision: 0,
             frame_state: crate::frame_cache::FrameStateCell::default(),
+            omm_pyramids: Default::default(),
+            mesh_material_slots: Default::default(),
         }
     }
 
@@ -912,6 +922,8 @@ impl AssetRegistry {
             custom_decals: Vec::new(),
             vfx_revision: 0,
             frame_state: crate::frame_cache::FrameStateCell::default(),
+            omm_pyramids: Default::default(),
+            mesh_material_slots: Default::default(),
         }
     }
 
@@ -1327,13 +1339,29 @@ impl AssetRegistry {
                 chunk.tex_base = shared_bases.0;
                 chunk.large_tex_base = shared_bases.1;
                 chunk.huge_tex_base = shared_bases.2;
+                // The layer checks `add_mesh` runs, for this chunk's own triangles.
+                self.check_flagged_shared_layers(&chunk)?;
+                if chunk.textures.is_empty() {
+                    self.check_shared_layers(&chunk, MeshTexClass::Standard)?;
+                }
+                if chunk.large_textures.is_empty() {
+                    self.check_shared_layers(&chunk, MeshTexClass::Large)?;
+                }
+                if chunk.huge_textures.is_empty() {
+                    self.check_shared_layers(&chunk, MeshTexClass::Huge)?;
+                }
                 chunk.material_ids = shared_mat_ids.clone();
-                chunk.rest_bvh = chunk.compute_rest_bvh();
+                // Each chunk counts as a user of the entries it shares with chunk 0.
+                for &id in &shared_mat_ids {
+                    self.mesh_material_slots.retain(&self.mesh_materials, id);
+                }
+                chunk.rest_bvh = self.registry_rest_bvh(&chunk);
                 let existing = self.mesh_lookup.get(&chunk.id).copied();
                 match existing {
                     Some(i) => {
                         self.invalidate_mesh_geometry(i);
-                        self.meshes[i] = chunk;
+                        let old = std::mem::replace(&mut self.meshes[i], chunk);
+                        self.release_mesh_materials(&old.material_ids);
                         i as u16
                     }
                     None => {
@@ -1352,6 +1380,11 @@ impl AssetRegistry {
 
         if replace && let Some(old_idx) = self.mesh_lookup.remove(&group_id) {
             self.invalidate_mesh_geometry(old_idx);
+            // The single mesh the group replaces leaves the registry: give its table entries back.
+            if !indices.contains(&(old_idx as u16)) {
+                let ids = std::mem::take(&mut self.meshes[old_idx].material_ids);
+                self.release_mesh_materials(&ids);
+            }
         }
         self.mesh_groups.insert(group_id, chunk_ids);
         Ok(indices)
@@ -1408,14 +1441,18 @@ impl AssetRegistry {
     }
 
     /// Mark registry mesh `mesh`'s static pool entry dead so the next frame build appends its
-    /// updated rest BVH. Must be called whenever a registered mesh's triangles or rest BVH change
-    /// outside [`AssetRegistry::add_mesh`].
+    /// updated rest BVH, and drop the emissive lights fitted to its old triangles. Must be called
+    /// whenever a registered mesh's triangles or rest BVH change outside
+    /// [`AssetRegistry::add_mesh`].
     pub(crate) fn invalidate_mesh_geometry(&self, mesh: usize) {
         let mut state = self.frame_state.lock();
         if state.pool.entry(mesh).is_some() {
             std::sync::Arc::make_mut(&mut state.pool).invalidate(mesh);
         }
         state.topologies.retain(|&(m, _), _| m != mesh);
+        // A replace that only shares or keeps table entries changes no revision, so the fitted
+        // lights of the mesh index must go here.
+        state.emissive_cache.remove(&mesh);
     }
 
     /// Counted work performed by the most recent [`AssetRegistry::build_gpu_frame`] /
@@ -1463,12 +1500,23 @@ impl AssetRegistry {
     /// `tex_base` set to where they start, and likewise its [`MeshAsset::large_textures`] to
     /// [`AssetRegistry::large_mesh_textures`] (`large_tex_base`). Large layers beyond
     /// [`AssetRegistry::large_texture_capacity`] are reduced to `256x256` layers (area filter)
-    /// with a warning in [`AssetRegistry::warnings`]. For each array in which a mesh has no
-    /// layers of its own it keeps that base, and its triangles of that kind must name existing
-    /// GPU layers (e.g. from [`AssetRegistry::add_texture_layer`] /
-    /// [`AssetRegistry::add_large_texture_layer`]). (A mesh whose large layers are reduced to
-    /// `256x256` layers owns `256x256` layers from then on, so it should not also name shared
-    /// ones.)
+    /// with a warning in [`AssetRegistry::warnings`].
+    ///
+    /// **Shared layers.** A layer added once with [`AssetRegistry::add_texture_layer_of_kind`]
+    /// (or its large / huge twin) can be used by any number of meshes: write
+    /// [`crate::shared_layer`]`(word)` into the triangles
+    /// ([`crate::PartBuilder::set_shared_texture`]) and into the layer fields of
+    /// [`crate::MeshMaterial`]. Such a word names the registry layer as it is, whatever the mesh
+    /// owns, so one mesh can own its leaf atlas and use a shared bark atlas of the same size.
+    /// Cut-out triangles on shared `256` and `1024` layers get opacity micro-maps like those on
+    /// own layers. Shared layers are not written by `export_glb` (the triangles export
+    /// untextured).
+    ///
+    /// Older rule, still valid for words without the flag: for each array in which a mesh has no
+    /// layers of its own it keeps that base (0 unless set by hand), and its triangles of that
+    /// class name existing GPU layers by index plus that base. (A mesh whose large layers are
+    /// reduced to `256x256` layers owns `256x256` layers from then on, so unflagged words of that
+    /// class then mean its own layers.)
     /// Returns the mesh index.
     ///
     /// Errors: the id exists and `replace` is false; the texture layers would exceed
@@ -1484,6 +1532,14 @@ impl AssetRegistry {
     /// ([`MeshAsset::needs_refresh`]) is added with its rest BVH rebuilt for its current clips and
     /// a warning in [`AssetRegistry::warnings`]; its size and grounding stay as they were (call
     /// [`MeshAsset::refresh`], or add clips with [`MeshAsset::add_animation`], to measure again).
+    ///
+    /// **Material table.** Each material that needs one gets an entry of
+    /// [`AssetRegistry::mesh_materials`] (1,023 usable). Materials with identical records
+    /// (same factors, flags and absolute layer words, so untextured materials and materials on
+    /// shared layers) share one entry across meshes, and a replaced mesh gives its entries back
+    /// for reuse (at a full table, in time for its replacement's new materials);
+    /// [`AssetRegistry::mesh_material_slots_used`] reports the count. A material that
+    /// finds the table full renders without its maps, with a warning.
     pub fn add_mesh(&mut self, mut mesh: MeshAsset, replace: bool) -> Result<u16, String> {
         let existing = self.mesh_lookup.get(&mesh.id).copied();
         if existing.is_some() && !replace {
@@ -1514,6 +1570,7 @@ impl AssetRegistry {
                 bad.len()
             ));
         }
+        self.check_flagged_shared_layers(&mesh)?;
         let has_own_layers =
             !mesh.textures.is_empty() || !mesh.large_textures.is_empty() || !mesh.huge_textures.is_empty();
         if !has_own_layers {
@@ -1685,18 +1742,34 @@ impl AssetRegistry {
             }
         }
         // Assign registry-wide GPU mesh material table entries (entry 0 = none).
+        // Identical records share one entry; entries freed by replaced meshes are used first.
         let mut assigned_ids = false;
         let mut pushed_materials = false;
         let mut mat_ids = Vec::with_capacity(mesh.materials.len());
         let mut overflow_warnings: Vec<String> = Vec::new();
-        for mat in &mesh.materials {
-            if mat.needs_table_entry() {
-                if self.mesh_materials.len() < crate::MESH_MATERIAL_COUNT {
-                    let id = self.mesh_materials.len() as u16;
-                    self.mesh_materials.push(mat.to_gpu(|w| mesh.absolute_layer(w)));
+        let records: Vec<Option<crate::GpuMeshMaterial>> = mesh
+            .materials
+            .iter()
+            .map(|m| m.needs_table_entry().then(|| m.to_gpu(|w| mesh.absolute_layer(w))))
+            .collect();
+        let mut made_room = false;
+        for (mat, record) in mesh.materials.iter().zip(&records) {
+            if let Some(gpu) = *record {
+                let mut got = self.mesh_material_slots.acquire(&mut self.mesh_materials, gpu);
+                if got.is_none()
+                    && !made_room
+                    && let Some(i) = existing
+                {
+                    // Full table: the mesh being replaced gives back first what its replacement
+                    // does not use, so its new materials can take those entries.
+                    made_room = true;
+                    self.release_replaced_mesh_materials(i, &records);
+                    got = self.mesh_material_slots.acquire(&mut self.mesh_materials, gpu);
+                }
+                if let Some((id, changed)) = got {
                     mat_ids.push(id);
                     assigned_ids = true;
-                    pushed_materials = true;
+                    pushed_materials |= changed;
                 } else {
                     overflow_warnings.push(format!(
                         "mesh '{}': material '{}' did not fit the mesh material table ({} entries); it renders without its maps",
@@ -1724,10 +1797,16 @@ impl AssetRegistry {
                 mesh.id
             ));
         }
-        if has_own_layers || assigned_ids || stale_clips {
-            // The cached rest pose holds absolute layers and material ids (and the pose of the
-            // clips the mesh was finished with): rebuild it.
-            mesh.rest_bvh = mesh.compute_rest_bvh();
+        let textured_cutout = mesh
+            .parts
+            .iter()
+            .flat_map(|p| p.tris.iter())
+            .any(|t| t.alpha_cutoff > 0.0 && t.tex_layer != crate::NO_MESH_TEX);
+        if has_own_layers || assigned_ids || textured_cutout || stale_clips {
+            // The cached rest pose holds absolute layers, material ids, the opacity micro-maps
+            // of cut-out triangles (read from the registry's layers, own and shared) and the pose
+            // of the clips the mesh was finished with: rebuild it.
+            mesh.rest_bvh = self.registry_rest_bvh(&mesh);
         }
         if replace {
             self.mesh_groups.remove(&mesh.id);
@@ -1735,7 +1814,9 @@ impl AssetRegistry {
         let idx = match existing {
             Some(i) => {
                 self.invalidate_mesh_geometry(i);
-                self.meshes[i] = mesh;
+                // The new mesh took its entries first, so materials it kept stay where they are.
+                let old = std::mem::replace(&mut self.meshes[i], mesh);
+                self.release_mesh_materials(&old.material_ids);
                 i
             }
             None => {
@@ -1746,6 +1827,80 @@ impl AssetRegistry {
             }
         };
         Ok(idx as u16)
+    }
+
+    /// Give back the material table entries a mesh that left the registry held.
+    fn release_mesh_materials(&mut self, ids: &[u16]) {
+        let mut freed = false;
+        for &id in ids {
+            freed |= self.mesh_material_slots.release(&mut self.mesh_materials, id);
+        }
+        if freed {
+            self.mesh_materials_revision += 1;
+        }
+    }
+
+    /// Before registered mesh `i` is replaced, give back its entries whose records are not among
+    /// `kept` (its replacement's records); the rest stay with it until the replace, so the
+    /// replacement finds them where they are.
+    fn release_replaced_mesh_materials(&mut self, i: usize, kept: &[Option<crate::GpuMeshMaterial>]) {
+        let old = std::mem::take(&mut self.meshes[i].material_ids);
+        let (release, keep): (Vec<u16>, Vec<u16>) = old.into_iter().partition(|&id| {
+            // Compared byte for byte, as the table's lookup compares records.
+            let record = self.mesh_materials.get(id as usize).map(bytemuck::bytes_of);
+            !kept.iter().flatten().any(|r| Some(bytemuck::bytes_of(r)) == record)
+        });
+        self.meshes[i].material_ids = keep;
+        self.release_mesh_materials(&release);
+    }
+
+    /// Number of [`AssetRegistry::mesh_materials`] entries in use, out of
+    /// [`crate::MESH_MATERIAL_COUNT`]` - 1` (entry 0 means "no material"; entries freed by
+    /// replaced meshes are not counted).
+    pub fn mesh_material_slots_used(&self) -> usize {
+        self.mesh_material_slots.used(&self.mesh_materials)
+    }
+
+    /// Rest-pose BVH of `mesh` (bases and material ids already assigned) with opacity micro-maps
+    /// read from this registry's layers.
+    fn registry_rest_bvh(&mut self, mesh: &MeshAsset) -> crate::BuiltBvh {
+        let src = crate::opacity_micromap::LayerSource {
+            std: &self.mesh_textures,
+            std_kinds: &self.mesh_texture_kinds,
+            large: &self.large_mesh_textures,
+            large_kinds: &self.large_mesh_texture_kinds,
+        };
+        mesh.compute_rest_bvh_with(&src, &mut self.omm_pyramids)
+    }
+
+    /// Recompute the opacity micro-maps of registered mesh `mesh_id` (and of every chunk when it
+    /// is a split group) from the registry's current layers. Call it after replacing the pixels of
+    /// a layer that cut-out triangles of the mesh use (an entry of
+    /// [`AssetRegistry::mesh_textures`] or [`AssetRegistry::large_mesh_textures`]): the words
+    /// decide cut-outs without a texel fetch, so stale ones draw the old outline. Returns `false`
+    /// for an unknown id.
+    pub fn refresh_mesh_micromaps(&mut self, mesh_id: &str) -> bool {
+        let indices: Vec<usize> = match self.mesh_groups.get(mesh_id) {
+            Some(chunks) => chunks.iter().filter_map(|c| self.mesh_lookup.get(c).copied()).collect(),
+            None => self.mesh_lookup.get(mesh_id).copied().into_iter().collect(),
+        };
+        if indices.is_empty() {
+            return false;
+        }
+        for i in indices {
+            let rebuilt = {
+                let src = crate::opacity_micromap::LayerSource {
+                    std: &self.mesh_textures,
+                    std_kinds: &self.mesh_texture_kinds,
+                    large: &self.large_mesh_textures,
+                    large_kinds: &self.large_mesh_texture_kinds,
+                };
+                self.meshes[i].compute_rest_bvh_with(&src, &mut self.omm_pyramids)
+            };
+            self.meshes[i].rest_bvh = rebuilt;
+            self.invalidate_mesh_geometry(i);
+        }
+        true
     }
 
     /// Shadow proxy for `mesh_id`: with `Some(proxy_id)`, every placement of the mesh that casts
@@ -1781,9 +1936,53 @@ impl AssetRegistry {
         self.meshes.get(pidx).map(|m| m.id.as_str())
     }
 
+    /// Error when a triangle or material of `mesh` names, with [`crate::shared_layer`], a registry
+    /// layer that does not exist, or a triangle uses such a huge layer with an alpha cut-off.
+    fn check_flagged_shared_layers(&self, mesh: &MeshAsset) -> Result<(), String> {
+        let check = |word: u32, what: &str| -> Result<(), String> {
+            if !is_shared_layer(word) {
+                return Ok(());
+            }
+            let index = shared_layer_index(word) as usize;
+            let (have, kind) = match mesh_tex_class(word) {
+                Some(MeshTexClass::Standard) => (self.mesh_textures.len(), ""),
+                Some(MeshTexClass::Large) => (self.large_mesh_textures.len(), "large "),
+                Some(MeshTexClass::Huge) => (self.huge_mesh_textures.len(), "huge "),
+                None => return Ok(()),
+            };
+            if index >= have {
+                return Err(format!(
+                    "mesh '{}': {what} uses shared {kind}texture layer {index} but only {have} {kind}layers exist",
+                    mesh.id
+                ));
+            }
+            Ok(())
+        };
+        for t in mesh.parts.iter().flat_map(|p| p.tris.iter()) {
+            check(t.tex_layer, "a triangle")?;
+            if t.alpha_cutoff > 0.0
+                && is_shared_layer(t.tex_layer)
+                && mesh_tex_class(t.tex_layer) == Some(MeshTexClass::Huge)
+            {
+                return Err(format!(
+                    "mesh '{}' uses a huge (2048x2048) texture layer on an alpha-cutout triangle (cut-out layers stay at 1024 or below)",
+                    mesh.id
+                ));
+            }
+        }
+        for m in &mesh.materials {
+            let what = format!("material '{}'", m.name);
+            for word in [m.base_layer, m.normal_layer, m.orm_layer, m.emissive_layer] {
+                check(word, &what)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Error when a triangle of `mesh` names a layer of `class` (relative to the mesh's base for
     /// that class) that the registry does not hold, or uses a shared huge layer on an alpha-cutout
-    /// triangle.
+    /// triangle. Words made with [`crate::shared_layer`] are checked by
+    /// `check_flagged_shared_layers` instead.
     fn check_shared_layers(&self, mesh: &MeshAsset, class: MeshTexClass) -> Result<(), String> {
         if class == MeshTexClass::Huge
             && mesh
@@ -1806,7 +2005,7 @@ impl AssetRegistry {
             .parts
             .iter()
             .flat_map(|p| p.tris.iter())
-            .filter(|t| mesh_tex_class(t.tex_layer) == Some(class))
+            .filter(|t| mesh_tex_class(t.tex_layer) == Some(class) && !is_shared_layer(t.tex_layer))
             .map(|t| mesh_tex_index(t.tex_layer) as u64 + base)
             .max();
         let (have, kind) = match class {
@@ -1822,8 +2021,24 @@ impl AssetRegistry {
         }
     }
 
-    /// Append one `256x256` RGBA8 layer to the GPU mesh texture array and return its layer index.
+    /// Append one `256x256` RGBA8 colour layer to the GPU mesh texture array and return its layer
+    /// index ([`AssetRegistry::add_texture_layer_of_kind`] with [`crate::MeshLayerKind::Colour`]).
     pub fn add_texture_layer(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        self.add_texture_layer_of_kind(rgba, crate::MeshLayerKind::Colour)
+    }
+
+    /// Append one `256x256` RGBA8 layer holding `kind` to the GPU mesh texture array and return
+    /// its layer word (the plain layer index). The kind decides how the renderer filters the
+    /// layer into mips: [`crate::MeshLayerKind::Colour`] (base colour, emissive) in linear light,
+    /// [`crate::MeshLayerKind::Normal`] as vectors with the mean length in alpha (Toksvig), and
+    /// [`crate::MeshLayerKind::Data`] (ORM) byte by byte. The bytes are stored as given: a normal
+    /// layer holds unit vectors in `rgb` and `255` in alpha (alpha is the length of the mean, so a
+    /// smaller value reads as a rougher surface).
+    ///
+    /// The layer belongs to no mesh. Any number of meshes name it with
+    /// [`crate::shared_layer`]`(word)` in their triangles ([`crate::PartBuilder::set_shared_texture`])
+    /// and materials, next to layers of their own. Errors: wrong byte size, or the array is full.
+    pub fn add_texture_layer_of_kind(&mut self, rgba: Vec<u8>, kind: crate::MeshLayerKind) -> Result<u32, String> {
         if rgba.len() != crate::gltf_mesh::MESH_TEX_BYTES {
             return Err(format!(
                 "texture layers must be 256x256 RGBA8 ({} bytes), got {} bytes",
@@ -1834,18 +2049,34 @@ impl AssetRegistry {
         if self.mesh_textures.len() + self.custom_pbr_layers.len() >= MAX_MESH_TEXTURE_LAYERS {
             return Err(format!("all {MAX_MESH_TEXTURE_LAYERS} mesh texture layers are in use"));
         }
+        self.mesh_texture_kinds.resize(self.mesh_textures.len(), crate::MeshLayerKind::Colour);
+        self.mesh_texture_kinds.push(kind);
         self.mesh_textures.push(Arc::from(rgba));
         self.mesh_textures_revision += 1;
         Ok((self.mesh_textures.len() - 1) as u32)
     }
 
-    /// Append one `1024x1024` RGBA8 layer to the large mesh texture array and return the value
-    /// a triangle's `tex_layer` should hold: the layer index with
+    /// Append one `1024x1024` RGBA8 colour layer to the large mesh texture array
+    /// ([`AssetRegistry::add_large_texture_layer_of_kind`] with [`crate::MeshLayerKind::Colour`])
+    /// and return the value a triangle's `tex_layer` should hold: the layer index with
     /// [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] set. When the large array is at
     /// [`AssetRegistry::large_texture_capacity`], the picture is reduced to a `256x256` layer
     /// instead (area filter, with a warning in [`AssetRegistry::warnings`]) and that layer's
     /// plain index is returned. Errors: wrong byte size, or no room in either array.
     pub fn add_large_texture_layer(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        self.add_large_texture_layer_of_kind(rgba, crate::MeshLayerKind::Colour)
+    }
+
+    /// [`AssetRegistry::add_texture_layer_of_kind`] for one `1024x1024` RGBA8 layer of the large
+    /// array. Returns the layer word (class bits and index): use it as returned, because a layer
+    /// that did not fit the large array or the texture budget is reduced to a `256x256` layer with
+    /// the filter of its kind (a normal layer stays a normal layer, with the mean length in alpha)
+    /// and the word then names that layer.
+    pub fn add_large_texture_layer_of_kind(
+        &mut self,
+        rgba: Vec<u8>,
+        kind: crate::MeshLayerKind,
+    ) -> Result<u32, String> {
         if rgba.len() != LARGE_MESH_TEX_BYTES {
             return Err(format!(
                 "large texture layers must be 1024x1024 RGBA8 ({LARGE_MESH_TEX_BYTES} bytes), got {} bytes",
@@ -1856,7 +2087,7 @@ impl AssetRegistry {
             && self.texture_bytes() + MeshTexClass::Large.bytes_with_mips() <= self.texture_budget
         {
             self.large_mesh_texture_kinds.resize(self.large_mesh_textures.len(), crate::MeshLayerKind::Colour);
-            self.large_mesh_texture_kinds.push(crate::MeshLayerKind::Colour);
+            self.large_mesh_texture_kinds.push(kind);
             self.large_mesh_textures.push(Arc::from(rgba));
             self.large_mesh_textures_revision += 1;
             return Ok(MeshTexClass::Large.word((self.large_mesh_textures.len() - 1) as u32));
@@ -1867,16 +2098,26 @@ impl AssetRegistry {
             } else {
                 format!("the texture budget of {} MiB is used", self.texture_budget / (1 << 20))
             };
-        let small = resample_rgba_box(LARGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, &rgba, crate::bvh::MESH_TEX_SIZE);
-        let layer = self.add_texture_layer(small)?;
+        let small =
+            resample_layer_of_kind(LARGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, &rgba, crate::bvh::MESH_TEX_SIZE, kind);
+        let layer = self.add_texture_layer_of_kind(small, kind)?;
         self.warn(format!("large texture layer 1024x1024 stored at 256x256 (layer {layer}): {reason}"));
         Ok(layer)
     }
 
-    /// Append one `2048x2048` RGBA8 layer to the huge mesh texture array and return its class-`11`
-    /// layer word. Demotes to `1024x1024` (and `256x256` if needed) with warnings when the huge
-    /// array capacity or texture budget would be exceeded.
+    /// Append one `2048x2048` RGBA8 colour layer to the huge mesh texture array and return its
+    /// class-`11` layer word ([`AssetRegistry::add_huge_texture_layer_of_kind`] with
+    /// [`crate::MeshLayerKind::Colour`]). Demotes to `1024x1024` (and `256x256` if needed) with
+    /// warnings when the huge array capacity or texture budget would be exceeded.
     pub fn add_huge_texture_layer(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        self.add_huge_texture_layer_of_kind(rgba, crate::MeshLayerKind::Colour)
+    }
+
+    /// [`AssetRegistry::add_texture_layer_of_kind`] for one `2048x2048` RGBA8 layer of the huge
+    /// array. A layer that does not fit is reduced to `1024x1024` (and `256x256` if needed) with
+    /// the filter of its kind and a warning; use the returned word. Huge layers cannot be used on
+    /// alpha-cut-out triangles.
+    pub fn add_huge_texture_layer_of_kind(&mut self, rgba: Vec<u8>, kind: crate::MeshLayerKind) -> Result<u32, String> {
         if rgba.len() != HUGE_MESH_TEX_BYTES {
             return Err(format!(
                 "huge texture layers must be 2048x2048 RGBA8 ({HUGE_MESH_TEX_BYTES} bytes), got {} bytes",
@@ -1887,7 +2128,7 @@ impl AssetRegistry {
             && self.texture_bytes() + MeshTexClass::Huge.bytes_with_mips() <= self.texture_budget
         {
             self.huge_mesh_texture_kinds.resize(self.huge_mesh_textures.len(), crate::MeshLayerKind::Colour);
-            self.huge_mesh_texture_kinds.push(crate::MeshLayerKind::Colour);
+            self.huge_mesh_texture_kinds.push(kind);
             self.huge_mesh_textures.push(Arc::from(rgba));
             self.huge_mesh_textures_revision += 1;
             return Ok(MeshTexClass::Huge.word((self.huge_mesh_textures.len() - 1) as u32));
@@ -1899,8 +2140,44 @@ impl AssetRegistry {
             format!("the texture budget of {} MiB is used", self.texture_budget / (1 << 20))
         };
         self.warn(format!("huge texture layer 2048x2048 stored at 1024x1024: {reason}"));
-        let large = resample_rgba_box(HUGE_MESH_TEX_SIZE, HUGE_MESH_TEX_SIZE, &rgba, LARGE_MESH_TEX_SIZE);
-        self.add_large_texture_layer(large)
+        let large = reduce_layer_of_kind(&rgba, HUGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, kind);
+        self.add_large_texture_layer_of_kind(large, kind)
+    }
+
+    /// Set the kind of the registry layer `word` (a layer word as the `add_*_texture_layer`
+    /// functions return it), for a layer whose kind was not given when it was added. A layer the
+    /// renderer has already uploaded keeps its old mips until the next full upload (a level load,
+    /// or `Renderer::upload_mesh_assets`), because the per-frame upload only appends layers.
+    /// Errors: `word` names no layer of the registry.
+    pub fn set_mesh_layer_kind(&mut self, word: u32, kind: crate::MeshLayerKind) -> Result<(), String> {
+        let index = mesh_tex_index(word) as usize;
+        let (kinds, have, revision) = match mesh_tex_class(word) {
+            Some(MeshTexClass::Standard) => {
+                (&mut self.mesh_texture_kinds, self.mesh_textures.len(), &mut self.mesh_textures_revision)
+            }
+            Some(MeshTexClass::Large) => (
+                &mut self.large_mesh_texture_kinds,
+                self.large_mesh_textures.len(),
+                &mut self.large_mesh_textures_revision,
+            ),
+            Some(MeshTexClass::Huge) => (
+                &mut self.huge_mesh_texture_kinds,
+                self.huge_mesh_textures.len(),
+                &mut self.huge_mesh_textures_revision,
+            ),
+            None => return Err(format!("layer word {word:#010x} names no texture layer")),
+        };
+        if index >= have {
+            return Err(format!("texture layer {index} does not exist (the array holds {have} layers)"));
+        }
+        if kinds.len() < have {
+            kinds.resize(have, crate::MeshLayerKind::Colour);
+        }
+        if kinds[index] != kind {
+            kinds[index] = kind;
+            *revision += 1;
+        }
+        Ok(())
     }
 
     /// Override material `slot` (`0..=254`) with images, in this registry only (a built-in slot
@@ -2417,7 +2694,8 @@ impl AssetRegistry {
         self.huge_mesh_textures_revision
     }
 
-    /// Counter bumped whenever [`AssetRegistry::mesh_materials`] gains entries.
+    /// Counter bumped whenever the registry changes [`AssetRegistry::mesh_materials`] (a record
+    /// added, or an entry freed or reused; not when a mesh shares an existing entry).
     pub fn mesh_materials_revision(&self) -> u64 {
         self.mesh_materials_revision
     }
