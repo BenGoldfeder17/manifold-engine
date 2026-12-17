@@ -25,7 +25,9 @@ pub mod palette;
 pub mod score;
 pub mod tools;
 
-pub use authoring::{AudioValidation, PALETTE_TEMPLATE, RenderStats, SCORE_TEMPLATE, TimelineRender};
+pub use authoring::{
+    AudioValidation, PALETTE_TEMPLATE, RenderStats, SCORE_TEMPLATE, TIMELINE_HUM_GAIN, TimelineRender,
+};
 pub use center::{
     AudioAssetEntry, AudioBus, AudioCenterCatalog, MusicTrackSpec, builtin_audio_catalog_entries,
     builtin_music_track_specs, encode_stereo_music_wav_22khz,
@@ -341,6 +343,9 @@ pub struct AudioCenterStatus {
 #[derive(Clone, Debug)]
 pub struct AudioCenter {
     pub sample_rate: f32,
+    /// Gain of the synthesized luminaire hum (60 / 120 / 240 Hz sines on the ambience bus).
+    /// `0.0` (off) in a new center; the window app sets it every frame from the session's
+    /// `ambient_hum` switch ([`AudioEngine::set_ambient_hum`]).
     pub ambient_hum_gain: f32,
     bus_volumes: [f32; 5],
     bus_muted: [bool; 5],
@@ -384,7 +389,7 @@ impl AudioCenter {
         let catalog = AudioCenterCatalog::default();
         let mut center = Self {
             sample_rate: sample_rate.max(8_000) as f32,
-            ambient_hum_gain: 0.04,
+            ambient_hum_gain: 0.0,
             bus_volumes: [
                 catalog.master_volume,
                 catalog.music_volume,
@@ -1342,9 +1347,14 @@ impl AudioCenter {
 
     /// Render an isolated preview of one catalog asset (`audio preview <slug>`) as a 16-bit
     /// stereo `.wav`: music and ambience assets play on their deck, everything else as a single
-    /// centred voice. The synthesized luminaire hum is switched off so the file holds only the
-    /// asset itself.
-    pub fn render_preview_wav(&mut self, slug: &str, duration_secs: f32) -> Result<Vec<u8>, String> {
+    /// centred voice, through this center's bus volumes, score and limiter.
+    ///
+    /// The preview is rendered on a private copy, so this center is not changed: its clock,
+    /// music, ambience, voices, emitters and `ambient_hum_gain` are as before the call. The copy
+    /// starts from silence (whatever plays here, and the luminaire hum, is left out), so the file
+    /// holds only the asset. Copying the center allocates: call it from tools and game code, not
+    /// from an audio callback.
+    pub fn preview_wav(&self, slug: &str, duration_secs: f32) -> Result<Vec<u8>, String> {
         let entry = self.entry(slug).cloned().ok_or_else(|| format!("unknown audio asset '{slug}' in Audio Center"))?;
         if !self.clips.contains_key(&entry.clip_id) {
             return Err(format!(
@@ -1352,22 +1362,33 @@ impl AudioCenter {
                 entry.path
             ));
         }
-        self.ambient_hum_gain = 0.0;
+        let mut scratch = self.clone();
+        scratch.ambient_hum_gain = 0.0;
+        scratch.stop_music(0.0);
+        scratch.stop_ambience(0.0);
+        scratch.voices.clear();
+        scratch.emitters.clear();
         match entry.bus {
             AudioBus::Music => {
-                self.play_music(slug, 0.0);
+                scratch.play_music(slug, 0.0);
             }
             AudioBus::Ambience => {
-                self.set_ambience(slug, 0.0);
+                scratch.set_ambience(slug, 0.0);
             }
             AudioBus::Ui => {
-                self.play_ui(slug, 1.0);
+                scratch.play_ui(slug, 1.0);
             }
             _ => {
-                self.play_sfx(slug, 0.0, 0.0, 1.0);
+                scratch.play_sfx(slug, 0.0, 0.0, 1.0);
             }
         }
-        Ok(self.render_offline_wav(duration_secs))
+        Ok(scratch.render_offline_wav(duration_secs))
+    }
+
+    /// [`AudioCenter::preview_wav`] under its older name. It used to start the asset on this
+    /// center and switch the luminaire hum off for good; it now leaves the center unchanged.
+    pub fn render_preview_wav(&mut self, slug: &str, duration_secs: f32) -> Result<Vec<u8>, String> {
+        self.preview_wav(slug, duration_secs)
     }
 
     fn next_white_noise(&mut self) -> f32 {
