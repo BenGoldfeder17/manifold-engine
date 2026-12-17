@@ -11,10 +11,14 @@
 //! nothing, and refuse a header whose sizes the packet cannot back or that is larger than any
 //! encoder writes (the caps below).
 //!
-//! The rest of the setup header needs no check: floors, residues, mappings and modes hold at most
-//! 64 entries each, floor 1 at most 65 points, a residue at most 64 classifications, a mapping
-//! at most 256 coupling steps, and a floor 0's bark map one block (at most 4096 values); the
-//! residue range is cut to the block size where it is used. The identification header is read
+//! A codebook of 0 dimensions is refused too (lewton divides by the dimensions when a residue
+//! uses one). The rest of the setup header reserves only bounded amounts, so it is not read
+//! here: floors, residues, mappings and modes hold at most 64 entries each, floor 1 at most 65
+//! points, a residue at most 64 classifications, a mapping at most 256 coupling steps, and a
+//! floor 0's bark map one block (at most 4096 values); the residue range is cut to the block
+//! size where it is used. Other mistakes there that lewton's checks miss (a floor 0 book index
+//! equal to the codebook count, a floor 0 order below 2) make it panic later, while it decodes
+//! audio packets; those panics are caught (`ogg_stream::contain`). The identification header is read
 //! by lewton alone: its fields are fixed-size, and lewton refuses block sizes outside 64..=8192
 //! (or a short block longer than the long one), 0 channels, a sample rate of 0 and a missing
 //! framing bit; what it reserves from them is bounded by the block size and the channel count
@@ -46,6 +50,11 @@ pub(crate) const MAX_SETUP_ENTRIES: u64 = 1 << 20;
 /// Most vector-table values one setup header may declare in all (measured at most 60,710;
 /// margin 138; 32 MB).
 pub(crate) const MAX_SETUP_VALUES: u64 = 1 << 23;
+/// Most comments one comment header may declare. lewton reserves 48 bytes for each before it
+/// reads them, so without a cap a packet of empty comments would reserve 12 times its size;
+/// with it, at most 3.2 MB. The six files above hold 0 or 1 comment in 45 to 90 bytes; tagged
+/// music holds a few dozen.
+pub(crate) const MAX_COMMENTS: u32 = 1 << 16;
 /// Longest codeword: 32 bits (the unordered form cannot say more; libvorbis refuses more in the
 /// ordered form, and lewton would overflow its length counter after 255).
 const MAX_CODEWORD_BITS: u32 = 32;
@@ -88,8 +97,10 @@ fn is_header(packet: &[u8], kind: u8) -> bool {
 }
 
 /// Refuse a comment header whose vendor length, comment count or a comment length is more than
-/// the packet holds (lewton would reserve that much before reading it). Anything else is left
-/// to lewton, which then reads only what the packet holds.
+/// the packet holds (lewton would reserve that much before reading it), or that declares more
+/// than [`MAX_COMMENTS`] comments. Anything else is left to lewton, which then reads only what
+/// the packet holds. The packet's size is not capped: a tagged file can carry a picture of a
+/// few megabytes as one comment, and lewton holds only that much text.
 pub(crate) fn check_comment(packet: &[u8]) -> Result<(), HeaderReadError> {
     if !is_header(packet, 3) {
         return Ok(());
@@ -110,6 +121,9 @@ pub(crate) fn check_comment(packet: &[u8]) -> Result<(), HeaderReadError> {
     // Every comment takes at least its 4-byte length.
     if count > (packet.len() - at) / 4 {
         return short;
+    }
+    if count > MAX_COMMENTS as usize {
+        return Err(HeaderReadError::HeaderBadFormat);
     }
     for _ in 0..count {
         let Some(len) = take(&mut at) else { return Ok(()) };
@@ -198,7 +212,10 @@ pub(crate) fn setup_sizes(packet: &[u8]) -> Result<SetupSizes, HeaderReadError> 
         sizes.max_entries = sizes.max_entries.max(entries);
         sizes.total_entries += u64::from(entries);
         sizes.max_dimensions = sizes.max_dimensions.max(u32::from(dimensions));
-        if entries > MAX_CODEBOOK_ENTRIES
+        // A codebook of 0 dimensions reads no values; lewton divides by the dimensions when a
+        // residue uses one.
+        if dimensions == 0
+            || entries > MAX_CODEBOOK_ENTRIES
             || u32::from(dimensions) > MAX_CODEBOOK_DIMENSIONS
             || sizes.total_entries > MAX_SETUP_ENTRIES
         {
@@ -298,6 +315,44 @@ mod tests {
             assert!(sizes.max_values * 30 <= MAX_CODEBOOK_VALUES, "{}", f.display());
             assert!(sizes.total_values * 30 <= MAX_SETUP_VALUES, "{}", f.display());
         }
+    }
+
+    #[test]
+    fn a_comment_header_with_more_comments_than_the_cap_is_refused() {
+        // 70,000 empty comments in 280 KB: lewton would reserve 48 bytes for each (12 times the
+        // packet); the cap keeps that under 3.2 MB.
+        let header = |count: u32| {
+            let mut p = b"\x03vorbis".to_vec();
+            p.extend(0u32.to_le_bytes());
+            p.extend(count.to_le_bytes());
+            p.extend(std::iter::repeat_n(0u8, 4 * count as usize));
+            p.push(1);
+            p
+        };
+        assert_eq!(check_comment(&header(MAX_COMMENTS)), Ok(()));
+        assert_eq!(check_comment(&header(70_000)), Err(HeaderReadError::HeaderBadFormat));
+    }
+
+    #[test]
+    fn a_codebook_of_0_dimensions_is_refused() {
+        // One codebook: 0 dimensions, 2 entries of length 1, no lookup table.
+        let mut bits: Vec<bool> = Vec::new();
+        let mut push = |v: u32, n: u32| bits.extend((0..n).map(|i| v >> i & 1 == 1));
+        push(0, 8);
+        push(0x56_4342, 24);
+        push(0, 16);
+        push(2, 24);
+        push(0, 1);
+        push(0, 1);
+        push(0, 5);
+        push(0, 5);
+        push(0, 4);
+        let mut packet = b"\x05vorbis".to_vec();
+        packet.extend(bits.chunks(8).map(|c| c.iter().enumerate().fold(0u8, |b, (i, &x)| b | (x as u8) << i)));
+        packet.extend([0u8; 8]);
+        assert_eq!(check_setup(&packet), Err(HeaderReadError::HeaderBadFormat));
+        packet[7 + 4] = 1; // 1 dimension (byte 4 of the body holds the low bits of the field)
+        assert_eq!(check_setup(&packet), Ok(()));
     }
 
     #[test]

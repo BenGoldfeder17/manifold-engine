@@ -91,6 +91,26 @@ fn audio_packets(pages: &[Page]) -> Vec<(usize, usize)> {
     out
 }
 
+thread_local! {
+    /// Panics raised on this thread since [`count_panics`] was first called, caught or not.
+    static PANICS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count every panic raised on this thread from now on (a panic hook that counts and then
+/// calls the hook that was there before, so the usual message is still printed); returns the
+/// count so far, which the caller can subtract from a later one.
+pub(crate) fn count_panics() -> usize {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            PANICS.with(|p| p.set(p.get() + 1));
+            previous(info);
+        }));
+    });
+    PANICS.with(|p| p.get())
+}
+
 /// Runs every decoder on `bytes` and returns the panic message, if one panicked.
 pub(crate) fn decode_everything(bytes: &[u8]) -> Option<String> {
     let run = catch_unwind(AssertUnwindSafe(|| {
@@ -167,6 +187,7 @@ fn damaged_packets_never_panic_a_decoder() {
     // Each case damages one packet (header packets too) of a real stream, with page checksums
     // fixed so the damage reaches the Vorbis decoder: every bit of the first byte (the packet
     // type, the mode number and the window flags) one at a time, and a few random bytes.
+    let panics_before = count_panics();
     let mut rng = XorShift(0x5EED_1740);
     let mut cases = 0;
     for (name, pages) in [
@@ -233,6 +254,9 @@ fn damaged_packets_never_panic_a_decoder() {
         assert_eq!(decode_everything(&build(&bad)), None, "page {i}, packet {k} lengthened");
         cases += 4;
     }
-    println!("{cases} damaged streams decoded without a panic");
+    // Every case above failed the test if a panic escaped; the panics counted here were raised
+    // inside lewton or ogg and caught by the engine (each handled as damage).
+    let caught = count_panics() - panics_before;
+    println!("{cases} damaged streams decoded without a panic escaping; {caught} panics caught inside");
     assert!(cases > 1_500, "{cases}");
 }

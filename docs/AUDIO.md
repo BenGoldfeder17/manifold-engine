@@ -57,8 +57,15 @@ stays an error when nothing could be decoded, or when more than 8 packets and mo
 quarter of the audio packets are unreadable (empty packets count for neither). A header that
 declares more than its packet holds, or codebooks larger than any encoder writes (more than
 262,144 entries or 256 dimensions in one codebook or 2^20 entries in all, more than 2^21 vector
-values in one or 2^23 in all, a codeword longer than 32 bits), is an error too (in a later link of a chained file it stops the decode there); the
-decoder would otherwise try to reserve that memory, which can end the process. Stems cut by a
+values in one or 2^23 in all, a codeword longer than 32 bits, more than 65,536 comments), is an
+error too (in a later link of a chained file it stops the decode there); the decoder would
+otherwise try to reserve that memory, which can end the process. So is a codebook of 0
+dimensions. Other header mistakes make the decoder (lewton) panic on the audio packets;
+the engine catches those panics, skips each such packet as damaged (so such a file is
+normally an error), and a clip kept compressed whose decoding panics while it plays goes
+silent and is not decoded again. Catching relies on unwinding: a game built with
+`panic = "abort"` still aborts on such a file. The process's panic hook still runs for each
+caught panic (the default one prints a line on stderr). Stems cut by a
 skipped packet can end up with unequal lengths, which `validate` reports as usual.
 
 An entry in `audio/audio_center.toml` still overrides bus, gain and id (note that an

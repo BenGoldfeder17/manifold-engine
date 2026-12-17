@@ -6,9 +6,11 @@
 use crate::{AudioClip, ogg_headers};
 use lewton::VorbisError;
 use lewton::audio::{PreviousWindowRight, get_decoded_sample_count, read_audio_packet_generic};
-use lewton::header::{IdentHeader, SetupHeader, read_header_comment, read_header_ident, read_header_setup};
+use lewton::header::{
+    HeaderReadError, IdentHeader, SetupHeader, read_header_comment, read_header_ident, read_header_setup,
+};
 use lewton::samples::InterleavedSamples;
-use ogg::{Packet, PacketReader};
+use ogg::{OggReadError, Packet, PacketReader};
 use std::io::Cursor;
 
 /// More skipped packets than this, when they are also more than a quarter of the audio packets,
@@ -205,16 +207,20 @@ impl LinkEnd {
 /// Headers of a chain link whose identification packet is `first` (also the first link's: this
 /// reads what `lewton::inside_ogg::read_headers` reads). The comment and setup headers are
 /// checked first ([`crate::ogg_headers`]): lewton would reserve memory from sizes they declare
-/// before it reads them, and a failed allocation aborts the process.
+/// before it reads them, and a failed allocation aborts the process. Each lewton and ogg call
+/// runs under [`contain`]; a panic in a header read is a bad header.
 fn read_link_headers(
     rdr: &mut PacketReader<Cursor<&[u8]>>,
     first: &Packet,
 ) -> Result<(IdentHeader, SetupHeader), VorbisError> {
     let serial = first.stream_serial();
-    let ident = read_header_ident(&first.data)?;
+    fn header<T>(r: Option<Result<T, HeaderReadError>>) -> Result<T, HeaderReadError> {
+        r.unwrap_or(Err(HeaderReadError::HeaderBadFormat))
+    }
+    let ident = header(contain(|| read_header_ident(&first.data)))?;
     let mut next = || -> Result<Packet, VorbisError> {
         loop {
-            let pck = rdr.read_packet_expected()?;
+            let pck = contain(|| rdr.read_packet_expected()).unwrap_or(Err(OggReadError::InvalidData))?;
             if pck.stream_serial() == serial {
                 return Ok(pck);
             }
@@ -222,11 +228,21 @@ fn read_link_headers(
     };
     let comment = next()?;
     ogg_headers::check_comment(&comment.data)?;
-    read_header_comment(&comment.data)?;
+    header(contain(|| read_header_comment(&comment.data)))?;
     let setup = next()?;
     ogg_headers::check_setup(&setup.data)?;
-    let setup = read_header_setup(&setup.data, ident.audio_channels, (ident.blocksize_0, ident.blocksize_1))?;
+    let blocks = (ident.blocksize_0, ident.blocksize_1);
+    let setup = header(contain(|| read_header_setup(&setup.data, ident.audio_channels, blocks)))?;
     Ok((ident, setup))
+}
+
+/// Run `f`, which hands file data to lewton or ogg, and give `None` if it panicked. lewton has
+/// panics on hostile data that its checks miss (an index past a table, a division by a
+/// declared size of 0, an overflow in a debug build); a caught one is treated as damage by the
+/// caller. This relies on unwinding: a program built with `panic = "abort"` still aborts, and
+/// the process's panic hook (by default, one line on stderr) runs for each caught panic.
+pub(crate) fn contain<T>(f: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
 }
 
 /// Headers of one link (chain element) of a [`PacketPlan`] and the index of its first packet.
@@ -391,8 +407,8 @@ pub(crate) fn plan_stream(input: &[u8], pcm: bool) -> Result<(OggDecode, Option<
 /// The packet loop of [`decode_stream`] and [`plan_stream`].
 fn run_stream(input: &[u8], pcm: bool, plan: bool) -> Result<(OggDecode, Option<PacketPlan>), StreamError> {
     let mut rdr = PacketReader::new(Cursor::new(input));
-    let (mut ident, mut setup, mut serial) = rdr
-        .read_packet_expected()
+    let (mut ident, mut setup, mut serial) = contain(|| rdr.read_packet_expected())
+        .unwrap_or(Err(OggReadError::InvalidData))
         .map_err(VorbisError::from)
         .and_then(|first| {
             let (ident, setup) = read_link_headers(&mut rdr, &first)?;
@@ -414,7 +430,7 @@ fn run_stream(input: &[u8], pcm: bool, plan: bool) -> Result<(OggDecode, Option<
     let (mut packets, mut skipped, mut empty, mut trimmed) = (0u32, 0u32, 0u32, 0usize);
     let mut stopped: Option<VorbisError> = None;
     loop {
-        let pck = match rdr.read_packet() {
+        let pck = match contain(|| rdr.read_packet()).unwrap_or(Err(OggReadError::InvalidData)) {
             Ok(Some(pck)) => pck,
             Ok(None) => break,
             Err(e) => {
@@ -456,28 +472,38 @@ fn run_stream(input: &[u8], pcm: bool, plan: bool) -> Result<(OggDecode, Option<
             packets += 1;
             let had_overlap = !pwr.is_empty();
             let raw_start = out.raw;
-            let (n, nominal) =
-                match read_audio_packet_generic::<InterleavedSamples<i16>>(&ident, &setup, &pck.data, &mut pwr) {
-                    Ok(dec) => {
-                        out.plan_packet(&pck.data, raw_start, fresh);
-                        fresh = false;
-                        // Asked only of a packet that decoded: lewton's `get_decoded_sample_count`
-                        // indexes the mode table with the packet's mode number unchecked, so a
-                        // damaged packet whose mode number is past the last mode would panic there
-                        // (the decode itself refuses it with an error).
-                        let nominal = get_decoded_sample_count(&ident, &setup, &pck.data).ok().map(|e| e as u64);
-                        (Some(out.push(&dec.samples, dec.channel_count.max(1))), nominal)
-                    }
-                    // A packet the decoder cannot read (cut short, a header where audio belongs) is
-                    // skipped, as libvorbis does; the next packet overlaps with the one before.
-                    Err(_) => {
-                        skipped += 1;
-                        // One that failed after taking the overlap state leaves it empty: the next
-                        // packet starts afresh.
-                        fresh |= had_overlap && pwr.is_empty();
-                        (None, None)
-                    }
-                };
+            // Asked only of a packet that decoded: lewton's `get_decoded_sample_count` indexes
+            // the mode table with the packet's mode number unchecked, so a damaged packet whose
+            // mode number is past the last mode would panic there (the decode itself refuses it
+            // with an error). Both run under `contain`: lewton has other panics on hostile data.
+            let decoded = contain(|| {
+                read_audio_packet_generic::<InterleavedSamples<i16>>(&ident, &setup, &pck.data, &mut pwr)
+                    .map(|dec| (dec, get_decoded_sample_count(&ident, &setup, &pck.data).ok().map(|e| e as u64)))
+            });
+            let (n, nominal) = match decoded {
+                Some(Ok((dec, nominal))) => {
+                    out.plan_packet(&pck.data, raw_start, fresh);
+                    fresh = false;
+                    (Some(out.push(&dec.samples, dec.channel_count.max(1))), nominal)
+                }
+                // A packet the decoder cannot read (cut short, a header where audio belongs) is
+                // skipped, as libvorbis does; the next packet overlaps with the one before.
+                Some(Err(_)) => {
+                    skipped += 1;
+                    // One that failed after taking the overlap state leaves it empty: the next
+                    // packet starts afresh.
+                    fresh |= had_overlap && pwr.is_empty();
+                    (None, None)
+                }
+                // One that made lewton panic is skipped the same way; the overlap state may be
+                // half written, so the next packet starts afresh.
+                None => {
+                    skipped += 1;
+                    pwr = PreviousWindowRight::new();
+                    fresh = true;
+                    (None, None)
+                }
+            };
             (n, link.packet(n.unwrap_or(0) as u64, nominal, page_end))
         };
         if head > 0 {

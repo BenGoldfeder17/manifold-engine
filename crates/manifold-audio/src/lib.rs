@@ -2124,7 +2124,7 @@ pub(crate) fn decode_ogg_with(bytes: &[u8], mode: OggMode) -> Result<(OggDecode,
             .enumerate()
             .filter_map(|(i, link)| {
                 let (_, packet) = link.vorbis.clone()?;
-                let id = lewton::header::read_header_ident(&bytes[packet]).ok()?;
+                let id = ogg_stream::contain(|| lewton::header::read_header_ident(&bytes[packet]))?.ok()?;
                 Some((i, id.audio_channels, id.audio_sample_rate))
             })
             .collect();

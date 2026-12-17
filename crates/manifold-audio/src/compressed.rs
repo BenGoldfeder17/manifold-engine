@@ -17,6 +17,7 @@ use lewton::audio::{PreviousWindowRight, read_audio_packet_generic};
 use lewton::samples::InterleavedSamples;
 use std::borrow::Cow;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Ogg Vorbis files at least this long (seconds) are kept compressed when the Audio Center loads
@@ -62,6 +63,12 @@ const BUSY_READS: u64 = 512;
 /// them made that buffer take 2.3 to 2.5 ms, 16 of them 3.4 to 4.2 ms, against under 0.25 ms
 /// for the same mix decoded.
 ///
+/// Should lewton panic while it decodes a packet during play (it panics on some hostile
+/// headers; every packet of the clip decoded once without one when the clip was made, so this
+/// is not expected), the panic is caught, the clip is marked failed and plays silence from then
+/// on, and it is not decoded again; nothing is left locked. Catching relies on unwinding: a
+/// program built with `panic = "abort"` aborts instead.
+///
 /// Cloning is cheap: clones share the packets and the cache of decoded blocks.
 #[derive(Clone)]
 pub struct VorbisClip {
@@ -72,6 +79,8 @@ struct VorbisData {
     plan: PacketPlan,
     warnings: Vec<String>,
     cache: Mutex<BlockCache>,
+    /// lewton panicked on one of the packets: the clip is silent and never decoded again.
+    failed: AtomicBool,
 }
 
 impl VorbisClip {
@@ -89,7 +98,14 @@ impl VorbisClip {
     }
 
     pub(crate) fn from_plan(plan: PacketPlan, warnings: Vec<String>) -> Self {
-        Self { data: Arc::new(VorbisData { plan, warnings, cache: Mutex::new(BlockCache::default()) }) }
+        Self {
+            data: Arc::new(VorbisData {
+                plan,
+                warnings,
+                cache: Mutex::new(BlockCache::default()),
+                failed: AtomicBool::new(false),
+            }),
+        }
     }
 
     /// 1 for a mono stream, else 2 (a stream with more channels plays its first two).
@@ -170,7 +186,7 @@ impl VorbisClip {
     pub(crate) fn sample_stereo_stepped(&self, time_secs: f64, looping: bool, step: f64) -> [f32; 2] {
         let d = &*self.data;
         let n = d.plan.frames;
-        if n == 0 {
+        if n == 0 || d.failed() {
             return [0.0, 0.0];
         }
         let mut cache = d.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -218,15 +234,35 @@ impl VorbisData {
         &p.bytes[start..p.packets[q].end as usize]
     }
 
-    /// Decode packet `q` (with its link's headers) into `pwr`.
+    /// lewton panicked on a packet of this clip (see [`VorbisClip`]).
+    fn failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    /// Decode packet `q` (with its link's headers) into `pwr`. A panic inside lewton is caught
+    /// and marks the clip failed; a failed clip decodes nothing.
     fn read(&self, q: usize, pwr: &mut PreviousWindowRight) -> Option<InterleavedSamples<i16>> {
+        if self.failed() {
+            return None;
+        }
         let links = &self.plan.links;
         let link = &links[links.partition_point(|l| l.first <= q).saturating_sub(1)];
-        read_audio_packet_generic::<InterleavedSamples<i16>>(&link.ident, &link.setup, self.packet(q), pwr).ok()
+        let decoded = crate::ogg_stream::contain(|| {
+            #[cfg(test)]
+            if tests::PANIC_IN_DECODE.get() {
+                panic!("a simulated panic inside lewton");
+            }
+            read_audio_packet_generic::<InterleavedSamples<i16>>(&link.ident, &link.setup, self.packet(q), pwr).ok()
+        });
+        decoded.unwrap_or_else(|| {
+            self.failed.store(true, Ordering::Relaxed);
+            None
+        })
     }
 
     /// Decode clip frames `start..start + frames` (cut at the end of the clip) into `left` and
-    /// `right` (left empty for a mono clip), replacing what they held.
+    /// `right` (left empty for a mono clip), replacing what they held. A failed clip gives
+    /// silence of that length.
     fn decode_into(&self, start: usize, frames: usize, left: &mut Vec<f32>, right: &mut Vec<f32>) {
         left.clear();
         right.clear();
@@ -235,6 +271,20 @@ impl VorbisData {
         if start >= end || p.packets.is_empty() {
             return;
         }
+        self.decode_frames(start, end, left, right);
+        if self.failed() {
+            left.clear();
+            right.clear();
+            left.resize(end - start, 0.0);
+            if !p.mono {
+                right.resize(end - start, 0.0);
+            }
+        }
+    }
+
+    /// The decoding of [`VorbisData::decode_into`] (`start < end`, at least one packet).
+    fn decode_frames(&self, start: usize, end: usize, left: &mut Vec<f32>, right: &mut Vec<f32>) {
+        let p = &self.plan;
         // The packet whose frames hold `start`, and the packet before it for the overlap state.
         let target = self.raw_of(start);
         let first = p.packets.partition_point(|k| k.raw_start as u64 <= target).saturating_sub(1);
@@ -250,8 +300,13 @@ impl VorbisData {
                 pwr = PreviousWindowRight::new();
             }
             // Every planned packet decoded when the plan was made; were one to fail now it
-            // would give no frames, as a skipped packet does.
-            let Some(dec) = self.read(q, &mut pwr) else { continue };
+            // would give no frames, as a skipped packet does. A panic ends the decoding.
+            let Some(dec) = self.read(q, &mut pwr) else {
+                if self.failed() {
+                    return;
+                }
+                continue;
+            };
             let channels = dec.channel_count.max(1);
             for frame in dec.samples.chunks_exact(channels) {
                 while cut < p.removed.len() && raw >= p.removed[cut].0 + p.removed[cut].1 {
@@ -462,6 +517,67 @@ mod tests {
 
     fn fixture(name: &str) -> Vec<u8> {
         std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)).unwrap()
+    }
+
+    thread_local! {
+        /// Makes the next packet decode on this thread panic, as lewton does on some hostile
+        /// headers (the plan of a real file holds only packets that decoded without one).
+        pub(super) static PANIC_IN_DECODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn a_panic_while_playing_silences_the_clip_and_is_not_repeated() {
+        let bytes = fixture("bursts_mono.ogg");
+        let pcm = crate::decode_ogg(&bytes).unwrap();
+        let v = VorbisClip::from_ogg(&bytes).unwrap();
+        let rate = v.sample_rate() as f64;
+        let at = |frame: usize| frame as f64 / rate;
+        assert_eq!(v.sample_stereo_stepped(at(100), false, 1.0), pcm.sample_stereo_stepped(at(100), false, 1.0));
+        PANIC_IN_DECODE.set(true);
+        let got = v.sample_stereo_stepped(at(3 * BLOCK_FRAMES + 10), false, 1.0);
+        PANIC_IN_DECODE.set(false);
+        assert_eq!(got, [0.0, 0.0], "the block that panicked is silent");
+        assert!(v.data.failed());
+        assert!(!v.data.cache.is_poisoned(), "nothing is left poisoned");
+        let blocks = v.data.cache.lock().unwrap().blocks.len();
+        // Silent everywhere from then on, the block decoded before included, and nothing is
+        // decoded again.
+        for frame in [100, 3 * BLOCK_FRAMES + 10, 5 * BLOCK_FRAMES] {
+            assert_eq!(v.sample_stereo_stepped(at(frame), true, 1.3), [0.0, 0.0], "frame {frame}");
+        }
+        assert_eq!(v.data.cache.lock().unwrap().blocks.len(), blocks);
+        let all = v.decode();
+        assert_eq!(all.len_frames(), v.len_frames());
+        assert!(all.samples_left.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn a_panic_while_the_mixer_plays_a_compressed_clip_stays_inside_the_clip() {
+        // The mixer's callback reads the clip; the panic does not leave `render_stereo`, the
+        // clip goes silent and the rest of the mix plays on.
+        let mut ac = crate::AudioCenter::new(44_100);
+        let bed = VorbisClip::from_ogg(&fixture("bursts_mono.ogg")).unwrap();
+        let opts = crate::SoundOptions::new(crate::AudioBus::Ambience, true);
+        ac.register_compressed_sound("bed", bed.clone(), &opts).unwrap();
+        let tone: Vec<f32> = (0..4_410).map(|i| (i as f32 * 0.1).sin() * 0.3).collect();
+        ac.register_sound_with("tone", AudioClip::from_mono(tone, 44_100), &opts).unwrap();
+        let emitter = |id: &str, sound: &str| crate::EmitterFrame {
+            id: id.into(),
+            sound: sound.into(),
+            gain: 1.0,
+            pan: 0.0,
+            pitch: 1.0,
+        };
+        ac.update_emitters(&[emitter("a", "bed"), emitter("b", "tone")]);
+        let mut out = vec![0.0f32; 2 * 2_000];
+        ac.render_stereo(&mut out);
+        PANIC_IN_DECODE.set(true);
+        let mut out = vec![0.0f32; 2 * 10_000];
+        ac.render_stereo(&mut out);
+        PANIC_IN_DECODE.set(false);
+        assert!(bed.data.failed());
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert!(out[out.len() - 2_000..].iter().any(|s| s.abs() > 0.01), "the other emitter still plays");
     }
 
     #[test]
