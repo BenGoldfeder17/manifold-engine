@@ -281,6 +281,54 @@ fn anti_tiling_breaks_the_repeat_and_matches_its_cpu_twin() {
     }
 }
 
+/// With `scroll` and `anti_tiling` together the whole stochastically tiled image drifts as one
+/// piece: the triangle grid, its offsets and its blend move with the image, so a camera moved by
+/// the drift sees the same picture as before (before the fix the grid stayed still and the
+/// drifting image faded between copies at fixed triangle borders). Also across the 256-cell wrap
+/// of the drift.
+#[test]
+fn stochastic_tiling_drifts_with_the_image() {
+    let (world, patch) = room(6, 6);
+    let start = [3.1f32, 2.9];
+    // Image one cell wide (grid spacing 1); (scroll, seconds): the drift is scroll * seconds.
+    let cases: [([f32; 2], f32); 3] = [([0.5, 0.25], 1.0), ([-0.75, 0.5], 1.0), ([8.0, 0.0], 32.0625)];
+    for (ctx, shading) in contexts("stochastic_tiling_drifts_with_the_image") {
+        for (scroll, t) in cases {
+            for anti in [0.0f32, 1.0] {
+                let o = MaterialOverride::new(waves()).with_world_uv(1.0).with_anti_tiling(anti).with_scroll(scroll);
+                let reg = registry(o);
+                let mut r = renderer(&ctx, &world, &reg, shading);
+                let before = shot(&ctx, &mut r, &world, camera_over(&patch, start[0], start[1]), 0.0);
+                // The drift modulo 256 cells (texture space repeats every 256 cells).
+                let wrap = |c: f32| c - 256.0 * (c / 256.0).round();
+                let d = [wrap(scroll[0] * t), wrap(scroll[1] * t)];
+                let moved = [start[0] + d[0], start[1] + d[1]];
+                let after = shot(&ctx, &mut r, &world, camera_over(&patch, moved[0], moved[1]), t);
+                // Mean and worst channel difference over the middle of the frame (all floor).
+                let (mut sum, mut worst, mut n) = (0i64, 0i32, 0i64);
+                for y in H / 4..3 * H / 4 {
+                    for x in W / 4..3 * W / 4 {
+                        let (a, b) = (px(&before, (x, y)), px(&after, (x, y)));
+                        for k in 0..2 {
+                            let e = (a[k] - b[k]).abs();
+                            sum += i64::from(e);
+                            worst = worst.max(e);
+                            n += 1;
+                        }
+                    }
+                }
+                let mean = sum as f32 / n as f32;
+                eprintln!("{shading:?} anti {anti} scroll {scroll:?} t {t}: mean {mean:.2}, worst {worst}");
+                assert!(
+                    mean <= 1.5 && worst <= 24,
+                    "{shading:?} anti {anti} scroll {scroll:?} t {t}: the drifted picture is not the same one \
+                     moved (mean difference {mean:.2}, worst {worst})"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn macro_hue_shifts_red_against_blue_across_a_large_floor() {
     let (world, patch) = room(48, 2);

@@ -40,7 +40,9 @@ fn cell_surface_sample(cell: u32, surf: u32, pos: vec3<f32>, n: vec3<f32>, index
         var uvs2 = slot_uv_at(sec_c, surf, pos, n, index, uvm2.xy, mat2, u.light_time.w);
         let p2e = custom_pbr_slots.params2[mat2];
         if (p2e.x > 0.0 && p2e.z > 0.0) {
-          uvs2 = uvs2 + slot_tiles_nearest(slot_tiles(slot_world_coords(sec_c, surf, pos, index, uvm2.xy), mat2));
+          uvs2 = uvs2 + slot_tiles_nearest(
+            slot_tiles_at(slot_world_coords(sec_c, surf, pos, index, uvm2.xy), mat2, u.light_time.w)
+          );
         }
         let tdim2 = mesh_word_dim(base2);
         let lod2 = custom_pbr_lod(sc2, 0.25, 1.0, tdim2);
@@ -102,7 +104,7 @@ fn cell_surface_sample(cell: u32, surf: u32, pos: vec3<f32>, n: vec3<f32>, index
       var orm2: vec4<f32>;
       if (p2.x > 0.0 && p2.z > 0.0) {
         // Stochastic tiling, as at primary hits.
-        let tl = slot_tiles(slot_world_coords(sec_c, surf, pos, index, uvm2.xy), mat2);
+        let tl = slot_tiles_at(slot_world_coords(sec_c, surf, pos, index, uvm2.xy), mat2, time);
         c_alb2 = mesh_word_sample(base2, uvs2 + tl.o0, lod2).rgb * tl.wt.x
           + mesh_word_sample(base2, uvs2 + tl.o1, lod2).rgb * tl.wt.y
           + mesh_word_sample(base2, uvs2 + tl.o2, lod2).rgb * tl.wt.z;

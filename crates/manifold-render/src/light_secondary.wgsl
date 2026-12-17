@@ -77,7 +77,9 @@ fn secondary_radiance_styl(
         var uvs2 = slot_uv_at(sec_c, step.surf, pos, step.n, step.index, uvm2.xy, mat2, u.light_time.w);
         let p2s = custom_pbr_slots.params2[mat2];
         if (p2s.x > 0.0 && p2s.z > 0.0) {
-          uvs2 = uvs2 + slot_tiles_nearest(slot_tiles(slot_world_coords(sec_c, step.surf, pos, step.index, uvm2.xy), mat2));
+          uvs2 = uvs2 + slot_tiles_nearest(
+            slot_tiles_at(slot_world_coords(sec_c, step.surf, pos, step.index, uvm2.xy), mat2, u.light_time.w)
+          );
         }
         let orm2 = mesh_word_load0(base2 + 2u, uvs2);
         alb2 = clamp(mesh_word_load0(base2, uvs2).rgb * mix(0.60, 1.0, orm2.r), vec3<f32>(0.02), vec3<f32>(0.98));

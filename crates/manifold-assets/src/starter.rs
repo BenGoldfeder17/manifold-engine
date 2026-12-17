@@ -423,7 +423,11 @@ pub struct SurfaceLayout {
     /// Drift of the image over its surfaces in cells per second along the surface's `u` and `v`
     /// (floors and ceilings: east and north in the cell's chart, or in texture space with
     /// `world_uv`; walls: along the wall and up), each within `+-MAX_OVERRIDE_SCROLL`. Driven by
-    /// the frame's `time_secs`; any slot, world-UV or not. Both shading models.
+    /// the frame's `time_secs`; any slot, world-UV or not. Both shading models. The
+    /// `anti_tiling` grid drifts with the image; the `macro_strength` / `macro_hue` variation
+    /// stays in place. `time_secs` is an `f32`, so the drift is placed to within about one step
+    /// of it: 0.25 ms of motion after an hour, 0.002 cells at the fastest drift (8 cells per
+    /// second), which is 1/64 of an image 1/8 cell wide.
     pub scroll: [f32; 2],
     /// Slow warm / cool colour variation (`0..=1`, world-UV slots only): the same two-octave
     /// noise as `macro_strength` with its own seed shifts red by up to +-30 % and blue the
@@ -2180,7 +2184,20 @@ impl AssetRegistry {
             layout,
             self.texture_overflow,
         )
-        .map_err(|e| format!("material slot {slot}: {e}"))
+        .map_err(|e| format!("material slot {slot}: {e}"))?;
+        // As for side-car files: the world-UV-only fields do nothing on a cell-local slot.
+        if !o.world_uv {
+            for (key, v) in [
+                ("macro_strength", macro_strength),
+                ("anti_tiling", anti_tiling),
+                ("macro_hue", macro_hue),
+            ] {
+                if v > 0.0 {
+                    self.warn(format!("material slot {slot}: {key} needs world_uv and is ignored"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Back to the procedural material; `false` when the slot had no override. Its layers stay

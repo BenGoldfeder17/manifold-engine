@@ -74,6 +74,33 @@ fn out_of_range_values_are_errors_that_change_nothing() {
     assert_eq!(reg.custom_pbr_revision(), rev);
 }
 
+/// Set from code on a cell-local slot, the world-UV-only fields are stored but draw nothing; as
+/// for a side-car file, `set_material_override` now says so in `warnings` instead of staying silent.
+#[test]
+fn world_uv_only_fields_on_a_cell_local_slot_warn() {
+    let mut reg = AssetRegistry::builtin_starter();
+    let o = MaterialOverride::new(grey())
+        .with_macro_strength(0.5)
+        .with_anti_tiling(0.5)
+        .with_macro_hue(0.5)
+        .with_scroll([1.0, 0.0]);
+    reg.set_material_override(mat::BRICK, o).unwrap();
+    for key in ["macro_strength", "anti_tiling", "macro_hue"] {
+        let want = format!("material slot {}: {key} needs world_uv", mat::BRICK);
+        assert!(reg.warnings.iter().any(|w| w.contains(&want)), "{want}: {:?}", reg.warnings);
+    }
+    assert_eq!(reg.warnings.len(), 3, "scroll works on any slot: {:?}", reg.warnings);
+
+    // With world UV, or with the fields off, nothing is said; a refused override adds nothing.
+    let mut reg = AssetRegistry::builtin_starter();
+    let quiet = MaterialOverride::new(grey()).with_world_uv(2.0).with_anti_tiling(0.5).with_macro_hue(0.5);
+    reg.set_material_override(mat::BRICK, quiet).unwrap();
+    reg.set_material_override(mat::CONCRETE, MaterialOverride::new(grey()).with_scroll([0.5, 0.0])).unwrap();
+    let refused = MaterialOverride::new(grey()).with_scale(2.0).with_anti_tiling(0.5);
+    assert!(reg.set_material_override(mat::PLASTER, refused).is_err());
+    assert!(reg.warnings.is_empty(), "{:?}", reg.warnings);
+}
+
 #[test]
 fn side_car_keys_are_read_checked_and_kept_by_a_re_import() {
     let dir = temp_dir("side_car");

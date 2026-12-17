@@ -92,9 +92,9 @@ fn eval_cell_surface(
       let p2 = custom_pbr_slots.params2[mi.mat];
       var tx: OverrideTexels;
       if (p2.x > 0.0 && p2.z > 0.0) {
-        // Stochastic tiling: three shifted copies blended over the triangle grid (a shift does
-        // not change the gradients).
-        let tl = slot_tiles(slot_world_coords(c, surf, pos, hit_index, mi.uv), mi.mat);
+        // Stochastic tiling: three shifted copies blended over the triangle grid, which drifts
+        // with the image (a shift does not change the gradients).
+        let tl = slot_tiles_at(slot_world_coords(c, surf, pos, hit_index, mi.uv), mi.mat, mi.time);
         let t0 = cell_override_texels(base_layer, uvs + tl.o0, ddx, ddy, lod);
         let t1 = cell_override_texels(base_layer, uvs + tl.o1, ddx, ddy, lod);
         let t2 = cell_override_texels(base_layer, uvs + tl.o2, ddx, ddy, lod);

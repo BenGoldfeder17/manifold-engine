@@ -172,7 +172,7 @@ fn slot_macro_tint(w: vec2<f32>, hue: f32) -> vec3<f32> {
 // `strength` images, and a point inside a triangle blends the three copies of its corners:
 // o0..o2 are their offsets in sampling coordinates and wt their weights (barycentric, sharpened,
 // summing to 1; a corner's weight is zero on the opposite side, so the blend is continuous).
-// CPU twin: reference::integrator::slot_tiles.
+// CPU twin: reference::override_slot_tiles (at time 0; slot_tiles_at adds the drift).
 struct SlotTiles {
   o0: vec2<f32>,
   o1: vec2<f32>,
@@ -208,6 +208,22 @@ fn slot_tiles(w: vec2<f32>, m: u32) -> SlotTiles {
   t.o2 = slot_tile_offset(ip + vec2<i32>(0, 1), mask, m, p2.z);
   t.wt = w4 / max(w4.x + w4.y + w4.z, 1.0e-12);
   return t;
+}
+
+// Texture-space drift (cells) of world-UV slot m at `time` seconds (scroll in cells per second
+// times time), wrapped to the 256-cell period of texture space. slot_uv_at moves the image by the
+// same amount (modulo one repeat when the image size divides 256), so subtracting it from the
+// point at which the triangle grid is evaluated makes the grid, its offsets and its blend move
+// with the image instead of the image sliding under a still grid. Zero for a still slot.
+fn slot_drift_cells(m: u32, time: f32) -> vec2<f32> {
+  let rate = vec2<f32>(custom_pbr_slots.params[m].w, custom_pbr_slots.params2[m].w);
+  if (rate.x == 0.0 && rate.y == 0.0) { return vec2<f32>(0.0); }
+  return fract(rate * (custom_pbr_slots.params2[m].x / 256.0) * time) * 256.0;
+}
+
+// slot_tiles at texture-space point w of a slot whose image may drift (see slot_uv_at).
+fn slot_tiles_at(w: vec2<f32>, m: u32, time: f32) -> SlotTiles {
+  return slot_tiles(w - slot_drift_cells(m, time), m);
 }
 
 // The offset of the corner with the largest weight: one read instead of three, for paths that
