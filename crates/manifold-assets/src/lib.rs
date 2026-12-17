@@ -37,6 +37,7 @@ pub mod mesh_catalog_mega;
 pub mod mesh_material;
 pub mod mesh_texture;
 pub mod opacity_micromap;
+pub mod override_cache;
 pub mod realism_kit;
 pub mod starter;
 pub mod starter_ext;
@@ -120,6 +121,7 @@ pub use mesh_texture::{
     reduce_layer_of_kind,
 };
 pub use opacity_micromap::pack_opacity_micromap;
+pub use override_cache::OverrideCache;
 pub use starter::LARGE_MESH_TEXTURE_LAYERS;
 pub use starter::{
     AssetManifest, AssetRegistry, BASELINE_TEXTURE_LAYERS, BakedAssetSummary, CustomSlotMeta, EnvironmentPreset,
