@@ -4,7 +4,7 @@
 //! which suits bark, leather, moss and stone. Gradients come from small fixed tables picked by the
 //! kit's integer hashes, so nothing here calls a transcendental function.
 
-use super::cellular::MAX_PERIOD;
+use super::cellular::{MAX_PERIOD, finite_or_zero};
 use super::{fade, lerp, value_noise2_periodic_xy};
 use manifold_core::rng::{hash2, hash3};
 
@@ -52,12 +52,13 @@ fn corner2(cell: [i32; 2], per: [i32; 2], key: [u32; 2], d: [f32; 2]) -> f32 {
 }
 
 /// Tileable 2-D gradient noise over `u, v in [0, 1)` with separate lattice periods along `u` and
-/// `v`, in `-1..=1` and exactly `0` on every lattice point.
+/// `v`, in `-1..=1` and exactly `0` on every lattice point. A non-finite `u` or `v` samples as
+/// `0.0`.
 pub fn gradient_noise2_periodic_xy(u: f32, v: f32, period_u: u32, period_v: u32, seed: u32) -> f32 {
     let per_u = period_u.clamp(1, MAX_PERIOD) as i32;
     let per_v = period_v.clamp(1, MAX_PERIOD) as i32;
-    let pu = u.rem_euclid(1.0) * per_u as f32;
-    let pv = v.rem_euclid(1.0) * per_v as f32;
+    let pu = finite_or_zero(u).rem_euclid(1.0) * per_u as f32;
+    let pv = finite_or_zero(v).rem_euclid(1.0) * per_v as f32;
     let x0 = pu.floor() as i32;
     let y0 = pv.floor() as i32;
     let dx = pu - x0 as f32;
@@ -87,8 +88,10 @@ fn corner3(ci: [i32; 3], o: [i32; 3], d: [f32; 3], seed: u32) -> f32 {
 }
 
 /// 3-D gradient noise on the unit lattice (not periodic), in `-1..=1` and exactly `0` on every
-/// lattice point. Sample it at `position * frequency` for mesh-space bakes.
+/// lattice point. Sample it at `position * frequency` for mesh-space bakes. A non-finite
+/// coordinate samples as `0.0`.
 pub fn gradient_noise3(p: [f32; 3], seed: u32) -> f32 {
+    let p = p.map(finite_or_zero);
     let c = [p[0].floor(), p[1].floor(), p[2].floor()];
     let d = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
     let ci = [c[0] as i32, c[1] as i32, c[2] as i32];

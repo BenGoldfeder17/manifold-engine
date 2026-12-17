@@ -30,6 +30,13 @@ impl Worley {
     }
 }
 
+/// A non-finite coordinate (NaN or an infinity) samples as `0.0`, so the noises always return
+/// finite values inside their documented ranges.
+#[inline]
+pub(super) fn finite_or_zero(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0.0 }
+}
+
 #[inline]
 fn unit(h: u32) -> f32 {
     (h >> 8) as f32 / 16_777_216.0
@@ -75,13 +82,14 @@ impl Nearest {
 ///
 /// `jitter` in `0..=1` (clamped) moves each point away from its cell centre: `0` gives a regular
 /// grid of square cells, `1` a fully irregular pattern. Distances are in lattice units, so a tile
-/// with unequal periods has stretched cells; divide `u` and `v` to taste.
+/// with unequal periods has stretched cells; divide `u` and `v` to taste. A non-finite `u` or `v`
+/// samples as `0.0`.
 pub fn worley2_periodic(u: f32, v: f32, period_u: u32, period_v: u32, jitter: f32, seed: u32) -> Worley {
     let per_u = period_u.clamp(1, MAX_PERIOD) as i32;
     let per_v = period_v.clamp(1, MAX_PERIOD) as i32;
     let jitter = if jitter.is_finite() { jitter.clamp(0.0, 1.0) } else { 0.0 };
-    let pu = u.rem_euclid(1.0) * per_u as f32;
-    let pv = v.rem_euclid(1.0) * per_v as f32;
+    let pu = finite_or_zero(u).rem_euclid(1.0) * per_u as f32;
+    let pv = finite_or_zero(v).rem_euclid(1.0) * per_v as f32;
     let x0 = pu.floor() as i32;
     let y0 = pv.floor() as i32;
     let fx = pu - x0 as f32;
@@ -114,8 +122,10 @@ pub fn worley2_periodic(u: f32, v: f32, period_u: u32, period_v: u32, jitter: f3
 }
 
 /// 3-D cellular noise on the unit lattice (not periodic), for mesh-space bakes: sample it at
-/// `position * frequency`. `jitter` as in [`worley2_periodic`].
+/// `position * frequency`. `jitter` as in [`worley2_periodic`]. A non-finite coordinate samples as
+/// `0.0`.
 pub fn worley3(p: [f32; 3], jitter: f32, seed: u32) -> Worley {
+    let p = p.map(finite_or_zero);
     let jitter = if jitter.is_finite() { jitter.clamp(0.0, 1.0) } else { 0.0 };
     let c = [p[0].floor(), p[1].floor(), p[2].floor()];
     let f = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
