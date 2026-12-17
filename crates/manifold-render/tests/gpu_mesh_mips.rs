@@ -156,7 +156,7 @@ fn a_far_checker_turns_grey_and_a_near_one_keeps_its_texels() {
     let ctx = match create_headless_context(BackendPreference::Auto) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     };

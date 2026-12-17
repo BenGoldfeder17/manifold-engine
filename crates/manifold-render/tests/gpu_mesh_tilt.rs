@@ -171,7 +171,7 @@ fn tilted_asymmetric_mesh_matches_the_cpu_tracer_in_plain_and_mirrored_charts() 
     let ctx = match create_headless_context(BackendPreference::Auto) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     };

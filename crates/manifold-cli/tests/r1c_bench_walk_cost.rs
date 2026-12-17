@@ -17,7 +17,7 @@ fn bench_usage_mentions_walk_cost() {
 #[test]
 fn bench_prints_walk_cost() {
     if let Err(err) = manifold_render::create_headless_context(manifold_render::BackendPreference::Auto) {
-        eprintln!("skipping bench_prints_walk_cost: {err}");
+        manifold_render::test_support::gpu_unavailable("bench_prints_walk_cost", &err);
         return;
     }
 

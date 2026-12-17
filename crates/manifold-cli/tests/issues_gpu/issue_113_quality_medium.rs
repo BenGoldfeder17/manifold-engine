@@ -96,9 +96,10 @@ fn shot_and_bench_accept_medium_and_name_it_in_errors() {
     );
     let err = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
-        let lower = err.to_ascii_lowercase();
-        if err.contains("FRAGMENT_WRITABLE_STORAGE") || lower.contains("adapter") || lower.contains("gpu") {
-            eprintln!("skipping the GPU half: {err}");
+        if manifold_render::test_support::cli_failure_is_skip(
+            "shot_and_bench_accept_medium_and_name_it_in_errors",
+            &err,
+        ) {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }

@@ -17,7 +17,7 @@ fn gpu_context_or_skip(name: &str) -> Option<GpuContext> {
     match create_headless_context(BackendPreference::Auto) {
         Ok(ctx) => Some(ctx),
         Err(err) => {
-            eprintln!("skipping {name}: {err}");
+            manifold_render::test_support::gpu_unavailable(name, &err);
             None
         }
     }

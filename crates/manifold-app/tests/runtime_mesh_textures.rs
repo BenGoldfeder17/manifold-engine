@@ -57,7 +57,7 @@ fn mesh_textures_added_at_runtime_are_uploaded() {
     let mut game = StandardGame::new("late texture", session);
     let mut opts = AppOptions { initial_size: (160, 90), ..AppOptions::default() };
     if let Err(e) = create_headless_context(opts.backend) {
-        eprintln!("skipping GPU test: {e}");
+        manifold_render::test_support::gpu_unavailable("GPU test", &e);
         return;
     }
     opts.render_config.upscale_mode = UpscaleMode::Bilinear;

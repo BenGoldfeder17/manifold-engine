@@ -12,7 +12,7 @@ fn render(format: wgpu::TextureFormat) -> Option<Vec<u8>> {
     let ctx = match create_headless_context(BackendPreference::Auto) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return None;
         }
     };

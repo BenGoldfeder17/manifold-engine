@@ -434,9 +434,12 @@ fn mismatch_rule_orders_kinds() {
 
 #[test]
 fn mesh_parity_agrees_in_plain_and_mirrored_charts() {
-    let Ok(ctx) = create_headless_context(BackendPreference::Auto) else {
-        eprintln!("skipping mesh_parity_agrees_in_plain_and_mirrored_charts: no hardware GPU");
-        return;
+    let ctx = match create_headless_context(BackendPreference::Auto) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            manifold_render::test_support::gpu_unavailable("mesh_parity_agrees_in_plain_and_mirrored_charts", &e);
+            return;
+        }
     };
 
     let (world, yard, room) = yard_and_mirrored_room();
@@ -527,9 +530,12 @@ fn mesh_parity_agrees_in_plain_and_mirrored_charts() {
 
 #[test]
 fn old_check_reports_kinds_and_keeps_its_ratio() {
-    let Ok(ctx) = create_headless_context(BackendPreference::Auto) else {
-        eprintln!("skipping old_check_reports_kinds_and_keeps_its_ratio: no hardware GPU");
-        return;
+    let ctx = match create_headless_context(BackendPreference::Auto) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            manifold_render::test_support::gpu_unavailable("old_check_reports_kinds_and_keeps_its_ratio", &e);
+            return;
+        }
     };
 
     let (world, yard, _room) = yard_and_mirrored_room();

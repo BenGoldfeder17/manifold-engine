@@ -31,7 +31,7 @@ fn decals_registered_and_stamped_at_runtime_are_drawn() {
     let mut game = StandardGame::new("late decal", session);
     let mut opts = AppOptions { initial_size: (160, 90), ..AppOptions::default() };
     if let Err(e) = create_headless_context(opts.backend) {
-        eprintln!("skipping GPU test: {e}");
+        manifold_render::test_support::gpu_unavailable("GPU test", &e);
         return;
     }
     opts.render_config.upscale_mode = UpscaleMode::Bilinear;

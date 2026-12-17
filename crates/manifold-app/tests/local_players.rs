@@ -200,7 +200,7 @@ fn mean_diff(shot: &[u8], y0: usize, h: usize, reference: &[u8]) -> f32 {
 #[test]
 fn a_two_player_headless_shot_shows_each_players_camera_in_its_half() {
     if let Err(e) = create_headless_context(manifold_render::BackendPreference::Auto) {
-        eprintln!("skipping GPU test: {e}");
+        manifold_render::test_support::gpu_unavailable("GPU test", &e);
         return;
     }
     let mut game = StandardGame::new("split", session());
