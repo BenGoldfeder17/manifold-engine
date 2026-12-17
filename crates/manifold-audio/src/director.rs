@@ -348,7 +348,7 @@ impl StemDeck {
                         }
                     }
                     if let Some(clip) = clips.get(&s.clip_id) {
-                        let x = clip.sample_stereo_at(t.cursor_secs, true);
+                        let x = clip.sample_stereo_stepped(t.cursor_secs, true, dt * clip.sample_rate as f64);
                         acc[0] += x[0] * s.gain;
                         acc[1] += x[1] * s.gain;
                     }

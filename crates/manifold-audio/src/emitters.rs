@@ -232,7 +232,7 @@ impl AudioCenter {
             e.gain += (e.gain_target - e.gain) * k;
             e.pan += (e.pan_target - e.pan) * k;
             let Some(clip) = self.clips.get(&e.clip_id) else { continue };
-            let s = clip.sample_stereo_at(e.cursor, true);
+            let s = clip.sample_stereo_stepped(e.cursor, true, dt * e.pitch as f64 * clip.sample_rate as f64);
             let dur = clip.duration_secs_f64();
             e.cursor += dt * e.pitch as f64;
             if dur > 0.0 && e.cursor >= dur {

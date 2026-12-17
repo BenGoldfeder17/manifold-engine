@@ -23,6 +23,7 @@ mod director;
 mod emitters;
 mod limiter;
 pub mod palette;
+mod resample;
 pub mod score;
 pub mod tools;
 
@@ -92,24 +93,6 @@ impl AudioClip {
     /// Clip length in seconds at full precision (used to wrap looping play positions).
     pub fn duration_secs_f64(&self) -> f64 {
         self.len_frames() as f64 / self.sample_rate.max(1) as f64
-    }
-
-    /// Linearly interpolated stereo sample at `time_secs`. Time is `f64` so that positions far
-    /// into a long clip still resolve to the right sample.
-    #[inline]
-    fn sample_stereo_at(&self, time_secs: f64, looping: bool) -> [f32; 2] {
-        let n = self.len_frames();
-        if n == 0 {
-            return [0.0, 0.0];
-        }
-        let pos = time_secs.max(0.0) * self.sample_rate as f64;
-        let idx_f = if looping { pos.rem_euclid(n as f64) } else { pos.min((n - 1) as f64) };
-        let i0 = (idx_f as usize).min(n - 1);
-        let i1 = if looping { (i0 + 1) % n } else { (i0 + 1).min(n - 1) };
-        let frac = idx_f.fract() as f32;
-        let l = self.samples_left[i0] + (self.samples_left[i1] - self.samples_left[i0]) * frac;
-        let r = self.samples_right[i0] + (self.samples_right[i1] - self.samples_right[i0]) * frac;
-        [l, r]
     }
 }
 
@@ -276,7 +259,7 @@ impl CrossfadeDeck {
             // Equal-power crossfade curve
             let g = (t.fade * FRAC_PI_2).sin();
             if let Some(clip) = clips.get(&t.clip_id) {
-                let s = clip.sample_stereo_at(t.cursor_secs, true);
+                let s = clip.sample_stereo_stepped(t.cursor_secs, true, dt * clip.sample_rate as f64);
                 out[0] += s[0] * t.base_gain * g;
                 out[1] += s[1] * t.base_gain * g;
                 let dur = clip.duration_secs_f64();
@@ -1300,7 +1283,7 @@ impl AudioCenter {
             // 3. Spatial SFX & 2D UI submixes
             let noise = self.next_white_noise();
             for v in &mut self.voices {
-                let s = synth_voice_sample(v, &self.clips, noise);
+                let s = synth_voice_sample(v, &self.clips, noise, dt64);
                 let bus_g = match v.bus {
                     AudioBus::Ui => ui_bus,
                     AudioBus::Ambience => amb_bus,
@@ -1532,7 +1515,8 @@ pub fn encode_wav_pcm16(interleaved: &[f32], sample_rate: u32, channels: u16) ->
     wav
 }
 
-fn synth_voice_sample(v: &ActiveVoice, clips: &HashMap<u16, Arc<AudioClip>>, noise: f32) -> [f32; 2] {
+/// One output frame of voice `v`; `dt` is the output frame time in seconds (`1 / sample rate`).
+fn synth_voice_sample(v: &ActiveVoice, clips: &HashMap<u16, Arc<AudioClip>>, noise: f32, dt: f64) -> [f32; 2] {
     let t64 = v.age * v.pitch as f64;
     let t = t64 as f32;
     match v.kind {
@@ -1540,7 +1524,7 @@ fn synth_voice_sample(v: &ActiveVoice, clips: &HashMap<u16, Arc<AudioClip>>, noi
             if let Some(clip) = clips.get(&id)
                 && !clip.is_empty()
             {
-                return clip.sample_stereo_at(t64, false);
+                return clip.sample_stereo_stepped(t64, false, dt * v.pitch as f64 * clip.sample_rate as f64);
             }
             let env = (-t * 7.0).exp();
             let s = (t * 660.0 * std::f32::consts::TAU).sin() * env * 0.4;
