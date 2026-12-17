@@ -119,3 +119,28 @@ fn the_player_and_npcs_in_a_are_not_pushed_by_the_body_standing_in_d() {
         assert!(pw.separate_npc_from_bodies(&s.world, in_d, 0.0, BODY_R, BODY_H, walk, None).blocked_by.is_some());
     }
 }
+
+/// The documented limit: a post in D that pokes 0.2 through D's door into B, just behind A's
+/// one-way door. D is folded onto A and left out whole, so from A only rays meet it (the walk
+/// looks again from B); overlap queries, the player and NPCs meet it once they are in B.
+#[test]
+fn a_body_poking_through_the_folded_door_is_met_by_rays_from_a_and_by_everything_from_b() {
+    let s = scene();
+    let mut pw = PhysicsWorld::new();
+    let post = ColliderShape::Cylinder { radius: 0.3, height: 1.0 };
+    let mut body = RigidBody::static_hitbox(0, None, Pose::new(s.d, 0.9, 0.5, 0.0), 0.0, post);
+    body.blocks_npcs = true;
+    let id = pw.add_body(body);
+    let hit = pw.cast_ray(&s.world, s.a, [0.5, 0.5, 0.3], [1.0, 0.0, 0.0], 2.0, None).expect("a hit");
+    assert_eq!((hit.body_id, hit.cell), (Some(id), s.b), "{hit:?}");
+    assert!((hit.dist - 0.5).abs() < 1e-3, "met at B's west edge: {hit:?}");
+
+    let q = OverlapQuery::default();
+    assert!(pw.overlap_circle(&s.world, s.a, [0.97, 0.5], 0.15, &q, |_| true).is_empty(), "the limit");
+    assert_eq!(pw.overlap_circle(&s.world, s.b, [0.1, 0.5], 0.15, &q, |_| true).len(), 1);
+    let in_b = Pose::new(s.b, 0.1, 0.5, 0.0);
+    let out = pw.separate_player_from_bodies(&s.world, in_b, &mut CharacterPhysics::default(), BODY_R, BODY_H);
+    assert!(out.x > 0.1, "the player in B is pushed out of the post: {out:?}");
+    let walk = MotionBody { radius: BODY_R * 0.85, height: BODY_H };
+    assert_eq!(pw.separate_npc_from_bodies(&s.world, in_b, 0.0, BODY_R, BODY_H, walk, None).blocked_by, Some(id));
+}

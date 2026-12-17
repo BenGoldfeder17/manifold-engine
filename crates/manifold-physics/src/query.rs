@@ -116,10 +116,16 @@ pub struct OverlapQuery {
     /// A cell that lands on the square of a cell fewer steps out is not looked in: it is another
     /// place that a one-way or overwritten link (from two steps out) or a loop round a corner
     /// where more than four cells meet (from three) folds onto a nearer one, and its bodies are
-    /// not where it lands. What remains round such a corner: two cells two or more steps out
-    /// can land on one square beside it and both are looked in, and a cell that only touches
-    /// the corner can be left out; positions across that corner are approximate. A cap of 1
-    /// rules both out.
+    /// not where it lands. Such a cell is left out whole, so a body standing in it is missed
+    /// also where it really pokes through a door into a cell next to the query cell: with A's
+    /// east door leading one way into B's west side and B's west side leading on to D, a post
+    /// in D close enough to that door to reach into B is not met by a shape in A that reaches
+    /// over A's east edge into B, only by queries in B (rays are not affected: they look again
+    /// from each cell they enter). Keep bodies behind the arrival side of a one-way door further
+    /// from it than their own reach. What remains round a corner where more than four cells
+    /// meet: two cells two or more steps out can land on one square beside it and both are
+    /// looked in, and a cell that only touches the corner can be left out; positions across
+    /// that corner are approximate. A cap of 1 rules both out.
     pub max_steps: Option<u32>,
 }
 
