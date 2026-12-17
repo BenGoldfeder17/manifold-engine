@@ -1157,10 +1157,13 @@ fn phys_resolve_step(
         let tp_in = pp_ray_tp(pp);
         let gstep = glass_shadow_step(step.index, step.extra, sec_pos, *r_d, sec_t, tp_in, false, vec3<f32>(0.0), 0.0);
         if (gstep.transmitted) {
-          (*pp).spec = (*pp).spec + tp_in * mesh_tri_material_emission(step.extra);
+          (*pp).spec = (*pp).spec + tp_in * mesh_tri_material_emission(step.index, step.extra, sec_pos);
+          let n2 = dot(step.n, step.n);
+          let cos_i = select(1.0, clamp(abs(dot(step.n, *r_d)) * inverseSqrt(n2), 0.0, 1.0), n2 > 1.0e-12);
+          let tp_out = gstep.tp * thin_card_fresnel_scale(step.extra, cos_i);
           pp_set_ray_count(pp, pp_ray_count(pp) + 1u);
-          pp_set_ray_tp(pp, gstep.tp);
-          if (max(gstep.tp.r, max(gstep.tp.g, gstep.tp.b)) < 0.01) {
+          pp_set_ray_tp(pp, tp_out);
+          if (max(tp_out.r, max(tp_out.g, tp_out.b)) < 0.01) {
             // Nothing visible gets through the stack: end with no hit behind it.
             (*pp).slot_b.packed_meta = ((*pp).slot_b.packed_meta & ~(3u << 24u)) | (SLOT_EMPTY << 24u);
             end_job(pp, PHYS_OUTCOME_SHADOWED);
