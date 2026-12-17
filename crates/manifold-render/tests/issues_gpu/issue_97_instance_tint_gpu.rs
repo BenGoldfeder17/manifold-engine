@@ -17,8 +17,7 @@ use manifold_render::reference::{
     EngineUnits, RefCamera, RefConfig, RefCrop, RefEnvironment, RefPose, ref_scene_from_pose, render_reference,
 };
 use manifold_render::test_support::{
-    gpu_context_or_skip, manual_exposure, physical_context_or_skip, read_resolved_linear, render_frames,
-    renderer_for,
+    gpu_context_or_skip, manual_exposure, physical_context_or_skip, read_resolved_linear, render_frames, renderer_for,
 };
 use manifold_render::{
     DebugView, FrameScene, GBufferSample, QualityPreset, RayQuality, RenderConfig, ShadingModel, UpscaleMode,
@@ -168,7 +167,12 @@ fn tint_scene() -> (World, u32, SkySettings, AssetRegistry) {
     pb.set_texture(0);
     let (lo, hi) = (0.05f32, 0.95f32);
     pb.add_quad_uv(
-        [[lo, lo, TINT_PLATE_Z], [hi, lo, TINT_PLATE_Z], [hi, hi, TINT_PLATE_Z], [lo, hi, TINT_PLATE_Z]],
+        [
+            [lo, lo, TINT_PLATE_Z],
+            [hi, lo, TINT_PLATE_Z],
+            [hi, hi, TINT_PLATE_Z],
+            [lo, hi, TINT_PLATE_Z],
+        ],
         [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
         [0.0, 0.0, 1.0],
         [0.9, 0.9, 0.9, 1.0],
@@ -300,7 +304,9 @@ fn a_tint_above_one_is_clamped_after_the_texture_on_the_gpu_and_in_the_reference
     // green (0.81 against 0.54 sRGB); clamping first would give about 1.3 (0.6 against 0.54).
     let gpu_rg = gpu[0] / gpu[1];
     let ref_rg = reference[0] / reference[1];
-    println!("issue 97 tint above 1: GPU {gpu:.0?}, reference {reference:.0?} cd/m2; red / green {gpu_rg:.3} / {ref_rg:.3}");
+    println!(
+        "issue 97 tint above 1: GPU {gpu:.0?}, reference {reference:.0?} cd/m2; red / green {gpu_rg:.3} / {ref_rg:.3}"
+    );
     assert!(gpu_rg > 2.0, "GPU: red is clamped after the texture ({gpu_rg:.3})");
     assert!((ref_rg / gpu_rg - 1.0).abs() < 0.08, "reference red / green {ref_rg:.3} against the GPU's {gpu_rg:.3}");
 }
