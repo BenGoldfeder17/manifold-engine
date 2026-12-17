@@ -98,7 +98,7 @@ pub fn extended_64_material_defs() -> Vec<MaterialAssetDef> {
         mk(mat::DEEP_WATER, "deep_water", "nature", "Deep Abyssal Ocean Caustic Water", [0.04, 0.22, 0.40], [0.18, 0.56, 0.74], 0.03, 0.14, 1.4, [0.0; 3]),
         mk(mat::FROZEN_POND, "frozen_pond", "nature", "Skating-Rink Clear Frozen Pond Ice", [0.68, 0.88, 0.98], [0.90, 0.97, 1.0], 0.05, 0.10, 1.0, [0.0; 3]),
         mk(mat::MUD_WET, "mud_wet", "nature", "Glossy Rain-Soaked Marshland Mud", [0.24, 0.17, 0.11], [0.14, 0.10, 0.07], 0.26, 0.04, 2.2, [0.0; 3]),
-        mk(mat::AUTUMN_LEAVES, "autumn_leaves", "nature", "Fallen Crimson & Amber Autumn Leaves", [0.30, 0.20, 0.11], [0.50, 0.30, 0.12], 0.88, 0.0, 2.3, [0.0; 3]),
+        mk(mat::AUTUMN_LEAVES, "autumn_leaves", "nature", "Brown Autumn Leaf Litter", [0.30, 0.20, 0.11], [0.50, 0.30, 0.12], 0.88, 0.0, 2.3, [0.0; 3]),
         mk(mat::PINE_NEEDLES, "pine_needles", "nature", "Conifer Woodland Pine Needle Floor", [0.34, 0.24, 0.14], [0.22, 0.30, 0.14], 0.92, 0.0, 2.2, [0.0; 3]),
         mk(mat::CORAL_PINK, "coral_pink", "nature", "Porous Tropical Pink Reef Coral", [0.90, 0.44, 0.48], [0.66, 0.24, 0.32], 0.82, 0.0, 2.6, [0.0; 3]),
         mk(mat::VOLCANIC_ASH, "volcanic_ash", "nature", "Charcoal Caldera Volcanic Ash Drift", [0.18, 0.18, 0.20], [0.30, 0.29, 0.31], 0.94, 0.0, 2.0, [0.0; 3]),

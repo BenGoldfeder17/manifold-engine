@@ -91,7 +91,7 @@ pub fn builtin_material_defs() -> Vec<MaterialAssetDef> {
         mk(mat::GOLD_LEAF, "gold_leaf", "metals", "Burnished Gilded Brass & Gold Leaf", [0.92, 0.74, 0.24], [0.62, 0.45, 0.12], 0.18, 0.96, 1.1, [0.0; 3]),
         mk(mat::CARBON_FIBER, "carbon_fiber", "scifi", "Aerospace Twill-Weave Carbon Fiber", [0.14, 0.15, 0.17], [0.26, 0.28, 0.32], 0.24, 0.35, 1.7, [0.0; 3]),
         mk(mat::SCIFI_HULL, "scifi_hull", "scifi", "Starship Modular Bulkhead Hull Plating", [0.70, 0.73, 0.78], [0.24, 0.27, 0.32], 0.30, 0.65, 1.8, [0.10, 0.60, 0.95]),
-        mk(mat::GRASS_TURF, "grass_turf", "nature", "Lush Courtyard Botanical Lawn Turf", [0.23, 0.30, 0.14], [0.36, 0.33, 0.19], 0.92, 0.0, 2.1, [0.0; 3]),
+        mk(mat::GRASS_TURF, "grass_turf", "nature", "Muted Olive Lawn Turf", [0.23, 0.30, 0.14], [0.36, 0.33, 0.19], 0.92, 0.0, 2.1, [0.0; 3]),
         mk(mat::DIRT_GRAVEL, "dirt_gravel", "nature", "Compacted Earth & Pebbled Gravel", [0.36, 0.28, 0.20], [0.48, 0.44, 0.39], 0.93, 0.0, 2.3, [0.0; 3]),
         mk(mat::LAVA_EMBER, "lava_ember", "nature", "Cracked Basalt Crust & Molten Magma", [0.12, 0.11, 0.13], [1.0, 0.36, 0.04], 0.85, 0.0, 2.6, [2.8, 0.85, 0.10]),
         // 32..39: Expanded Architectural & Luxury Stone
