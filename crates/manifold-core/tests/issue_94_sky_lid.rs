@@ -3,6 +3,7 @@
 
 use manifold_core::builder::WorldBuilder;
 use manifold_core::consts::mat;
+use manifold_core::follow::{CAMERA_CLEARANCE, walk_segment};
 use manifold_core::march::{Surf, clear_line, march};
 use manifold_core::world::{CellId, EdgeKind, LevelMeta, Plane, World};
 
@@ -74,4 +75,20 @@ fn sight_lines_follow_the_lid_rule() {
     assert!(!clear_line(&world, c0, [0.5, 0.5, 1.0], [1.5, 0.5, 2.0]));
     // Falling from above the lower lid into the cell: never stopped by a lid.
     assert!(clear_line(&world, c0, [0.5, 0.5, 2.5], [1.5, 0.5, 1.0]));
+}
+
+#[test]
+fn a_rising_camera_boom_is_pulled_in_by_a_lower_lid() {
+    // A follow camera's legs stop at sky lids like at any ceiling: a boom that rises past the
+    // lower lid ends `CAMERA_CLEARANCE` (along the lid's normal) before the edge where it enters.
+    let (world, c0, c1) = pair((mat::SKY, 3.0), (mat::SKY, 1.4));
+    let d = unit([1.0, 0.0, 1.0]);
+    let leg = walk_segment(&world, c0, [0.5, 0.5, 1.0], d, 3.0, CAMERA_CLEARANCE).unwrap();
+    assert!(leg.blocked, "{leg:?}");
+    assert_eq!(leg.cell, c0);
+    let want = 0.5 / d[0] - CAMERA_CLEARANCE / d[2];
+    assert!((leg.reach - want).abs() < 1.0e-4, "reach {} should be {want}", leg.reach);
+    // Below the lower lid the boom passes into the next cell.
+    let low = walk_segment(&world, c0, [0.5, 0.5, 0.5], unit([1.0, 0.0, 0.2]), 0.8, CAMERA_CLEARANCE).unwrap();
+    assert!(!low.blocked && low.cell == c1, "{low:?}");
 }
