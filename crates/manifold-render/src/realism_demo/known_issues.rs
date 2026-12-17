@@ -76,8 +76,9 @@ impl KnownIssue {
     }
 }
 
-/// Where and when [`KNOWN_ISSUES`] was measured.
-pub const KNOWN_ISSUES_MEASURED_ON: &str = "NVIDIA GeForce RTX 5060 Ti, Vulkan, 2026-12-17";
+/// Where and when [`KNOWN_ISSUES`] was measured: the adapter, the backend, the date and the
+/// source tree (the commit whose renderer was measured).
+pub const KNOWN_ISSUES_MEASURED_ON: &str = "NVIDIA GeForce RTX 5060 Ti, Vulkan, 2026-12-17, merged tree ee30ad4";
 
 /// The measurements known to fail, per profile (measured with the budget set in both profiles
 /// and with `--set all` in the reduced one). Each fails at the full profile's settings too, or
