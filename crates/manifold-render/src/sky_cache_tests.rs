@@ -732,3 +732,118 @@ fn issue_106_a_cloud_in_front_of_the_sun_dims_it() {
         assert!((unshaded / open_lux - 1.0).abs() < 0.05, "{model:?}: {unshaded} against {open_lux}");
     }
 }
+
+// Issue #105/#106 follow-up: the CPU reference's sun (`ref_sun_from_settings`) is the direct light
+// the renderer writes: the moon in the slot after sunset, and the cloud-dimmed sun or moon.
+
+/// The direct light the renderer wrote for `sky`, as the reference reads it, against what
+/// `ref_sun_from_settings` says. Returns the reference's sun.
+fn assert_reference_sun_matches(sky: &SkySettings, what: &str) -> Option<crate::reference::RefSun> {
+    let mut cache = SkyCache::default();
+    let _ = apply(&mut cache, sky);
+    let renderer = crate::reference::ref_sun_from_sky_frame(&cache.last_info().expect("a frame"));
+    let reference = crate::reference::ref_sun_from_settings(sky);
+    match (renderer, reference) {
+        (None, None) => {}
+        (Some(r), Some(c)) => {
+            for k in 0..3 {
+                assert!((r.dir_root[k] - c.dir_root[k]).abs() < 1.0e-5, "{what}: direction {r:?} against {c:?}");
+                let (a, b) = (r.radiance[k], c.radiance[k]);
+                assert!((a - b).abs() <= 1.0e-4 * a.abs().max(b.abs()), "{what}: radiance {r:?} against {c:?}");
+            }
+            assert!((r.angular_radius - c.angular_radius).abs() < 1.0e-6, "{what}: radius {r:?} against {c:?}");
+        }
+        (r, c) => panic!("{what}: the renderer's sun is {r:?}, the reference's is {c:?}"),
+    }
+    reference
+}
+
+#[test]
+fn reference_sun_matches_the_renderer_by_day() {
+    for model in [SkyModel::Physical, SkyModel::Gradient] {
+        for el in [10.0, 35.0, 80.0] {
+            let mut sky = physical_sky(el);
+            sky.model = model;
+            let sun = assert_reference_sun_matches(&sky, &format!("{model:?} {el} degrees"));
+            assert!(sun.is_some_and(|s| s.radiance[1] > 0.0), "{model:?} {el}: a daytime sun");
+        }
+    }
+}
+
+#[test]
+fn reference_sun_matches_the_renderer_under_clouds() {
+    for model in [SkyModel::Physical, SkyModel::Gradient] {
+        for coverage in [0.0, 0.5, 1.0] {
+            let mut dimmed = 0;
+            let mut clear = None;
+            let mut darkest = f32::MAX;
+            for az in (0..360).step_by(15) {
+                let mut sky = cloudy(model, coverage);
+                sky.sun_dir = dir_from_el_az(40.0, az as f32);
+                let what = format!("{model:?} coverage {coverage} azimuth {az}");
+                let sun = assert_reference_sun_matches(&sky, &what).expect("the sun is up and the clouds let some through");
+                let shade = crate::clouds::light_shade(&sky.clouds, sky.sun_dir);
+                darkest = darkest.min(shade);
+                let mut open = sky;
+                open.clouds.shade_sun = false;
+                let full = crate::reference::ref_sun_from_settings(&open).unwrap();
+                let ratio = sun.radiance[1] / full.radiance[1];
+                assert!((ratio - shade).abs() < 1.0e-4, "{what}: the reference sun is dimmed by {ratio}, not {shade}");
+                if shade < 0.999 {
+                    dimmed += 1;
+                } else {
+                    clear = Some(az);
+                }
+            }
+            match coverage {
+                c if c == 0.0 => assert_eq!(dimmed, 0, "{model:?}: no coverage, no dimming"),
+                c if c == 1.0 => assert!(darkest < 0.3, "{model:?}: an overcast sky dims the sun to {darkest}"),
+                _ => assert!(dimmed > 0 && clear.is_some(), "{model:?}: half cover dims some directions ({dimmed})"),
+            }
+        }
+    }
+}
+
+#[test]
+fn reference_sun_matches_the_renderer_in_twilight() {
+    for el in [8.0, 2.0, 0.5, -0.5, -4.0, -8.0] {
+        let sky = physical_sky(el);
+        let sun = assert_reference_sun_matches(&sky, &format!("twilight {el} degrees"));
+        assert_eq!(sun.is_some(), el > 0.0, "{el}: the sun is the direct light only above the horizon");
+    }
+}
+
+#[test]
+fn reference_sun_matches_the_renderer_at_night_with_a_moon() {
+    // The moon takes the slot once the sun is down ...
+    for (sun_el, moon_el) in [(-8.0, 50.0), (-40.0, 20.0), (-1.0, 70.0)] {
+        let sky = moonlit(sun_el, moon_el);
+        let moon = assert_reference_sun_matches(&sky, &format!("moon {moon_el}, sun {sun_el}")).expect("moonlight");
+        let want = dir_from_el_az(moon_el, 140.0);
+        for k in 0..3 {
+            assert!((moon.dir_root[k] - want[k]).abs() < 1.0e-5, "the reference sun is the moon: {moon:?}");
+        }
+        assert!((moon.angular_radius - 0.0045).abs() < 1.0e-6, "{moon:?}");
+    }
+    // ... and the moon under a cloud is dimmed like the sun is.
+    let mut clouded = moonlit(-8.0, 50.0);
+    clouded.clouds.coverage = 1.0;
+    let mut dimmed = 0;
+    for az in (0..360).step_by(20) {
+        clouded.moon.dir = dir_from_el_az(50.0, az as f32);
+        let moon = assert_reference_sun_matches(&clouded, &format!("clouded moon, azimuth {az}"));
+        let open = SkySettings { clouds: manifold_core::world::CloudLayer { shade_sun: false, ..clouded.clouds }, ..clouded };
+        if let (Some(m), Some(o)) = (moon, crate::reference::ref_sun_from_settings(&open)) {
+            dimmed += usize::from(m.radiance[1] < 0.9 * o.radiance[1]);
+        }
+    }
+    assert!(dimmed > 0, "some moon directions lie behind cloud");
+    // A moon that is off, or below the horizon, leaves no direct light; by day the sun wins.
+    let mut off = moonlit(-8.0, 50.0);
+    off.moon.enabled = false;
+    assert!(assert_reference_sun_matches(&off, "moon off").is_none());
+    assert!(assert_reference_sun_matches(&moonlit(-8.0, -10.0), "moon below the horizon").is_none());
+    let day = assert_reference_sun_matches(&moonlit(35.0, 50.0), "sun and moon up").unwrap();
+    let sun_only = assert_reference_sun_matches(&physical_sky(35.0), "sun").unwrap();
+    assert_eq!(day.dir_root, sun_only.dir_root);
+}

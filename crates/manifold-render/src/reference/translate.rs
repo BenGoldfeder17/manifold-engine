@@ -228,37 +228,61 @@ pub fn ref_sun_from_sky_frame(info: &SkyFrameInfo) -> Option<RefSun> {
     Some(RefSun { dir_root, angular_radius: r, radiance: info.sun_radiance })
 }
 
-/// Translate [`SkySettings`] into an analytic [`RefSun`] matching `env.rs::sun_block` (for
-/// `SkyModel::Gradient`) or `Atmosphere::sun` (for `SkyModel::Physical`).
+/// Translate [`SkySettings`] into an analytic [`RefSun`] matching what the renderer lights the
+/// scene's direct light with: `env.rs::sun_block` (for `SkyModel::Gradient`) or
+/// `Atmosphere::sun` (for `SkyModel::Physical`), with the moon in the direct-light slot once the
+/// sun gives none (`SkySettings::moon`, `SkyModel::Physical` only: below the horizon or at zero
+/// lux), and the direct light dimmed by the cloud in front of it (`SkySettings::clouds`,
+/// `shade_sun`; `SkyModel::Gradient` and `SkyModel::Physical`).
 ///
-/// Returns `None` when `!sky.enabled`, the sun direction is on or below the horizon (`z <= 0`), or
-/// `sun_illuminance_lux` is non-finite or `<= 0`. A non-finite or `<= 0` angular radius falls back
-/// to `SkySettings::default().sun_angular_radius` (as `env.rs::sun_block` does).
+/// Returns `None` when `!sky.enabled`, or when there is no direct light: the sun direction is on
+/// or below the horizon (`z <= 0`) or `sun_illuminance_lux` is non-finite or `<= 0` (and, with
+/// `SkyModel::Physical`, no moon is up to take over). A non-finite or `<= 0` angular radius falls
+/// back to `SkySettings::default().sun_angular_radius` (as `env.rs::sun_block` does).
 pub fn ref_sun_from_settings(sky: &SkySettings) -> Option<RefSun> {
     if !sky.enabled {
         return None;
     }
     let dir = sanitize_sun_dir(sky.sun_dir);
-    if dir[2] <= 0.0 || !sky.sun_illuminance_lux.is_finite() || sky.sun_illuminance_lux <= 0.0 {
-        return None;
-    }
+    let lux_ok = sky.sun_illuminance_lux.is_finite() && sky.sun_illuminance_lux > 0.0;
     let def = SkySettings::default();
     let r = if sky.sun_angular_radius.is_finite() && sky.sun_angular_radius > 0.0 {
         sky.sun_angular_radius
     } else {
         def.sun_angular_radius
     };
-    if sky.model == SkyModel::Physical {
+    let sun = if sky.model == SkyModel::Physical {
         let atm = Atmosphere::new(AtmosphereParams::from_sky(sky));
-        let s = atm.sun(dir, sky.sun_illuminance_lux, r.clamp(1.0e-4, 0.1));
-        if s.illuminance_lux <= 0.0 || !s.radiance.iter().all(|v| v.is_finite() && *v >= 0.0) {
+        let radius = r.clamp(1.0e-4, 0.1);
+        let sun = (dir[2] > 0.0 && lux_ok)
+            .then(|| atm.sun(dir, sky.sun_illuminance_lux, radius))
+            .filter(|s| s.illuminance_lux > 0.0 && s.radiance.iter().all(|v| v.is_finite() && *v >= 0.0))
+            .map(|s| RefSun { dir_root: s.dir, angular_radius: radius, radiance: s.radiance });
+        // One direct light: the moon takes the slot once the sun gives none (`Environment::apply`).
+        sun.or_else(|| {
+            let (m, moon_radius) = crate::night_sky::moon_direct(&atm, &sky.moon)?;
+            m.radiance
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0)
+                .then_some(RefSun { dir_root: m.dir, angular_radius: moon_radius.min(0.1), radiance: m.radiance })
+        })?
+    } else {
+        if dir[2] <= 0.0 || !lux_ok {
             return None;
         }
-        return Some(RefSun { dir_root: s.dir, angular_radius: r.clamp(1.0e-4, 0.1), radiance: s.radiance });
+        let col_srgb = if sky.sun_color.iter().all(|v| v.is_finite()) { sky.sun_color } else { def.sun_color };
+        let lin = srgb_pow22(col_srgb);
+        RefSun::from_illuminance(dir, r, sky.sun_illuminance_lux, lin)
+    };
+    // A cloud in front of the direct light dims it, the disc and the lux alike.
+    let shade = crate::clouds::light_shade(&sky.clouds, sun.dir_root);
+    if shade < 1.0 {
+        if shade <= 0.0 {
+            return None;
+        }
+        return Some(RefSun { radiance: sun.radiance.map(|v| v * shade), ..sun });
     }
-    let col_srgb = if sky.sun_color.iter().all(|v| v.is_finite()) { sky.sun_color } else { def.sun_color };
-    let lin = srgb_pow22(col_srgb);
-    Some(RefSun::from_illuminance(dir, r, sky.sun_illuminance_lux, lin))
+    Some(sun)
 }
 
 /// Borrow the mesh texture layers from an [`AssetRegistry`] as [`RefTextures`].
