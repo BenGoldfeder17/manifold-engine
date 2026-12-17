@@ -49,7 +49,6 @@ pub(crate) struct PostTracker {
     last_time: Option<f32>,
     auto_last_frame: bool,
     last_cpu_ev100: Option<f32>,
-    warned_stylised: bool,
     frame: Option<AutoExposureFrame>,
     post: Option<PostEffectsState>,
 }
@@ -71,12 +70,8 @@ impl PostTracker {
             self.last_time = Some(post.time);
         }
         if !physical {
-            if matches!(post.exposure_mode, ExposureMode::Auto(_)) && !self.warned_stylised {
-                self.warned_stylised = true;
-                eprintln!(
-                    "manifold-render: warning: ExposureMode::Auto needs physical shading; using Fixed (warned once)"
-                );
-            }
+            // Stylised frames ignore the exposure mode, silently: a game that supports both
+            // shading models keeps one post state.
             self.auto_last_frame = false;
             self.frame = None;
             return None;

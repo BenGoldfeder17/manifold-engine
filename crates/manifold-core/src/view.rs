@@ -740,7 +740,10 @@ pub enum GameStatus {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ExposureMode {
-    /// Physical mode: Manual at `manifold_render::DEFAULT_PHYSICAL_EV100` (9.0), warned once.
+    /// "Not set". Stylised mode needs nothing more. In physical mode the renderer exposes it as
+    /// Manual at `manifold_render::DEFAULT_PHYSICAL_EV100` (9.0, a lit interior), which is about
+    /// six stops too bright for a sunlit scene (EV100 15) and is warned once; the app replaces it
+    /// with automatic exposure before drawing ([`PostEffectsState::for_physical`]).
     #[default]
     Fixed,
     /// Camera exposure value at ISO 100: exposure = 1 / (1.2 * 2^ev100).
@@ -750,12 +753,20 @@ pub enum ExposureMode {
 }
 
 /// Automatic exposure (`ExposureMode::Auto`), physical shading only. Every field has a default.
+///
+/// The meter aims the image at middle grey whatever the light, so the limits decide what stays
+/// dark or bright. Rough EV100 of a scene exposed to middle grey: full sun 15, overcast 12,
+/// sunset 10, a lit room 5 to 8, street lights 3, full moon -2. With the default limits (-4 to
+/// 16) a moonlit night is brightened until it looks like day; raise `min_ev100` to keep night
+/// dark ([`AutoExposure::day_night`]), and lower `max_ev100` to let bright scenes glare.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoExposure {
     /// EV added to the result: +1 doubles image brightness. Applied after the clamp. Default 0.
     pub compensation_ev: f32,
-    /// Range the metered EV100 is clamped to. Defaults -4 and 16.
+    /// Range the metered EV100 is clamped to. Defaults -4 and 16. A scene darker than `min_ev100`
+    /// is not brightened further (it renders dark); one brighter than `max_ev100` is not darkened
+    /// further (it renders bright).
     pub min_ev100: f32,
     pub max_ev100: f32,
     /// Adaptation rates in 1/s: per frame, `1 - exp(-dt * speed)` of the gap closes. `speed_up` when
@@ -832,6 +843,28 @@ pub fn exposure_meter_tiles(luminance: &[f32], width: u32, height: u32) -> Vec<[
 }
 
 impl AutoExposure {
+    /// These settings with the metered EV100 kept between `min_ev100` and `max_ev100`.
+    pub fn with_range(self, min_ev100: f32, max_ev100: f32) -> Self {
+        Self { min_ev100, max_ev100, ..self }
+    }
+
+    /// Outdoor daytime only (EV100 8 to 16): shade and dusk are brightened, nothing darker is.
+    pub fn daylight() -> Self {
+        Self::default().with_range(8.0, 16.0)
+    }
+
+    /// A world with a day and a night, or lit and unlit places (EV100 2 to 16): anything darker
+    /// than a dim street stays dark, so moonlight reads as night instead of a grey day. This is
+    /// what [`PostEffectsState::for_physical`] uses.
+    pub fn day_night() -> Self {
+        Self::default().with_range(2.0, 16.0)
+    }
+
+    /// Interiors (EV100 2 to 12): a window or doorway to full sun is left to glare.
+    pub fn interior() -> Self {
+        Self::default().with_range(2.0, 12.0)
+    }
+
     /// Out-of-range values repaired: non-finite fields take the default; compensation_ev clamped
     /// to -12..=12; min/max clamped to -10..=24 and swapped if reversed; speeds clamped to
     /// 0..=100; cuts clamped to 0..=1 and reset to (0, 1) unless low < high.
@@ -971,7 +1004,9 @@ impl Default for PostEffectsState {
 
 impl PostEffectsState {
     /// Preset for physical shading: AgX, auto exposure, physical bloom at 0.04, no vignette,
-    /// CleanModern profile; everything else default.
+    /// CleanModern profile; everything else default. Its auto exposure has the full default
+    /// range (see [`AutoExposure`]); [`PostEffectsState::for_physical`] is the same look with
+    /// [`AutoExposure::day_night`] limits and is what the app applies by itself.
     pub fn photographic() -> Self {
         Self {
             tone_mapper: ToneMapper::Agx,
@@ -981,6 +1016,44 @@ impl PostEffectsState {
             vignette: 0.0,
             ..Self::default()
         }
+    }
+
+    /// Whether the fields [`PostEffectsState::photographic`] sets apart from exposure
+    /// (`tone_mapper`, `bloom_intensity`, `bloom_mode`, `vignette`) are all still at their
+    /// [`PostEffectsState::default`] values, which were chosen for stylised shading.
+    pub fn is_default_look(&self) -> bool {
+        let def = Self::default();
+        self.tone_mapper == def.tone_mapper
+            && self.bloom_mode == def.bloom_mode
+            && self.bloom_intensity == def.bloom_intensity
+            && self.vignette == def.vignette
+    }
+
+    /// This state with what was left unset given values that suit physical shading. The app
+    /// applies it to the session's post state on every physical frame (unless the game opts
+    /// out), so `--shading physical` starts from a usable image:
+    ///
+    /// - `exposure_mode` [`ExposureMode::Fixed`] ("not set") becomes
+    ///   `Auto(AutoExposure::day_night())`. `Manual` and `Auto` are kept as they are.
+    /// - If [`PostEffectsState::is_default_look`], the look is [`PostEffectsState::photographic`]'s:
+    ///   AgX, physical bloom at 0.04, no vignette. A state with any of those four fields changed
+    ///   keeps all four.
+    ///
+    /// `profile`, `time`, `exposure` (compensation), white balance, `glitch`, `threat` and
+    /// `snow` are always kept. Calling it twice changes nothing more.
+    pub fn for_physical(self) -> Self {
+        let mut out = self;
+        if matches!(self.exposure_mode, ExposureMode::Fixed) {
+            out.exposure_mode = ExposureMode::Auto(AutoExposure::day_night());
+        }
+        if self.is_default_look() {
+            let look = Self::photographic();
+            out.tone_mapper = look.tone_mapper;
+            out.bloom_intensity = look.bloom_intensity;
+            out.bloom_mode = look.bloom_mode;
+            out.vignette = look.vignette;
+        }
+        out
     }
 
     /// The white-balance matrix of this state, or `None` when it is the identity

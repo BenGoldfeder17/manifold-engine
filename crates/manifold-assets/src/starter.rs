@@ -4208,6 +4208,8 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
         post_profile: PostProfile::CleanModern,
         sky: SkySettings {
             enabled: true,
+            // The shipped level file's sun (the default was 2.6 when it was baked).
+            sun_intensity: 2.6,
             ..SkySettings::default()
         },
         fog_color: [0.06, 0.08, 0.11],
@@ -4656,6 +4658,8 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
         post_profile: PostProfile::RetroCamcorder,
         sky: SkySettings {
             enabled: false,
+            // The shipped level file's sun (the default was 2.6 when it was baked).
+            sun_intensity: 2.6,
             ..SkySettings::default()
         },
         fog_color: [0.05, 0.045, 0.028],
@@ -4983,6 +4987,8 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
         post_profile: PostProfile::HighContrastSciFi,
         sky: SkySettings {
             enabled: false,
+            // The shipped level file's sun (the default was 2.6 when it was baked).
+            sun_intensity: 2.6,
             ..SkySettings::default()
         },
         fog_color: [0.02, 0.05, 0.09],
@@ -5494,6 +5500,8 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
         post_profile: PostProfile::CinematicFilmic,
         sky: SkySettings {
             enabled: false,
+            // The shipped level file's sun (the default was 2.6 when it was baked).
+            sun_intensity: 2.6,
             ..SkySettings::default()
         },
         fog_color: [0.06, 0.032, 0.020],

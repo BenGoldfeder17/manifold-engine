@@ -225,6 +225,8 @@ impl Renderer {
                 time_mark(&mut ctx, PassId::Probe, PassSpan::First);
             }
             self.probes.encode(&mut ctx, &shared);
+            // Timed with the probes (`PassId::Probe`): both are physical-only side walks.
+            self.fog_shafts.encode(&mut ctx, &shared);
             if ctx.shading == ShadingModel::Physical {
                 time_mark(&mut ctx, PassId::Probe, PassSpan::Last);
             }
@@ -862,6 +864,10 @@ impl Renderer {
                         wgpu::BindGroupEntry {
                             binding: 13,
                             resource: wgpu::BindingResource::Sampler(self.environment.sampler()),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 14,
+                            resource: wgpu::BindingResource::TextureView(self.fog_shafts.resolve_view()),
                         },
                     ],
                 });

@@ -91,6 +91,22 @@ fn fog_inscatter(d: vec3<f32>) -> vec3<f32> {
   return ins * max(env.fog.rgb, vec3<f32>(0.0));
 }
 
+// The sun-glow part of `fog_inscatter` alone (zero without a glow), tinted by fog albedo.
+fn fog_inscatter_sun(d: vec3<f32>) -> vec3<f32> {
+  let gg = env.fog_height.z;
+  if (gg == 0.0 || !(env.sun_radiance.w > 0.0)) {
+    return vec3<f32>(0.0);
+  }
+  let s_len2 = dot(env.sun_dir_radius.xyz, env.sun_dir_radius.xyz);
+  if (!(s_len2 > 1.0e-12)) {
+    return vec3<f32>(0.0);
+  }
+  let s_dir = env.sun_dir_radius.xyz * inverseSqrt(s_len2);
+  let den = max(1.0 + gg * gg - 2.0 * gg * dot(d, s_dir), 1.0e-4);
+  let glow = fog_sun_lux_rgb() * ((1.0 - gg * gg) / (4.0 * PI * den * sqrt(den)));
+  return glow * max(env.fog.rgb, vec3<f32>(0.0));
+}
+
 // The colour of a ray fully lost in fog under open sky (used by primary and secondary misses).
 fn fog_colour(dir_root: vec3<f32>) -> vec3<f32> {
   let len2 = dot(dir_root, dir_root);
@@ -124,4 +140,85 @@ fn fog_apply(lit: vec3<f32>, dir_root: vec3<f32>, t: f32, cam_z: f32, openness: 
     ins = fog_inscatter(d) * open;
   }
   return lit * (1.0 - opacity) + ins * opacity;
+}
+
+// `fog_apply` with the sun glow of the in-scatter scaled by `sun_vis` in [0, 1], the fraction of
+// the fog along the ray that the sun reaches (the fog-shafts pass). `sun_vis = 1` is `fog_apply`
+// up to rounding; the sky part of the in-scatter is not shadowed.
+fn fog_apply_vis(
+  lit: vec3<f32>,
+  dir_root: vec3<f32>,
+  t: f32,
+  cam_z: f32,
+  openness: f32,
+  sun_vis: f32,
+) -> vec3<f32> {
+  if (!(t > 0.0)) {
+    return lit;
+  }
+  let len2 = dot(dir_root, dir_root);
+  if (!(len2 > 1.0e-12)) {
+    return lit;
+  }
+  let d = dir_root * inverseSqrt(len2);
+  let z0 = select(0.0, cam_z, (cam_z == cam_z));
+  let tau = fog_optical_depth(z0, d.z, t);
+  let max_op = select(1.0, clamp(env.fog_height.w, 0.0, 1.0), (env.fog_height.w > 0.0));
+  let opacity = min(1.0 - exp(-min(tau, FOG_EXP_LIMIT)), max_op);
+  if (!(opacity > 0.0)) {
+    return lit;
+  }
+  let open = clamp(select(0.0, openness, (openness == openness)), 0.0, 1.0);
+  var ins = vec3<f32>(0.0);
+  if (open > 0.0) {
+    let shadowed = fog_inscatter_sun(d) * (1.0 - clamp(sun_vis, 0.0, 1.0));
+    ins = max(fog_inscatter(d) - shadowed, vec3<f32>(0.0)) * open;
+  }
+  return lit * (1.0 - opacity) + ins * opacity;
+}
+
+// The sun-glow part of what `fog_apply(lit, dir_root, t, cam_z, 1.0)` adds (zero without a
+// glow): the fog-shafts correction of pixels the light pass fogs itself (far misses and sky
+// below the horizon).
+fn fog_sun_glow_added(dir_root: vec3<f32>, t: f32, cam_z: f32) -> vec3<f32> {
+  let len2 = dot(dir_root, dir_root);
+  if (!(t > 0.0) || !(len2 > 1.0e-12)) {
+    return vec3<f32>(0.0);
+  }
+  let d = dir_root * inverseSqrt(len2);
+  let z0 = select(0.0, cam_z, (cam_z == cam_z));
+  let tau = fog_optical_depth(z0, d.z, t);
+  let max_op = select(1.0, clamp(env.fog_height.w, 0.0, 1.0), (env.fog_height.w > 0.0));
+  let opacity = min(1.0 - exp(-min(tau, FOG_EXP_LIMIT)), max_op);
+  if (!(opacity > 0.0)) {
+    return vec3<f32>(0.0);
+  }
+  return fog_inscatter_sun(d) * opacity;
+}
+
+// Whether the light pass fogs a far-field miss (`SURF_MISS`) of a ray from `cam_cell` that ran
+// out in `hit_cell`, and how far: the distance (`env.ranges.x`, else `hit_t`), or 0 when it is
+// not fogged. Must match `phys_miss_pixel` (sun on, and either cell under open sky or flagged
+// open boundary).
+fn fog_far_miss_t(cam_cell: u32, hit_cell: u32, hit_t: f32) -> f32 {
+  if ((env.flags.y & 4u) == 0u || !(env.fog.w > 0.0)) {
+    return 0.0;
+  }
+  var open = fog_openness(cam_cell, hit_cell) > 0.0;
+  let n = arrayLength(&cells);
+  if (cam_cell < n) {
+    open = open || (cell_flags(cells[cam_cell]) & FLAG_OPEN_BOUNDARY) != 0u;
+  }
+  if (hit_cell < n) {
+    open = open || (cell_flags(cells[hit_cell]) & FLAG_OPEN_BOUNDARY) != 0u;
+  }
+  return select(0.0, select(hit_t, env.ranges.x, env.ranges.x > 0.0), open);
+}
+
+// How far the light pass fogs sky seen below the horizon (`phys_sky_pixel`), 0 when it does not.
+fn fog_low_sky_t(dir_root: vec3<f32>) -> f32 {
+  if (!(dir_root.z < 0.0) || !(env.fog.w > 0.0)) {
+    return 0.0;
+  }
+  return select(160.0, env.ranges.x, env.ranges.x > 0.0);
 }

@@ -62,7 +62,7 @@ use manifold_physics::{
     BodyId, CharacterMoveCmd, CharacterPhysics, ColliderShape, DEFAULT_EXPLOSION_DAMAGE, DEFAULT_SPLASH_DAMAGE,
     PhysicsEvent, PhysicsWorld, Projectile, RigidBody, TriggerVolume, step_character_physics_ex,
 };
-use manifold_render::{DynamicLightInput, FlashlightState, RenderConfig};
+use manifold_render::{DynamicLightInput, FlashlightState, RenderConfig, ShadingModel};
 pub use manifold_ui::{UiAnchor, UiCustomElement};
 use manifold_ui::{
     UiAssetStats, UiInteractPrompt, UiLevelItem, UiMinimapCell, UiMinimapDot, UiMinimapSnapshot, UiNpcSummary,
@@ -1453,6 +1453,16 @@ pub struct GameSession {
     /// Mesh ids of `extra_meshes` already reported as unknown.
     warned_extra_meshes: BTreeSet<String>,
     pub dynamic_lights: Vec<DynamicLightDef>,
+    /// Physical shading: a cylindrical horizon backdrop (distant hills, a skyline) composited
+    /// into the sky of every view, or `None` (default). `manifold-app` hands it to the renderers
+    /// each frame (`Renderer::set_backdrop_shared`); replacing the `Arc` re-uploads the sky, so
+    /// build it once and keep it. It is not part of the world: [`GameSession::replace_world`]
+    /// keeps it, a new session starts without one, and checkpoints do not save it.
+    pub sky_backdrop: Option<std::sync::Arc<manifold_core::world::Backdrop>>,
+    /// Physical shading, `SkyModel::Map`: the environment map of every view
+    /// (`manifold_render::load_environment_hdr(path)?.prepare()`), or `None` (default; `Map`
+    /// then falls back to the gradient sky). Handed over and kept like [`Self::sky_backdrop`].
+    pub sky_environment: Option<std::sync::Arc<manifold_render::PreparedEnvironment>>,
     transient_lights: Vec<TransientLight>,
     rules: Vec<RuleState>,
     rules_started: bool,
@@ -1486,7 +1496,21 @@ pub struct GameSession {
     /// The session belongs to a `LevelManager`: the built-in Game Over / Victory subtitles mention
     /// `[F9]` / `[F6]`; set by `LevelManager` on every session it creates. Default `false`.
     pub has_level_manager: bool,
+    /// The post settings of the game. A physical frame is drawn with
+    /// [`GameSession::frame_post`], which fills in what is left unset here.
     pub post: PostEffectsState,
+    /// The shading model frames are drawn with (`manifold_render::Renderer::active_shading`):
+    /// `Physical` only when it was asked for (`--shading physical`) and the device supports it.
+    /// The app writes it before the first `before_step` and keeps it current; it is carried over
+    /// `replace_world` and `LevelManager` level loads. `Stylised` in a session nothing draws
+    /// (tests, `--simulate`). A game that supports both models branches on it, e.g. to pick the
+    /// palette or to set `world.meta.sky` values that only one model reads.
+    pub shading: ShadingModel,
+    /// Whether a physical frame takes [`PostEffectsState::for_physical`] of `post` (default
+    /// `true`): automatic exposure when `post.exposure_mode` was left at `Fixed`, and the
+    /// photographic look when the look fields were left at their stylised defaults. Set `false`
+    /// to draw physical frames with `post` exactly as it is. Carried over like `shading`.
+    pub physical_post_defaults: bool,
     pub hud: HudState,
     /// Game-defined HUD elements (boss bars, score and wave counters, banners) drawn over the
     /// built-in HUD. The session never changes this list; the game owns it.
@@ -1641,6 +1665,8 @@ impl GameSession {
             extra_meshes: Vec::new(),
             warned_extra_meshes: BTreeSet::new(),
             dynamic_lights,
+            sky_backdrop: None,
+            sky_environment: None,
             transient_lights: Vec::new(),
             rules,
             rules_started: false,
@@ -1660,6 +1686,8 @@ impl GameSession {
             status: GameStatus::Playing,
             has_level_manager: false,
             post,
+            shading: ShadingModel::Stylised,
+            physical_post_defaults: true,
             hud,
             hud_custom: Vec::new(),
             hud_custom_per_player: Vec::new(),
@@ -2300,7 +2328,8 @@ impl GameSession {
     /// physics, HUD (`session.hud`, including its panel switches, `minimal` and the Game Over /
     /// Victory texts) and every setting are those of `GameSession::new` (`has_level_manager`
     /// included: it is `false` again). `extra_meshes` and `camera_overrides` are emptied, since
-    /// their poses and cameras name cells of the old world. Audio requests queued and not yet
+    /// their poses and cameras name cells of the old world; `sky_backdrop`, `sky_environment`,
+    /// `shading` and `physical_post_defaults` are kept. Audio requests queued and not yet
     /// synced (music and ambience requests, `queued_sfx`, `queued_positional_sfx`,
     /// `audio.commands`, the frame's game events for palette sounds and score bindings, and
     /// sounds queued by [`GameSession::register_sound`]) are carried into the new session ahead
@@ -2334,7 +2363,30 @@ impl GameSession {
         }
         fresh.world_generation = generation.wrapping_add(1);
         fresh.put_audio_outbox(outbox);
+        fresh.carry_render_state(self);
+        // The sky assets are not part of the world: `replace_world` keeps them (a `LevelManager`
+        // level load builds a new session, which starts without them).
+        fresh.sky_backdrop = self.sky_backdrop.take();
+        fresh.sky_environment = self.sky_environment.take();
         *self = fresh;
+    }
+
+    /// Take over what the app and the game set about drawing (`shading`,
+    /// `physical_post_defaults`) from the session this one replaces.
+    pub(crate) fn carry_render_state(&mut self, old: &GameSession) {
+        self.shading = old.shading;
+        self.physical_post_defaults = old.physical_post_defaults;
+    }
+
+    /// The post state this frame is drawn with: `post`, and on a physical frame (`shading`) with
+    /// `physical_post_defaults` set, [`PostEffectsState::for_physical`] of it. The app and the
+    /// CLI use this; a game drawing its own frames should too.
+    pub fn frame_post(&self) -> PostEffectsState {
+        if self.shading == ShadingModel::Physical && self.physical_post_defaults {
+            self.post.for_physical()
+        } else {
+            self.post
+        }
     }
 
     fn refresh_cells_into(&mut self, cells: &[CellId], dirty_cells: &mut Vec<CellId>) {
@@ -5136,6 +5188,10 @@ pub struct FrameStats {
     pub frame_secs: f32,
     /// Frames per second, smoothed over the last frames (headless: `1 / frame_secs`).
     pub fps: f32,
+    /// The shading model frames are drawn with (the same value as [`GameSession::shading`]):
+    /// `config.shading` in `adjust_render_config` is the model that was asked for, this is the
+    /// one in use.
+    pub shading: ShadingModel,
 }
 
 /// Top-level trait implemented by games built on Manifold Engine.

@@ -762,6 +762,7 @@ fn stylised_fog_is_untouched() {
                 phase_g: 0.7,
                 max_opacity: 0.4,
                 albedo: [0.2, 0.8, 0.1],
+                ..HeightFog::default()
             },
             ..SkySettings::default()
         },

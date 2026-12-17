@@ -387,6 +387,9 @@ pub struct ProbeBatchPlan {
     pub cells: Vec<u32>,
     pub groups: Vec<ProbeBlendGroup>,
     pub rr_first: u32,
+    /// The cache is still filling here (a near cell has had fewer than `PROBE_RAMP_FULL` folds, or
+    /// a planned cell none): `PhysicalOptions::probe_interval` does not skip frames yet.
+    pub warming: bool,
 }
 
 /// Per-frame cell update scheduler: BFS near camera over sight-passable uploaded links plus round robin.
@@ -451,8 +454,15 @@ impl ProbeSchedule {
 
     /// This frame's cells: near cells first, then the round-robin slice; only cells `< capacity`.
     pub fn plan(&mut self, camera_cell: u32, capacity: u32) -> ProbeBatchPlan {
+        self.plan_with(camera_cell, capacity, PROBE_NEAR_MAX, PROBE_ROUND_ROBIN)
+    }
+
+    /// [`ProbeSchedule::plan`] with its own limits: at most `near_max` cells from the walk outward
+    /// from the camera and `rr_max` round-robin cells (`RenderConfig::physical` budgets). Both 0
+    /// gives an empty plan and leaves the round-robin position alone.
+    pub fn plan_with(&mut self, camera_cell: u32, capacity: u32, near_max: usize, rr_max: usize) -> ProbeBatchPlan {
         let len = self.links.len();
-        if len == 0 {
+        if len == 0 || (near_max == 0 && rr_max == 0) {
             return ProbeBatchPlan::default();
         }
         self.stamp_now = self.stamp_now.wrapping_add(1);
@@ -462,9 +472,9 @@ impl ProbeSchedule {
         }
         let mark = self.stamp_now;
 
-        let mut cells = Vec::with_capacity(PROBE_NEAR_MAX + PROBE_ROUND_ROBIN);
-        if (camera_cell as usize) < len {
-            let mut queue = VecDeque::with_capacity(PROBE_NEAR_MAX);
+        let mut cells = Vec::with_capacity(near_max + rr_max);
+        if (camera_cell as usize) < len && near_max > 0 {
+            let mut queue = VecDeque::with_capacity(near_max);
             self.stamp[camera_cell as usize] = mark;
             queue.push_back((camera_cell, 0u32));
             let mut enqueued = 1usize;
@@ -472,13 +482,13 @@ impl ProbeSchedule {
                 if c < capacity {
                     cells.push(c);
                 }
-                if depth < PROBE_NEAR_DEPTH && enqueued < PROBE_NEAR_MAX {
+                if depth < PROBE_NEAR_DEPTH && enqueued < near_max {
                     for next in self.links[c as usize] {
                         if next != u32::MAX && self.stamp[next as usize] != mark {
                             self.stamp[next as usize] = mark;
                             queue.push_back((next, depth + 1));
                             enqueued += 1;
-                            if enqueued >= PROBE_NEAR_MAX {
+                            if enqueued >= near_max {
                                 break;
                             }
                         }
@@ -487,11 +497,12 @@ impl ProbeSchedule {
             }
         }
 
+        let near_count = cells.len();
         let len_u32 = len as u32;
         let rr_first = self.rr_next % len_u32;
         let mut rr_added = 0usize;
         let mut examined = 0u32;
-        while rr_added < PROBE_ROUND_ROBIN && examined < len_u32 {
+        while rr_added < rr_max && examined < len_u32 {
             let c = (rr_first + examined) % len_u32;
             examined += 1;
             if c < capacity && self.stamp[c as usize] != mark {
@@ -503,6 +514,11 @@ impl ProbeSchedule {
         self.rr_next = (rr_first + examined) % len_u32;
 
         cells.truncate(PROBE_BATCH_MAX);
+        // Still filling: a near cell below the full blend ramp, or any planned cell never folded.
+        let warming = cells.iter().enumerate().any(|(i, &c)| {
+            let u = self.updates[c as usize];
+            u == 0 || (i < near_count && u < PROBE_RAMP_FULL)
+        });
         cells.sort_by_key(|&c| self.updates[c as usize]);
 
         let mut groups = Vec::new();
@@ -519,7 +535,7 @@ impl ProbeSchedule {
                 blend: probe_blend_constant(u),
             });
         }
-        ProbeBatchPlan { cells, groups, rr_first }
+        ProbeBatchPlan { cells, groups, rr_first, warming }
     }
 
     /// After the cells of `plan` were folded: count each one (saturating at `PROBE_RAMP_FULL`).
@@ -644,6 +660,8 @@ pub(crate) struct Probes {
     last_rr_first: u32,
     warned_capacity: bool,
     updates_enabled: bool,
+    /// Frames left before the next probe trace (`PhysicalOptions::probe_interval`).
+    interval_wait: u32,
 }
 
 impl Probes {
@@ -686,6 +704,7 @@ impl Probes {
             last_rr_first: 0,
             warned_capacity: false,
             updates_enabled: true,
+            interval_wait: 0,
         }
     }
 
@@ -698,6 +717,7 @@ impl Probes {
         self.schedule.reset(cells);
         self.atlas = None;
         self.last_plan = ProbeBatchPlan::default();
+        self.interval_wait = 0;
         self.last_frame = None;
         self.last_rr_first = 0;
     }
@@ -805,7 +825,22 @@ impl Probes {
             self.batch_buf = Some(buf);
         }
 
-        if !self.updates_enabled {
+        let options = ctx.config.physical;
+        let (near_max, rr_max) = options.probe_budget();
+        // A shorter interval set at run time applies at once, not after the old wait.
+        self.interval_wait = self.interval_wait.min(options.probe_interval_frames() - 1);
+        // The camera stands in a cell the cache has not filled (it moved there without a scene
+        // reset, e.g. a teleport): the last plan's `warming` describes where it was, so trace now.
+        let cam = ctx.camera.cell;
+        let camera_cold = cam < self.schedule.cell_count()
+            && self.atlas.as_ref().is_some_and(|a| cam < a.layout.capacity)
+            && self.schedule.updates(cam) < PROBE_RAMP_FULL;
+        // A frame between two traces of `probe_interval`: reuse the cache. Never while it fills.
+        let interval_skip = self.interval_wait > 0 && !self.last_plan.warming && !ctx.scene_reset && !camera_cold;
+        if interval_skip {
+            self.interval_wait -= 1;
+        }
+        if !self.updates_enabled || interval_skip || near_max + rr_max == 0 {
             let (probe, probe_grid) = self.env_block();
             let mut env_bytes = [0u8; 32];
             env_bytes[..16].copy_from_slice(bytemuck::bytes_of(&probe));
@@ -816,7 +851,8 @@ impl Probes {
 
         let atlas = self.atlas.as_ref().unwrap();
         let layout = atlas.layout;
-        let plan = self.schedule.plan(ctx.camera.cell, layout.capacity);
+        let plan = self.schedule.plan_with(ctx.camera.cell, layout.capacity, near_max, rr_max);
+        self.interval_wait = options.probe_interval_frames() - 1;
         if plan.cells.is_empty() {
             self.last_plan = plan;
             return;
