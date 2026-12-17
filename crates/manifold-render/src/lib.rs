@@ -1752,7 +1752,8 @@ impl Renderer {
     /// uploaded before, unchanged (the asset registry only ever appends). New layers go into the
     /// existing array while it has room; otherwise the array grows (by a quarter, within the
     /// device limit): the layers already uploaded are copied on the GPU with their mips and only
-    /// the new layers are built on the CPU, so they are not read again from `layers`. Use
+    /// the new layers are built on the CPU, so they are not read again from `layers`. A growth
+    /// waits for its GPU copy to finish before returning (see `submit_layer_copies`). Use
     /// [`Renderer::upload_mesh_textures`] for an unrelated set.
     pub fn append_mesh_textures<L: AsRef<[u8]>>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layers: &[L]) {
         self.append_mesh_textures_with_kinds(device, queue, layers, &[]);
@@ -1823,7 +1824,7 @@ impl Renderer {
                         MESH_TEX_SIZE,
                     );
                 }
-                queue.submit([enc.finish()]);
+                submit_layer_copies(device, queue, enc);
             }
             write_mipped_layers(
                 queue,
@@ -1955,7 +1956,7 @@ impl Renderer {
                 kept_o as u32,
                 MESH_TEX_SIZE,
             );
-            queue.submit([enc.finish()]);
+            submit_layer_copies(device, queue, enc);
         } else if m == 0 && kept_o == 0 {
             write_mipped_layers(
                 queue,
@@ -2014,7 +2015,7 @@ impl Renderer {
 
     /// Upload only the large layers added since the last upload (`layers` must start with the
     /// layers uploaded before, unchanged), growing the array by a quarter when it is full (old
-    /// layers copied on the GPU, as in [`Renderer::append_mesh_textures`]). Same
+    /// layers copied on the GPU and waited for, as in [`Renderer::append_mesh_textures`]). Same
     /// warnings as [`Renderer::upload_large_mesh_textures`], given when new layers arrive.
     pub fn append_large_mesh_textures<L: AsRef<[u8]>>(
         &mut self,
@@ -2086,7 +2087,7 @@ impl Renderer {
                             size,
                         );
                     }
-                    queue.submit([enc.finish()]);
+                    submit_layer_copies(device, queue, enc);
                 }
                 let stored = stored_large_layers(&layers[self.large_tex_uploaded..keep], new_kinds, size);
                 write_mipped_layers(
@@ -2242,7 +2243,7 @@ impl Renderer {
                 kept_o as u32,
                 self.large_tex_size,
             );
-            queue.submit([enc.finish()]);
+            submit_layer_copies(device, queue, enc);
         }
         self.large_tex_view = view;
         self.large_tex = Some(tex);
@@ -2298,8 +2299,8 @@ impl Renderer {
     }
 
     /// Upload only the huge (`2048x2048`) layers added since the last upload, growing the array by
-    /// doubling (copying already uploaded layers and mips on the GPU, with a warning reporting the
-    /// copied bytes).
+    /// doubling (copying already uploaded layers and mips on the GPU and waiting for the copy, with
+    /// a warning reporting the copied bytes).
     pub fn append_huge_mesh_textures<L: AsRef<[u8]>>(
         &mut self,
         device: &wgpu::Device,
@@ -2374,7 +2375,7 @@ impl Renderer {
                         size,
                     );
                 }
-                queue.submit([enc.finish()]);
+                submit_layer_copies(device, queue, enc);
             }
             let stored = stored_huge_layers(&layers[self.huge_tex_uploaded..keep], new_kinds, size);
             write_mipped_layers(
@@ -2544,7 +2545,7 @@ impl Renderer {
                 kept_o as u32,
                 self.huge_tex_size,
             );
-            queue.submit([enc.finish()]);
+            submit_layer_copies(device, queue, enc);
         }
         self.huge_tex_view = view;
         self.huge_tex = Some(tex);
@@ -2735,7 +2736,7 @@ impl Renderer {
     /// A change made with `AssetRegistry::set_material_override` / `clear_material_override` is
     /// uploaded layer by layer: only the layers whose stamp changed are written (three for one
     /// override; none for a clear), and the class array grows by a GPU copy when it needs more
-    /// layers (preserving mesh textures in the same array).
+    /// layers (preserving mesh textures in the same array; the call waits for that copy).
     pub fn sync_material_overrides(
         &mut self,
         device: &wgpu::Device,
@@ -2846,7 +2847,7 @@ impl Renderer {
                 let mut enc = device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-std-ov-grow") });
                 copy_texture_layer_range(&mut enc, old, 0, &tex, 0, m as u32, MESH_TEX_SIZE);
-                queue.submit([enc.finish()]);
+                submit_layer_copies(device, queue, enc);
             }
             write_custom_pbr_layers(queue, &tex, layers, kinds, m as u32, MESH_TEX_SIZE);
             self.mesh_tex_view = view;
@@ -2899,7 +2900,7 @@ impl Renderer {
                         MESH_TEX_SIZE,
                     );
                 }
-                queue.submit([enc.finish()]);
+                submit_layer_copies(device, queue, enc);
             }
             self.mesh_tex_view = view;
             self.mesh_tex = Some(tex);
@@ -2972,7 +2973,7 @@ impl Renderer {
                 let mut enc = device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-large-ov-grow") });
                 copy_texture_layer_range(&mut enc, old, 0, &tex, 0, m as u32, size);
-                queue.submit([enc.finish()]);
+                submit_layer_copies(device, queue, enc);
             }
             write_custom_pbr_layers(queue, &tex, &stored, kinds, m as u32, size);
             self.large_tex_view = view;
@@ -3032,7 +3033,7 @@ impl Renderer {
                         size,
                     );
                 }
-                queue.submit([enc.finish()]);
+                submit_layer_copies(device, queue, enc);
             }
             self.large_tex_view = view;
             self.large_tex = Some(tex);
@@ -3104,7 +3105,7 @@ impl Renderer {
                 let mut enc = device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-huge-ov-grow") });
                 copy_texture_layer_range(&mut enc, old, 0, &tex, 0, m as u32, size);
-                queue.submit([enc.finish()]);
+                submit_layer_copies(device, queue, enc);
             }
             write_custom_pbr_layers(queue, &tex, &stored, kinds, m as u32, size);
             self.huge_tex_view = view;
@@ -3163,7 +3164,7 @@ impl Renderer {
                         size,
                     );
                 }
-                queue.submit([enc.finish()]);
+                submit_layer_copies(device, queue, enc);
             }
             self.huge_tex_view = view;
             self.huge_tex = Some(tex);
@@ -5028,8 +5029,26 @@ fn copy_texture_layer_range(
     }
 }
 
+/// Submit `enc`, which holds mesh texture array layer copies ([`copy_texture_layer_range`]), and
+/// block until the GPU has finished it.
+///
+/// A large texture-to-texture copy that is still running when the next submission starts work
+/// on a render-attachment texture (the next frame's targets, or a headless readback) can fault
+/// the GPU and lose the device: on an RTX 5060 Ti under Vulkan, three 2048x2048 layers copied
+/// this way and followed at once by a frame lost the device in about one run in three, with no
+/// validation error (only a later submit reports it), while the same copy finished before the
+/// frame never did, nor did an upload of the same bytes with `write_texture`. Array growth and
+/// relocation happen on uploads, not every frame, so the wait costs little.
+fn submit_layer_copies(device: &wgpu::Device, queue: &wgpu::Queue, enc: wgpu::CommandEncoder) {
+    let index = queue.submit([enc.finish()]);
+    if let Err(e) = device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None }) {
+        eprintln!("manifold-render: warning: waiting for a mesh texture array copy failed: {e}");
+    }
+}
+
 /// A new mipmapped `size`² mesh texture array for `capacity` layers holding the first `count`
-/// layers of `old` (same size, every mip level), copied on the GPU.
+/// layers of `old` (same size, every mip level), copied on the GPU (waited for, see
+/// [`submit_layer_copies`]).
 fn grown_mesh_layer_array(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -5043,7 +5062,7 @@ fn grown_mesh_layer_array(
     let mut enc =
         device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("manifold-mesh-tex-grow") });
     copy_texture_layer_range(&mut enc, old, 0, &tex, 0, count, size);
-    queue.submit([enc.finish()]);
+    submit_layer_copies(device, queue, enc);
     (tex, view)
 }
 
