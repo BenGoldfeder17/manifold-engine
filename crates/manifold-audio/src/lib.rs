@@ -60,21 +60,68 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Decoded PCM audio clip supporting both mono SFX and stereo music tracks.
+///
+/// A **mono** clip stores its samples once: `samples_left` holds them and `samples_right` is
+/// empty. A stereo clip has two vectors of the same length. Read the right channel through
+/// [`AudioClip::right`] (which gives the left samples for a mono clip) and ask
+/// [`AudioClip::channels`] for the channel count instead of indexing `samples_right`.
 #[derive(Clone, Debug)]
 pub struct AudioClip {
     pub samples_left: Vec<f32>,
+    /// Right channel; **empty for a mono clip** (see [`AudioClip::right`]).
     pub samples_right: Vec<f32>,
     pub sample_rate: u32,
 }
 
 impl AudioClip {
+    /// A mono clip: the samples are stored once (`samples_right` stays empty).
     pub fn from_mono(samples_mono: Vec<f32>, sample_rate: u32) -> Self {
-        let samples_right = samples_mono.clone();
-        Self { samples_left: samples_mono, samples_right, sample_rate: sample_rate.max(8_000) }
+        Self { samples_left: samples_mono, samples_right: Vec::new(), sample_rate: sample_rate.max(8_000) }
+    }
+
+    /// A stereo clip from two channels; the longer one is cut to the shorter one's length.
+    pub fn from_stereo(mut left: Vec<f32>, mut right: Vec<f32>, sample_rate: u32) -> Self {
+        let n = left.len().min(right.len());
+        left.truncate(n);
+        right.truncate(n);
+        Self { samples_left: left, samples_right: right, sample_rate: sample_rate.max(8_000) }
+    }
+
+    /// Channels stored: 1 for a mono clip (empty `samples_right`), else 2.
+    pub fn channels(&self) -> u16 {
+        if self.is_mono() { 1 } else { 2 }
+    }
+
+    /// True when the clip stores one channel (`samples_right` is empty).
+    pub fn is_mono(&self) -> bool {
+        self.samples_right.is_empty()
+    }
+
+    /// The right channel's samples: `samples_right`, or the left samples for a mono clip.
+    pub fn right(&self) -> &[f32] {
+        if self.is_mono() { &self.samples_left } else { &self.samples_right }
+    }
+
+    /// Bytes of sample memory the clip holds (4 per stored sample).
+    pub fn memory_bytes(&self) -> usize {
+        (self.samples_left.len() + self.samples_right.len()) * std::mem::size_of::<f32>()
+    }
+
+    /// Store a stereo clip whose two channels are identical as mono (empties `samples_right`).
+    /// Returns true when the clip changed. The sound is the same; the memory is halved.
+    pub fn compact(&mut self) -> bool {
+        if self.is_mono() || self.samples_left.len() != self.samples_right.len() {
+            return false;
+        }
+        if self.samples_left.iter().zip(&self.samples_right).any(|(l, r)| l.to_bits() != r.to_bits()) {
+            return false;
+        }
+        self.samples_right = Vec::new();
+        true
     }
 
     pub fn len_frames(&self) -> usize {
-        self.samples_left.len().min(self.samples_right.len())
+        if self.is_mono() { self.samples_left.len() } else { self.samples_left.len().min(self.samples_right.len()) }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -104,6 +151,9 @@ impl AudioClip {
         let i1 = if looping { (i0 + 1) % n } else { (i0 + 1).min(n - 1) };
         let frac = idx_f.fract() as f32;
         let l = self.samples_left[i0] + (self.samples_left[i1] - self.samples_left[i0]) * frac;
+        if self.samples_right.is_empty() {
+            return [l, l];
+        }
         let r = self.samples_right[i0] + (self.samples_right[i1] - self.samples_right[i0]) * frac;
         [l, r]
     }
@@ -295,6 +345,9 @@ pub struct AudioCenterStatus {
     pub sample_rate: u32,
     pub registered_assets: usize,
     pub loaded_pcm_clips: usize,
+    /// Bytes of decoded sample memory held by the loaded clips ([`AudioClip::memory_bytes`]).
+    #[serde(default)]
+    pub loaded_pcm_bytes: usize,
     pub active_music_track: Option<String>,
     pub exploration_music_track: Option<String>,
     pub adaptive_chase_track: Option<String>,
@@ -837,7 +890,10 @@ impl AudioCenter {
         master * b * duck
     }
 
-    pub fn register_clip(&mut self, id: u16, clip: AudioClip) {
+    /// Store `clip` under clip id `id`. A stereo clip whose channels are identical is stored as
+    /// mono ([`AudioClip::compact`]).
+    pub fn register_clip(&mut self, id: u16, mut clip: AudioClip) {
+        clip.compact();
         self.clips.insert(id, Arc::new(clip));
     }
 
@@ -882,7 +938,7 @@ impl AudioCenter {
             return u16::MAX;
         }
         let duration_secs = clip.duration_secs();
-        self.clips.insert(id, Arc::new(clip));
+        self.register_clip(id, clip);
         self.register_entry(AudioAssetEntry {
             clip_id: id,
             id: slug.to_string(),
@@ -1199,6 +1255,8 @@ impl AudioCenter {
             sample_rate: self.sample_rate as u32,
             registered_assets: self.entries.len(),
             loaded_pcm_clips: self.clips.len(),
+            loaded_pcm_bytes: self.clips.values().map(|c| c.memory_bytes()).sum(),
+
             active_music_track,
             exploration_music_track: self.exploration_music.clone(),
             adaptive_chase_track: self.chase_music.clone(),
@@ -1225,6 +1283,7 @@ impl AudioCenter {
         let dt = 1.0 / self.sample_rate;
         let dt64 = 1.0 / self.sample_rate as f64;
         let slew = dt / director::STEM_SLEW_SECS;
+
         for frame in out.as_chunks_mut::<2>().0 {
             // Score: due transitions / stingers on this exact frame, parameter smoothing, mix routes.
             self.director_tick();
@@ -1816,12 +1875,13 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, String> {
     }
     let num_frames = data.len() / frame_bytes;
     let mut samples_left = Vec::with_capacity(num_frames);
-    let mut samples_right = Vec::with_capacity(num_frames);
+    // A one-channel file is a mono clip: its samples are stored once.
+    let mut samples_right = Vec::with_capacity(if channels >= 2 { num_frames } else { 0 });
     for frame in data.chunks_exact(frame_bytes) {
-        let l = decode(&frame[..bytes_per_sample]);
-        let r = if channels >= 2 { decode(&frame[bytes_per_sample..2 * bytes_per_sample]) } else { l };
-        samples_left.push(l);
-        samples_right.push(r);
+        samples_left.push(decode(&frame[..bytes_per_sample]));
+        if channels >= 2 {
+            samples_right.push(decode(&frame[bytes_per_sample..2 * bytes_per_sample]));
+        }
     }
     Ok(AudioClip { samples_left, samples_right, sample_rate })
 }
@@ -2319,7 +2379,8 @@ mod tests {
         let clip = decode_wav(&wav).expect("decode");
         assert_eq!(clip.sample_rate, 22_050);
         assert_eq!(clip.samples_left, vec![0.5]);
-        assert_eq!(clip.samples_right, vec![0.5]);
+        assert_eq!(clip.right(), [0.5]);
+        assert!(clip.is_mono(), "a one-channel file is stored once");
     }
 
     #[test]
@@ -2430,7 +2491,7 @@ mod tests {
             [f32::NAN, 0.25, f32::INFINITY, f32::NEG_INFINITY].iter().flat_map(|s| s.to_le_bytes()).collect();
         let c32 = decode_wav(&test_wav(WAVE_FORMAT_IEEE_FLOAT, 1, 8_000, 32, &[], &f32s)).unwrap();
         assert_eq!(c32.samples_left, vec![0.0, 0.25, 0.0, 0.0]);
-        assert_eq!(c32.samples_right, vec![0.0, 0.25, 0.0, 0.0]);
+        assert_eq!(c32.right(), [0.0, 0.25, 0.0, 0.0]);
 
         let f64s: Vec<u8> = [f64::NAN, -0.5, f64::INFINITY, 1.0e300].iter().flat_map(|s| s.to_le_bytes()).collect();
         let c64 = decode_wav(&test_wav(WAVE_FORMAT_IEEE_FLOAT, 1, 8_000, 64, &[], &f64s)).unwrap();

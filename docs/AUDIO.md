@@ -412,6 +412,19 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
   non-finite sample (it would turn the whole mix into NaN). `GameSession::register_sound` does not
   queue it and adds a warning naming the slug to `session.setup_warnings`;
   `AudioCenter::register_sound` adds one to `runtime_warnings()` and returns `u16::MAX`.
+- **Mono and stereo clips.** A mono clip stores its samples once: `samples_left` holds them and
+  `samples_right` is **empty**. `AudioClip::from_mono`, a one-channel WAV and a one-channel Ogg
+  Vorbis file all give such a clip, and the Audio Center stores a stereo clip whose two channels
+  are identical the same way (`AudioClip::compact`), so a mono sound takes 4 bytes per frame, not
+  8. `clip.channels()` is 1 or 2 (`is_mono()`), `clip.right()` is the right channel of either
+  kind (the left samples for a mono clip), `clip.len_frames()` the length, and
+  `clip.memory_bytes()` the sample memory; `AudioClip::from_stereo(left, right, rate)` builds a
+  stereo clip. Code that indexes `samples_right` directly, or takes the shorter of the two
+  vectors as the length, must use `right()` / `len_frames()` instead: for a mono clip
+  `samples_right` has no samples. A struct literal with samples in `samples_left` and an empty
+  `samples_right` is a mono clip. Every clip is still held decoded, as 32-bit floats, for its
+  whole length (a 30 s stereo bed at 44.1 kHz is about 10.6 MB); there are no compressed or
+  streamed clips. `AudioCenter::inspect().loaded_pcm_bytes` is the total.
 - **The entry.** Gain 1 (scale it with the gain you play it at), no pitch variation, category
   `"game"`, `ref_distance` 2.5, an empty `path`, the clip's duration.
 - **How long it lasts.** The Audio Center outlives sessions: a registered sound stays across level

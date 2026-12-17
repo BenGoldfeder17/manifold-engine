@@ -109,7 +109,7 @@ fn refuses_when_no_id_is_free() {
 #[test]
 fn refuses_invalid_clips() {
     let mut nan = sine(220.0, 0.1);
-    nan.samples_right[3] = f32::NAN;
+    nan.samples_left[3] = f32::NAN;
     let mut inf = sine(220.0, 0.1);
     inf.samples_left[7] = f32::INFINITY;
     let zero_rate = AudioClip { samples_left: vec![0.1; 100], samples_right: vec![0.1; 100], sample_rate: 0 };
