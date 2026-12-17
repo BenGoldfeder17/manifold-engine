@@ -2680,6 +2680,9 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
         let mut rcfg = self.opts.render_config;
         rcfg.output_size = (w, h);
         let mut renderer = Renderer::new(&device, &queue, &info, surface_config.format, rcfg);
+        // A window never waits for the physical sky: a moving sun rebuilds it on a worker thread
+        // (headless shots and playtests keep the blocking, deterministic default).
+        renderer.set_sky_update(manifold_render::SkyUpdate::Background);
         ensure_shading_ready(&mut renderer, &device, downlevel);
         upload_session_assets(&mut renderer, &device, &queue, self.game.session());
         self.uploaded_generation = self.game.world_generation();
@@ -2689,6 +2692,7 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
         let guest_views = (1..self.opts.local_players.clamp(1, MAX_PLAYERS))
             .map(|_| {
                 let mut r = Renderer::new(&device, &queue, &info, surface_config.format, rcfg);
+                r.set_sky_update(manifold_render::SkyUpdate::Background);
                 ensure_shading_ready(&mut r, &device, downlevel);
                 upload_session_assets(&mut r, &device, &queue, self.game.session());
                 (r, self.uploaded_mesh_tex_rev)

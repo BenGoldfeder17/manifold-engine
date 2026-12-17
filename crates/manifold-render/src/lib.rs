@@ -44,6 +44,7 @@ mod readback;
 pub mod realism_demo;
 pub mod reference;
 pub mod shading;
+mod sky_build;
 mod surface_params;
 #[doc(hidden)]
 pub mod test_support;
@@ -57,6 +58,7 @@ pub use debug_cpu::{
 };
 pub use mesh_upload::{MeshUploadStats, mesh_buffer_capacity};
 pub use readback::{GBufferReadback, GBufferSample, ResolvedReadback};
+pub use sky_build::SkyUpdate;
 pub use timing::{
     GpuTimer, MsStats, PassId, PassSpan, PassSummary, PassTimings, TIMER_QUERY_COUNT, summarize_pass_timings,
 };

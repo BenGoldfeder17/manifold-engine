@@ -1,12 +1,15 @@
 //! Prefiltered physical environment map, GPU GGX prefilter passes, and per-frame sky cache.
 
-use crate::atmosphere::{Atmosphere, AtmosphereParams, PHYSICAL_SOURCE_SIZE};
+use crate::atmosphere::{Atmosphere, AtmosphereParams};
 use crate::env::{EnvUniforms, sun_disc_radiance};
 use crate::env_map::{
     ENV_SH_HEIGHT, ENV_SH_WIDTH, EnvironmentMap, GRADIENT_SOURCE_HEIGHT, GRADIENT_SOURCE_WIDTH, PreparedEnvironment,
     gradient_sky_source,
 };
 use crate::passes::PassCtx;
+use crate::sky_build::{
+    PendingBuild, PhysicalKey, Polled, SkyBuildJob, SkyBuildResult, SkyUpdate, compute_store_scale, run_job,
+};
 use crate::{Renderer, ShadingModel};
 use bytemuck::{Pod, Zeroable};
 use manifold_core::world::{Backdrop, SkyModel, SkySettings};
@@ -111,6 +114,20 @@ pub struct EnvPrefilter {
     prefilter_pipe: wgpu::RenderPipeline,
     params_buf: wgpu::Buffer,
     sampler: wgpu::Sampler,
+    /// GPU objects [`Self::encode_reusing`] keeps between uploads.
+    reuse: std::sync::Mutex<Option<PrefilterReuse>>,
+}
+
+/// The source texture, its bind group, the staging texels and the 11 prefilter bind groups of
+/// the last [`EnvPrefilter::encode_reusing`] call. They depend only on the source size and the
+/// target texture, so a moving sun reuses all of them.
+struct PrefilterReuse {
+    source_size: (u32, u32),
+    source_tex: wgpu::Texture,
+    resample_bg: wgpu::BindGroup,
+    target: wgpu::Texture,
+    prefilter_bgs: Vec<wgpu::BindGroup>,
+    rgba: Vec<[f32; 4]>,
 }
 
 impl EnvPrefilter {
@@ -249,7 +266,12 @@ impl EnvPrefilter {
 
         let naga_ms = (t_naga - t0).as_secs_f64() * 1000.0;
         let pipe_ms = (t_end - t_naga).as_secs_f64() * 1000.0;
-        (Self { resample_bgl, prefilter_bgl, resample_pipe, prefilter_pipe, params_buf, sampler }, naga_ms, pipe_ms)
+        let reuse = std::sync::Mutex::new(None);
+        (
+            Self { resample_bgl, prefilter_bgl, resample_pipe, prefilter_pipe, params_buf, sampler, reuse },
+            naga_ms,
+            pipe_ms,
+        )
     }
 
     /// Upload `source` (in file units or cd/m2) and record the level-0 resample pass plus all 11
@@ -265,14 +287,55 @@ impl EnvPrefilter {
         store_scale: f32,
         target: &EnvMapTexture,
     ) {
-        let sw = source.width();
-        let sh = source.height();
-        let mut rgba = Vec::with_capacity((sw as usize) * (sh as usize));
-        for &[r, g, b] in source.texels() {
-            rgba.push([r, g, b, 1.0f32]);
-        }
+        let mut rgba = Vec::new();
+        let src_tex = self.create_source_texture(device, source.width(), source.height());
+        Self::write_source(queue, &src_tex, source, &mut rgba);
+        self.write_params(queue, source.width(), source.height(), yaw, store_scale);
+        let bg0 = self.resample_bind_group(device, &src_tex);
+        let bgs = self.prefilter_bind_groups(device, target);
+        self.record_passes(encoder, target, &bg0, &bgs);
+    }
 
-        let src_tex = device.create_texture(&wgpu::TextureDescriptor {
+    /// [`Self::encode`], keeping the source texture, the staging texels and every bind group for
+    /// the next call (they are rebuilt only when the source size or `target` changes). Record at
+    /// most one such upload per submitted encoder: the source texels are written through the
+    /// queue, so two uploads in one submission would both read the later source.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_reusing(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &EnvironmentMap,
+        yaw: f32,
+        store_scale: f32,
+        target: &EnvMapTexture,
+    ) {
+        let mut guard = self.reuse.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let size = (source.width(), source.height());
+        let fits = guard.as_ref().is_some_and(|r| r.source_size == size && r.target == target.texture);
+        if !fits {
+            let rgba = guard.take().map(|r| r.rgba).unwrap_or_default();
+            let source_tex = self.create_source_texture(device, size.0, size.1);
+            let resample_bg = self.resample_bind_group(device, &source_tex);
+            let prefilter_bgs = self.prefilter_bind_groups(device, target);
+            *guard = Some(PrefilterReuse {
+                source_size: size,
+                source_tex,
+                resample_bg,
+                target: target.texture.clone(),
+                prefilter_bgs,
+                rgba,
+            });
+        }
+        let reuse = guard.as_mut().expect("reuse state was just filled");
+        Self::write_source(queue, &reuse.source_tex, source, &mut reuse.rgba);
+        self.write_params(queue, size.0, size.1, yaw, store_scale);
+        self.record_passes(encoder, target, &reuse.resample_bg, &reuse.prefilter_bgs);
+    }
+
+    fn create_source_texture(&self, device: &wgpu::Device, sw: u32, sh: u32) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
             label: Some("manifold-env-source"),
             size: wgpu::Extent3d { width: sw, height: sh, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -281,20 +344,31 @@ impl EnvPrefilter {
             format: wgpu::TextureFormat::Rgba32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-        });
+        })
+    }
+
+    fn write_source(queue: &wgpu::Queue, src_tex: &wgpu::Texture, source: &EnvironmentMap, rgba: &mut Vec<[f32; 4]>) {
+        let sw = source.width();
+        let sh = source.height();
+        rgba.clear();
+        rgba.reserve((sw as usize) * (sh as usize));
+        for &[r, g, b] in source.texels() {
+            rgba.push([r, g, b, 1.0f32]);
+        }
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &src_tex,
+                texture: src_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            bytemuck::cast_slice(&rgba),
+            bytemuck::cast_slice(rgba),
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(sw * 16), rows_per_image: Some(sh) },
             wgpu::Extent3d { width: sw, height: sh, depth_or_array_layers: 1 },
         );
-        let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    }
 
+    fn write_params(&self, queue: &wgpu::Queue, sw: u32, sh: u32, yaw: f32, store_scale: f32) {
         let mut param_bytes = [0u8; ENV_PARAM_BUFFER_BYTES as usize];
         let yaw_clean = if yaw.is_finite() { yaw } else { 0.0 };
         let scale_clean = if store_scale.is_finite() && store_scale >= 0.0 { store_scale } else { 0.0 };
@@ -320,11 +394,12 @@ impl EnvPrefilter {
             param_bytes[off..off + 32].copy_from_slice(bytemuck::bytes_of(&pm));
         }
         queue.write_buffer(&self.params_buf, 0, &param_bytes);
+    }
 
-        let param_size = NonZeroU64::new(std::mem::size_of::<EnvPassParams>() as u64);
-
-        // Pass 0: resample CPU source into level 0.
-        let bg0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    /// Bind group of pass 0 (resample the CPU source into level 0).
+    fn resample_bind_group(&self, device: &wgpu::Device, src_tex: &wgpu::Texture) -> wgpu::BindGroup {
+        let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("manifold-env-resample-bg"),
             layout: &self.resample_bgl,
             entries: &[
@@ -333,12 +408,49 @@ impl EnvPrefilter {
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &self.params_buf,
                         offset: 0,
-                        size: param_size,
+                        size: NonZeroU64::new(std::mem::size_of::<EnvPassParams>() as u64),
                     }),
                 },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&src_view) },
             ],
-        });
+        })
+    }
+
+    /// Bind groups of passes 1..12 (level `m` reads level `m - 1`), index `m - 1`.
+    fn prefilter_bind_groups(&self, device: &wgpu::Device, target: &EnvMapTexture) -> Vec<wgpu::BindGroup> {
+        (1..ENV_MAP_MIPS)
+            .map(|m| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("manifold-env-prefilter-bg"),
+                    layout: &self.prefilter_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.params_buf,
+                                offset: u64::from(m) * ENV_PARAM_STRIDE,
+                                size: NonZeroU64::new(std::mem::size_of::<EnvPassParams>() as u64),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&target.levels[(m - 1) as usize]),
+                        },
+                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    ],
+                })
+            })
+            .collect()
+    }
+
+    fn record_passes(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &EnvMapTexture,
+        bg0: &wgpu::BindGroup,
+        bgs: &[wgpu::BindGroup],
+    ) {
+        // Pass 0: resample CPU source into level 0.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("manifold-pass-env-resample"),
@@ -357,31 +469,12 @@ impl EnvPrefilter {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.resample_pipe);
-            pass.set_bind_group(0, &bg0, &[]);
+            pass.set_bind_group(0, bg0, &[]);
             pass.draw(0..3, 0..1);
         }
 
         // Passes 1..12: prefilter each level from level m - 1.
         for m in 1..ENV_MAP_MIPS {
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("manifold-env-prefilter-bg"),
-                layout: &self.prefilter_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.params_buf,
-                            offset: u64::from(m) * ENV_PARAM_STRIDE,
-                            size: param_size,
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&target.levels[(m - 1) as usize]),
-                    },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                ],
-            });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("manifold-pass-env-prefilter"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -399,7 +492,7 @@ impl EnvPrefilter {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.prefilter_pipe);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, &bgs[(m - 1) as usize], &[]);
             pass.draw(0..3, 0..1);
         }
     }
@@ -464,11 +557,6 @@ fn sanitize_ground_albedo(albedo: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-fn compute_store_scale(map: &EnvironmentMap) -> f32 {
-    let max_val = map.max_value().max(1.0e-20);
-    (ENV_STORE_TARGET / max_val).min(1.0)
-}
-
 fn gradient_key(sky: &SkySettings) -> [u32; 17] {
     [
         sky.zenith_color[0].to_bits(),
@@ -500,22 +588,6 @@ fn rot_z_unit(dir: [f32; 3], yaw: f32) -> [f32; 3] {
     if len > 1.0e-12 && len.is_finite() { [x / len, y / len, z / len] } else { [0.0, 0.0, 1.0] }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PhysicalKey {
-    params: AtmosphereParams,
-    sun_dir_built: [f32; 3],
-    lux_bits: u32,
-}
-
-fn atmosphere_params_bits(p: AtmosphereParams) -> [u32; 4] {
-    [
-        p.turbidity.to_bits(),
-        p.ground_albedo[0].to_bits(),
-        p.ground_albedo[1].to_bits(),
-        p.ground_albedo[2].to_bits(),
-    ]
-}
-
 fn sanitize_physical_sun_dir(dir: [f32; 3], warned: &mut bool) -> [f32; 3] {
     let finite = dir.iter().all(|v| v.is_finite());
     if finite {
@@ -533,17 +605,33 @@ fn sanitize_physical_sun_dir(dir: [f32; 3], warned: &mut bool) -> [f32; 3] {
     [def[0] / len, def[1] / len, def[2] / len]
 }
 
+struct Prebuilt {
+    composited: Option<crate::sky_build::BuiltComposite>,
+    sh: [[f32; 3]; 9],
+}
+
 /// Per-renderer physical sky state cached across frames inside `EnvState`.
 #[derive(Default)]
 pub(crate) struct SkyCache {
     map: Option<Arc<PreparedEnvironment>>,
     map_revision: u64,
     loaded_map_revision: u64,
-    backdrop: Option<Backdrop>,
+    backdrop: Option<Arc<Backdrop>>,
     backdrop_revision: u64,
     gradient_key: Option<[u32; 17]>,
-    atmosphere: Option<(AtmosphereParams, Atmosphere)>,
+    atmosphere: Option<(AtmosphereParams, Arc<Atmosphere>)>,
     physical_key: Option<PhysicalKey>,
+    update: SkyUpdate,
+    /// The background build in flight (at most one).
+    pending: Option<PendingBuild>,
+    /// A finished background build that the next physical frame swaps in.
+    ready: Option<Box<SkyBuildResult>>,
+    /// Set when a worker thread could not be started or died: builds stay on the render thread.
+    background_failed: bool,
+    /// Background builds started since creation.
+    background_builds: u64,
+    /// Composite and SH a build made for the source installed this frame.
+    prebuilt: Option<Prebuilt>,
     source: Option<SkySource>,
     source_revision: u64,
     source_kind: SkyModel,
@@ -567,11 +655,80 @@ impl SkyCache {
         self.map_revision = self.map_revision.wrapping_add(1);
     }
 
-    pub(crate) fn set_backdrop(&mut self, backdrop: Option<Backdrop>) {
-        if self.backdrop != backdrop {
+    pub(crate) fn set_backdrop(&mut self, backdrop: Option<Arc<Backdrop>>) {
+        let same = match (&self.backdrop, &backdrop) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+            _ => false,
+        };
+        if !same {
             self.backdrop = backdrop;
             self.backdrop_revision = self.backdrop_revision.wrapping_add(1);
         }
+    }
+
+    pub(crate) fn set_update(&mut self, update: SkyUpdate) {
+        self.update = update;
+    }
+
+    pub(crate) fn update(&self) -> SkyUpdate {
+        self.update
+    }
+
+    /// Block until the background build in flight (if any) is done; the next physical frame swaps
+    /// it in. Returns whether a build was waited for or was already waiting.
+    pub(crate) fn wait_pending(&mut self) -> bool {
+        if let Some(pending) = self.pending.take() {
+            match pending.wait() {
+                Some(res) => self.ready = Some(res),
+                None => self.background_failed = true,
+            }
+        }
+        self.ready.is_some()
+    }
+
+    /// Whether a background build is running or waiting to be swapped in.
+    pub(crate) fn update_pending(&self) -> bool {
+        self.pending.is_some() || self.ready.is_some()
+    }
+
+    fn cancel_background(&mut self) {
+        self.pending = None;
+        self.ready = None;
+    }
+
+    fn physical_job(&self, key: PhysicalKey) -> SkyBuildJob {
+        let atmosphere = self
+            .atmosphere
+            .as_ref()
+            .filter(|(p, _)| {
+                crate::sky_build::atmosphere_params_bits(*p) == crate::sky_build::atmosphere_params_bits(key.params)
+            })
+            .map(|(_, a)| Arc::clone(a));
+        let backdrop = self.backdrop.as_ref().map(|b| (Arc::clone(b), self.backdrop_revision));
+        SkyBuildJob { key, atmosphere, backdrop }
+    }
+
+    fn install_physical(&mut self, res: SkyBuildResult) {
+        self.atmosphere = Some((res.key.params, res.atmosphere));
+        self.store_scale = res.store_scale;
+        self.source = Some(SkySource::Owned(res.source));
+        self.source_kind = SkyModel::Physical;
+        self.physical_key = Some(res.key);
+        self.source_revision = self.source_revision.wrapping_add(1);
+        self.prebuilt = Some(Prebuilt { composited: res.composited, sh: res.sh });
+    }
+
+    /// Revision of the sky source (bumped on every rebuild).
+    #[cfg(test)]
+    pub(crate) fn source_revision(&self) -> u64 {
+        self.source_revision
+    }
+
+    /// Background builds started since creation.
+    #[cfg(test)]
+    pub(crate) fn background_builds(&self) -> u64 {
+        self.background_builds
     }
 
     pub(crate) fn frame(&self) -> Option<&SkyFrame> {
@@ -634,8 +791,10 @@ impl SkyCache {
         let mut physical_sun = None;
         let mut effective_ground_albedo = ground_albedo;
         let mut base_changed = false;
+        let mut physical_intensity = 1.0f32;
         match effective {
             SkyModel::Gradient => {
+                self.cancel_background();
                 let key = gradient_key(sky);
                 if self.source.is_none() || self.source_kind != SkyModel::Gradient || self.gradient_key != Some(key) {
                     let src = Arc::new(gradient_sky_source(sky, GRADIENT_SOURCE_WIDTH, GRADIENT_SOURCE_HEIGHT));
@@ -650,43 +809,64 @@ impl SkyCache {
             SkyModel::Physical => {
                 let params = AtmosphereParams::from_sky(sky);
                 effective_ground_albedo = params.ground_albedo;
-                let need_atm = self
-                    .atmosphere
-                    .as_ref()
-                    .is_none_or(|(p, _)| atmosphere_params_bits(*p) != atmosphere_params_bits(params));
-                if need_atm {
-                    self.atmosphere = Some((params, Atmosphere::new(params)));
-                }
-                let atm = &self.atmosphere.as_ref().unwrap().1;
                 let sun_dir = sanitize_physical_sun_dir(sky.sun_dir, &mut self.warned_bad_sun_dir);
                 let lux = if sky.sun_illuminance_lux.is_finite() && sky.sun_illuminance_lux >= 0.0 {
                     sky.sun_illuminance_lux
                 } else {
                     SkySettings::default().sun_illuminance_lux
                 };
-                let cos_thresh = SUN_REBUILD_ANGLE.cos();
-                let need_source = self.source.is_none()
-                    || self.source_kind != SkyModel::Physical
-                    || self.physical_key.as_ref().is_none_or(|k| {
-                        atmosphere_params_bits(k.params) != atmosphere_params_bits(params)
-                            || k.lux_bits != lux.to_bits()
-                            || (sun_dir[0] * k.sun_dir_built[0]
-                                + sun_dir[1] * k.sun_dir_built[1]
-                                + sun_dir[2] * k.sun_dir_built[2])
-                                < cos_thresh
-                    });
-                if need_source {
-                    let e_toa = atm.toa_illuminance(lux);
-                    let src = Arc::new(
-                        atm.sky_view(sun_dir, e_toa).to_equirect(PHYSICAL_SOURCE_SIZE.0, PHYSICAL_SOURCE_SIZE.1),
-                    );
-                    self.store_scale = compute_store_scale(&src);
-                    self.source = Some(SkySource::Owned(src));
-                    self.source_kind = SkyModel::Physical;
-                    self.physical_key = Some(PhysicalKey { params, sun_dir_built: sun_dir, lux_bits: lux.to_bits() });
-                    self.source_revision = self.source_revision.wrapping_add(1);
+
+                // Swap in a finished background build.
+                if let Some(pending) = &self.pending {
+                    match pending.poll() {
+                        Polled::Ready(res) => {
+                            self.pending = None;
+                            self.ready = Some(res);
+                        }
+                        Polled::Running => {}
+                        Polled::Lost => {
+                            self.pending = None;
+                            self.background_failed = true;
+                        }
+                    }
+                }
+                let first = self.source.is_none() || self.source_kind != SkyModel::Physical;
+                if let Some(res) = self.ready.take()
+                    && !first
+                {
+                    self.install_physical(*res);
                     base_changed = true;
                 }
+
+                let live = PhysicalKey { params, sun_dir_built: sun_dir, built_lux: PhysicalKey::build_lux(lux) };
+                let cos_thresh = SUN_REBUILD_ANGLE.cos();
+                let stale = first || self.physical_key.as_ref().is_none_or(|k| k.needs_rebuild(&live, lux, cos_thresh));
+                if stale {
+                    if first || self.update == SkyUpdate::Blocking || self.background_failed {
+                        self.cancel_background();
+                        let res = run_job(self.physical_job(live));
+                        self.install_physical(res);
+                        base_changed = true;
+                    } else if self.pending.is_none() {
+                        match PendingBuild::spawn(self.physical_job(live)) {
+                            Ok(pending) => {
+                                self.pending = Some(pending);
+                                self.background_builds += 1;
+                            }
+                            Err(job) => {
+                                self.background_failed = true;
+                                let res = run_job(*job);
+                                self.install_physical(res);
+                                base_changed = true;
+                            }
+                        }
+                    }
+                }
+                // The sky radiance is linear in the sun's illuminance, so a change of lux rescales
+                // the built source (exactly 1 while lux is the value it was built for).
+                let built_lux = self.physical_key.as_ref().map_or(lux, |k| k.built_lux);
+                physical_intensity = if built_lux > 0.0 { lux / built_lux } else { 0.0 };
+                let atm = &self.atmosphere.as_ref().unwrap().1;
                 let radius = if sky.sun_angular_radius.is_finite() {
                     sky.sun_angular_radius.clamp(1.0e-4, 0.2)
                 } else {
@@ -697,6 +877,7 @@ impl SkyCache {
                     Some(SunOverride::Given { dir: s.dir, radiance: s.radiance, lux: s.illuminance_lux, radius });
             }
             SkyModel::Map => {
+                self.cancel_background();
                 if self.source.is_none()
                     || self.source_kind != SkyModel::Map
                     || self.loaded_map_revision != self.map_revision
@@ -732,17 +913,34 @@ impl SkyCache {
                     1.0
                 }
             }
-            SkyModel::Gradient | SkyModel::Physical => 1.0,
+            SkyModel::Gradient => 1.0,
+            SkyModel::Physical => physical_intensity,
         };
+
+        // What a build made for the source installed this frame (used below when it still fits).
+        let mut prebuilt = self.prebuilt.take();
+        let mut prebuilt_sh: Option<[[f32; 3]; 9]> = None;
+        if self.backdrop.is_none() && self.composited.is_none() {
+            prebuilt_sh = prebuilt.as_ref().filter(|p| p.composited.is_none()).map(|p| p.sh);
+        }
 
         // Composite optional cylindrical backdrop over the sky source in root frame / cd/m2.
         let (upload_yaw, effective_intensity) = if let Some(ref bd) = self.backdrop {
             let ckey = (self.source_revision, self.backdrop_revision, yaw.to_bits(), intensity.to_bits());
             if self.composited_key != Some(ckey) {
-                let base_map = self.source.as_ref().unwrap().as_map();
-                let comp = Arc::new(base_map.composite_backdrop_with_transform(bd, yaw, intensity));
-                self.store_scale = compute_store_scale(&comp);
-                self.composited = Some(comp);
+                let built = prebuilt.as_mut().and_then(|p| p.composited.take()).filter(|c| {
+                    c.backdrop_revision == self.backdrop_revision && yaw.to_bits() == 0 && intensity == 1.0
+                });
+                if let Some(built) = built {
+                    self.store_scale = built.store_scale;
+                    self.composited = Some(built.map);
+                    prebuilt_sh = prebuilt.as_ref().map(|p| p.sh);
+                } else {
+                    let base_map = self.source.as_ref().unwrap().as_map();
+                    let comp = Arc::new(base_map.composite_backdrop_with_transform(bd, yaw, intensity));
+                    self.store_scale = compute_store_scale(&comp);
+                    self.composited = Some(comp);
+                }
                 self.composited_key = Some(ckey);
                 self.active_revision = self.active_revision.wrapping_add(1);
             }
@@ -762,7 +960,9 @@ impl SkyCache {
         // Recompute L2 SH only when active source revision or upload yaw changes.
         let sh_key = (self.active_revision, upload_yaw.to_bits());
         if self.sh_key != sh_key {
-            self.sh_source = if let Some(ref comp) = self.composited {
+            self.sh_source = if let Some(sh) = prebuilt_sh {
+                sh
+            } else if let Some(ref comp) = self.composited {
                 comp.box_resample(ENV_SH_WIDTH, ENV_SH_HEIGHT).sh9(0.0)
             } else {
                 match self.source.as_ref().unwrap() {
@@ -921,7 +1121,7 @@ impl Environment {
         let Some(source) = ctx.env.sky.source_map() else {
             return;
         };
-        prefilter.encode(
+        prefilter.encode_reusing(
             ctx.device,
             ctx.queue,
             ctx.encoder,
@@ -988,7 +1188,40 @@ impl Renderer {
     /// source before GGX prefiltering and SH projection (`None` clears it). Ignored in stylised
     /// mode.
     pub fn set_backdrop(&mut self, backdrop: Option<Backdrop>) {
+        self.env.sky.set_backdrop(backdrop.map(Arc::new));
+    }
+
+    /// [`Self::set_backdrop`] for a backdrop that is shared (between views, or with the game that
+    /// owns it): the pixels are not copied.
+    pub fn set_backdrop_shared(&mut self, backdrop: Option<Arc<Backdrop>>) {
         self.env.sky.set_backdrop(backdrop);
+    }
+
+    /// Choose how the physical sky (`SkyModel::Physical`) is rebuilt when the sun moves:
+    /// [`SkyUpdate::Blocking`] (the default: inside the frame, deterministic) or
+    /// [`SkyUpdate::Background`] (on a worker thread; the sky dome follows a frame or so later,
+    /// the direct sun is exact every frame). A change of `sun_illuminance_lux` alone never
+    /// rebuilds in either mode: the built sky is rescaled.
+    pub fn set_sky_update(&mut self, update: SkyUpdate) {
+        self.env.sky.set_update(update);
+    }
+
+    /// The mode set with [`Self::set_sky_update`].
+    pub fn sky_update(&self) -> SkyUpdate {
+        self.env.sky.update()
+    }
+
+    /// Block until the background sky build in flight (if any) is done, so the next physical
+    /// frame shows it. Returns whether there is a finished build for that frame to swap in.
+    #[doc(hidden)]
+    pub fn wait_sky_update(&mut self) -> bool {
+        self.env.sky.wait_pending()
+    }
+
+    /// Whether a background sky build is running or waiting to be swapped in.
+    #[doc(hidden)]
+    pub fn sky_update_pending(&self) -> bool {
+        self.env.sky.update_pending()
     }
 
     /// Number of GPU environment-map prefilter uploads recorded since creation.
@@ -1010,3 +1243,7 @@ impl Renderer {
         self.environment.map_texture()
     }
 }
+
+#[cfg(test)]
+#[path = "sky_cache_tests.rs"]
+mod sky_cache_tests;
