@@ -160,8 +160,9 @@ const CELL_RUN_NO_TOP: u32 = 0xFF800000u;
 const CELL_RUN_TOP_EPS: f32 = 1.0e-3;
 
 // Cell-run table texel of `cell` (light binding 29, G-buffer binding 10): x = first instance in the
-// sorted list, y = count, z = bitcast of the highest instance top (cell chart), w = dynamic-light
-// run (reserved). A cell past the table's rows falls back to the binary search with no height skip.
+// sorted list, y = count, z = bitcast of the highest instance top (cell chart), w = texel index of
+// the root of the cell's instance BVH (`cell_tlas_step`; 0 = none, scan the run linearly). A cell
+// past the table's rows falls back to the binary search with no height skip.
 fn cell_inst_run(cell: u32) -> vec4<u32> {
   let row = cell >> 8u;
   let dims = textureDimensions(t_cell_runs);
@@ -170,6 +171,34 @@ fn cell_inst_run(cell: u32) -> vec4<u32> {
     return vec4<u32>(first, u.counts.w - first, 0x7F800000u, 0u);
   }
   return textureLoad(t_cell_runs, vec2<i32>(i32(cell & 255u), i32(row)), 0);
+}
+
+// One step of a walk through a cell's instance BVH (`manifold_render::cell_tlas`: built per frame
+// for cells with many instances, stored after the cell rows of `t_cell_runs`, two texels per node
+// laid out like `GpuBvhNode`). `cursor..end` is the range of instances to test next (empty when
+// the step entered no leaf) and `next` the node to visit after it (0 = the tree is done).
+struct CellTlasStep {
+  cursor: u32,
+  end: u32,
+  next: u32,
+}
+
+// Visit node `node` (a texel index, never 0) for the ray `o + d * t`, t < `t_max`, in the cell
+// chart: a missed node continues at its skip pointer, an inner node at its first child (the next
+// node), and a leaf hands out its instances and continues at its skip pointer. Stackless, like
+// the mesh BVH walk; call it whenever the current range is used up, until `next` is 0.
+fn cell_tlas_step(node: u32, o: vec3<f32>, d: vec3<f32>, t_max: f32) -> CellTlasStep {
+  let a = textureLoad(t_cell_runs, vec2<i32>(i32(node & 255u), i32(node >> 8u)), 0);
+  let b = textureLoad(t_cell_runs, vec2<i32>(i32((node + 1u) & 255u), i32((node + 1u) >> 8u)), 0);
+  if (!ray_aabb_overlap(o, d, bitcast<vec3<f32>>(a.xyz), bitcast<vec3<f32>>(b.xyz), t_max)) {
+    return CellTlasStep(0u, 0u, b.w);
+  }
+  let count = a.w >> 24u;
+  if (count == 0u) {
+    return CellTlasStep(0u, 0u, node + 2u);
+  }
+  let first = a.w & 0x00FFFFFFu;
+  return CellTlasStep(first, first + count, b.w);
 }
 
 // True when the ray `o + d * t`, t in [0, seg_t], stays above `top` (plus a margin) in this cell,

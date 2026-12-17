@@ -242,6 +242,10 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
   var state = WALK_CELL;
   var cur_step: CellStepOut;
   var inst_cursor = 0u;
+  // End of the instance range being scanned, and the next node of the cell's instance BVH
+  // (`cell_tlas_step`; 0 = none, the range is the whole run).
+  var scan_end = 0u;
+  var tlas_next = 0u;
   var active_inst = 0u;
   var bvh_node = BVH_SENTINEL;
   var local_o = vec3<f32>(0.0);
@@ -298,15 +302,31 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
         let run = cell_inst_run(cell);
         if (vm_phase || (run.y > 0u && !ray_above_run(o, d, cur_step.best_t, run.z))) {
           inst_cursor = run.x;
+          scan_end = run.x + run.y;
+          tlas_next = 0u;
+          if (!vm_phase && run.w != 0u) {
+            // The run has an instance BVH: its leaves hand out the ranges to scan.
+            scan_end = inst_cursor;
+            tlas_next = run.w;
+          }
           state = WALK_SCAN_INST;
           continue;
         }
       }
     } else if (state == WALK_SCAN_INST) {
-      // Test this cell's contiguous run of instances, at most 16 per outer iteration.
+      // Test this cell's contiguous run of instances (or, with an instance BVH, the leaves the
+      // ray reaches), at most 16 instances and BVH nodes per outer iteration.
       var found_inst = false;
       var scan_done = false;
       for (var scan: u32 = 0u; scan < 16u; scan = scan + 1u) {
+        if (inst_cursor >= scan_end) {
+          if (tlas_next == 0u) { scan_done = true; break; }
+          let ts = cell_tlas_step(tlas_next, o, d, cur_step.best_t);
+          inst_cursor = ts.cursor;
+          scan_end = ts.end;
+          tlas_next = ts.next;
+          continue;
+        }
         if (inst_cursor >= inst_count) { scan_done = true; break; }
         let idx = inst_cursor;
         let inst = mesh_insts[idx];
