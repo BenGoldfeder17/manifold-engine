@@ -1849,7 +1849,8 @@ const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 /// so files with `LIST`, `JUNK`, `fact`, `cue ` or other chunks before or after the audio decode
 /// correctly. Supported encodings: integer PCM at 8 (unsigned), 16, 24 and 32 bits, IEEE float
 /// at 32 and 64 bits, and `WAVE_FORMAT_EXTENSIBLE` wrapping either. Channels beyond the first
-/// two are dropped; mono is copied to both sides. A `data` chunk whose declared size runs past
+/// two are dropped; a one-channel file gives a mono clip (`samples_right` empty, see
+/// [`AudioClip::channels`]). A `data` chunk whose declared size runs past
 /// the end of the file (as written by some streaming recorders) is read up to the end.
 pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, String> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
