@@ -75,11 +75,13 @@ use std::sync::Arc;
 /// authored = true
 /// grain = "off"                 # "auto" | "on" | "off"
 /// transmission = 0.0            # 0..1
-/// translucency = 0.35           # 0..1, back-lit foliage (physical shading)
-/// subsurface = "none"           # "none" | "skin" | "wax" | "marble"
+/// translucency = 0.35           # 0..1, light through thin sheets: leaves, cloth (physical shading)
+/// subsurface = "none"           # "none" | "skin" | "wax" | "marble" (softer diffuse, physical shading)
 /// normal_convention = "opengl"  # "gl" | "opengl" | "dx" | "directx"
 /// casts_shadow = true           # false: shadow rays pass through this material
 /// secondary = true              # false: reflection / GI / probe rays pass through it
+/// sampled_emitter = false       # true: always fit an area light from this material's glow
+/// emits_light = true            # false: the glow is seen but never lights the scene
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MeshMaterialKeys {
@@ -90,8 +92,8 @@ pub struct MeshMaterialKeys {
     pub grain: Option<crate::mesh_material::GrainMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transmission: Option<f32>,
-    /// Back-lit foliage translucency in `0..=1` ([`crate::MeshMaterial::translucency`]): the share
-    /// of light a thin leaf or petal lets through to its far side. Shaded by the physical model
+    /// Thin-sheet translucency in `0..=1` ([`crate::MeshMaterial::translucency`]): the share of
+    /// light a thin leaf, petal or cloth lets through to its far side. Shaded by the physical model
     /// only; ignored on a transmissive (glass) material.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub translucency: Option<f32>,
@@ -108,6 +110,10 @@ pub struct MeshMaterialKeys {
     /// ([`crate::MeshMaterial::visible_to_secondary`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary: Option<bool>,
+    /// `false`: this material's glow is never fitted into an area light and adds no bounce light
+    /// (see [`crate::mesh_material::MeshMaterial::emits_light`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emits_light: Option<bool>,
     /// Keys this engine does not know (kept on round-trip, warned about).
     #[serde(flatten)]
     pub unknown: std::collections::BTreeMap<String, toml::Value>,
@@ -145,6 +151,9 @@ pub fn apply_material_keys(mesh: &mut MeshAsset, keys: &[MeshMaterialKeys]) -> V
         }
         if let Some(v) = mk.secondary {
             m.visible_to_secondary = v;
+        }
+        if let Some(v) = mk.emits_light {
+            m.emits_light = v;
         }
     };
     for mk in keys {
@@ -794,6 +803,14 @@ pub struct MeshPlacement<'a> {
     /// Which rays see the mesh (default [`crate::bvh::RayMask::ALL`]). `casts_shadow: false` and
     /// `ray_mask.shadow: false` both disable shadows. Ignored for view models.
     pub ray_mask: crate::bvh::RayMask,
+    /// The mesh's glowing parts light the scene (default `true`). In physical shading a mesh
+    /// brighter than [`crate::EMISSIVE_MESH_THRESHOLD_NITS`] is fitted with area lights
+    /// (`MeshGpuFrame::emissive_lights`); with `false` this placement gets none, and its emission
+    /// is also dropped on diffuse bounce, rough-reflection and probe hits, so it still glows to
+    /// the camera and in sharp reflections but adds no light. For flames, LEDs and dials that the
+    /// game lights itself. Unlike a `ray_mask` without `secondary`, the mesh stays visible in
+    /// reflections and still blocks bounce rays.
+    pub emits_light: bool,
     /// First-person view model: one instance flagged [`crate::INST_FLAG_VIEWMODEL`] at
     /// `(pose.x, pose.y, z_offset)` in `pose.cell` (the camera's cell), which may lie outside
     /// the cell; see [`crate::place_view_model_instance`]. `false` by default.
@@ -831,6 +848,7 @@ impl Default for MeshPlacement<'_> {
             absolute_z: false,
             casts_shadow: true,
             ray_mask: crate::bvh::RayMask::ALL,
+            emits_light: true,
             view_model: false,
             motion_key: 0,
             tint: [1.0; 3],
@@ -1800,6 +1818,14 @@ impl AssetRegistry {
         let mut mat_ids = Vec::with_capacity(mesh.materials.len());
         let mut overflow_warnings: Vec<String> = Vec::new();
         for mat in &mesh.materials {
+            let see_through = (mat.transmission.is_finite() && mat.transmission > 0.0)
+                || (mat.translucency.is_finite() && mat.translucency > 0.0);
+            if mat.subsurface != crate::mesh_material::SubsurfaceClass::None && see_through {
+                overflow_warnings.push(format!(
+                    "mesh '{}': material '{}' sets subsurface = {:?} together with transmission or translucency; the subsurface class is ignored (it applies to opaque materials only)",
+                    mesh.id, mat.name, mat.subsurface
+                ));
+            }
             if mat.needs_table_entry() {
                 if self.mesh_materials.len() < crate::MESH_MATERIAL_COUNT {
                     let id = self.mesh_materials.len() as u16;
@@ -2782,7 +2808,7 @@ impl AssetRegistry {
     /// proxied, non-view-model placement adjusted (`casts_shadow: false` when its mesh has a shadow
     /// proxy and it casts shadows; `ray_mask.secondary: false` when it has a secondary proxy and
     /// secondary rays see it), followed by the proxy placements of each such placement in the same
-    /// order (same pose, z_offset, absolute_z, scale, tilt, anim_time, opacity; highlighted false;
+    /// order (same pose, z_offset, absolute_z, scale, tilt, anim_time, opacity, emits_light; highlighted false;
     /// no motion key): the shadow proxy with `RayMask::SHADOW_ONLY` and no tint, then the
     /// secondary proxy with `RayMask::SECONDARY_ONLY` and the placement's tint, or, when both are
     /// the same mesh, one placement with `RayMask::NO_PRIMARY` and the tint. The clips list is
@@ -2850,6 +2876,7 @@ impl AssetRegistry {
                     absolute_z: p.absolute_z,
                     casts_shadow: true,
                     ray_mask,
+                    emits_light: p.emits_light,
                     view_model: false,
                     motion_key: 0,
                     tint: if tinted { p.tint } else { [1.0; 3] },
@@ -3492,8 +3519,11 @@ impl AssetRegistry {
                     inst.meta[2] |= ordered_flag;
                 }
             }
-            if p.ray_mask.primary && p.ray_mask.secondary && first_inst < frame.instances.len() {
-                let locals_owned: Option<Vec<crate::bvh::EmissiveMeshLocal>> = if from_pool {
+            // Area lights come from placements the camera and secondary rays both see. One that
+            // only secondary rays see (a secondary proxy, `RayMask::SECONDARY_ONLY`) and that opts
+            // out of lighting is still flagged, so its glow is dropped on bounce hits too.
+            if p.ray_mask.secondary && (p.ray_mask.primary || !p.emits_light) && first_inst < frame.instances.len() {
+                let fit_owned: Option<crate::bvh::EmissiveFit> = if from_pool {
                     if !state.emissive_cache.contains_key(&idx) {
                         let st = &mut *state;
                         let tex_cache = &mut st.tex_mean_cache;
@@ -3523,14 +3553,20 @@ impl AssetRegistry {
                         None
                     }
                 };
-                let locals: &[crate::bvh::EmissiveMeshLocal] = match &locals_owned {
-                    Some(v) => v.as_slice(),
-                    None => state.emissive_cache.get(&idx).map_or(&[], Vec::as_slice),
+                let fit: Option<&crate::bvh::EmissiveFit> = match &fit_owned {
+                    Some(v) => Some(v),
+                    None => state.emissive_cache.get(&idx),
                 };
-                if !locals.is_empty() {
+                if fit.is_some_and(|f| f.flags_instances(p.emits_light)) {
                     for inst in &mut frame.instances[first_inst..] {
                         inst.meta[2] |= crate::bvh::INST_FLAG_SAMPLED_EMITTER;
                     }
+                }
+                let locals: &[crate::bvh::EmissiveMeshLocal] = match fit {
+                    Some(f) if p.emits_light => f.lights.as_slice(),
+                    _ => &[],
+                };
+                if !locals.is_empty() {
                     let eff_scale = p.scale.max(0.05);
                     let eff_tilt = if p.tilt.is_none() { MeshTilt::NONE } else { p.tilt };
                     let axes = crate::bvh::mesh_axes(p.pose.yaw, eff_tilt, p.pose.mirror);
@@ -4676,6 +4712,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 flicker: 0.04,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "obelisk_gold_light".into(),
@@ -4689,6 +4726,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 flicker: 0.08,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "holo_cyan_light".into(),
@@ -4702,6 +4740,7 @@ pub fn starter_euclidean_blueprint() -> LevelBlueprint {
                 flicker: 0.02,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
         ],
         triggers: vec![BlueprintTriggerDef {
@@ -5054,6 +5093,7 @@ pub fn starter_non_euclidean_blueprint() -> LevelBlueprint {
             flicker: 0.25,
             spot_dir: [0.0; 3],
             spot_cos: 0.0,
+            ..BlueprintLightDef::default()
         }],
         triggers: vec![BlueprintTriggerDef {
             id: "mobius_entry".into(),
@@ -5491,6 +5531,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 flicker: 0.06,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "sentry_south_red".into(),
@@ -5504,6 +5545,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 flicker: 0.12,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "cryo_medbay_teal".into(),
@@ -5517,6 +5559,7 @@ pub fn starter_scifi_reactor_blueprint() -> LevelBlueprint {
                 flicker: 0.02,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
         ],
         triggers: vec![BlueprintTriggerDef {
@@ -5932,6 +5975,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 flicker: 0.30,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "nave_crystal_violet".into(),
@@ -5945,6 +5989,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 flicker: 0.08,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "altar_amber_glow".into(),
@@ -5958,6 +6003,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 flicker: 0.16,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "reliquary_gold_pulse".into(),
@@ -5971,6 +6017,7 @@ pub fn starter_medieval_sanctum_blueprint() -> LevelBlueprint {
                 flicker: 0.10,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
         ],
         triggers: vec![],
@@ -6351,6 +6398,7 @@ pub fn starter_marble_museum_blueprint() -> LevelBlueprint {
             flicker: 0.04,
             spot_dir: [0.0; 3],
             spot_cos: 0.0,
+            ..BlueprintLightDef::default()
         }],
         triggers: vec![],
         doors: vec![],
@@ -6759,6 +6807,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 flicker: 0.05,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "hazard_beacon_red".into(),
@@ -6772,6 +6821,7 @@ pub fn starter_industrial_warehouse_blueprint() -> LevelBlueprint {
                 flicker: 0.35,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
         ],
         triggers: vec![],

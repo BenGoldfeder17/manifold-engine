@@ -47,6 +47,7 @@ fn emissive_quad_mesh(id: &str) -> MeshAsset {
         // Non-authored: still gets a material-table entry (via emissive), while stylised mode
         // ignores non-authored material entries (R14).
         authored: false,
+        metallic: 1.0,
         ..MeshMaterial::default()
     }])
 }
@@ -77,14 +78,14 @@ fn material_ids_do_not_change_the_stylised_image() {
     }];
     let frame_with_id = reg.build_gpu_frame(&world, &placements);
     assert!(
-        frame_with_id.pool_tris().iter().any(|t| (t.material >> 16) != 0),
+        frame_with_id.pool_tris().iter().any(|t| (t.material >> 16) & 0x3FF != 0),
         "expected assigned material id in frame triangles"
     );
 
-    // Same frame with bits 16-27 cleared by hand on a flat copy.
+    // Same frame with the material id (bits 16-25) cleared by hand on a flat copy.
     let mut frame_cleared = frame_with_id.to_flat();
     for t in &mut frame_cleared.tris {
-        t.material &= 0xF000_FFFF;
+        t.material &= 0xFC00_FFFF;
     }
 
     let cam = Camera {

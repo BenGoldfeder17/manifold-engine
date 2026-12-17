@@ -7,13 +7,15 @@
 //! gives (`tests/issue_95_pose_fast_path.rs` holds that per-corner evaluation as its reference).
 
 use crate::bvh::{BuiltBvh, GpuMeshTri, build_bvh};
-use crate::gltf_mesh::{CoordSpace, MAX_SKIN_INFLUENCES, MeshAsset, PoseKind, mat3_mul_vec, normal_matrix};
+use crate::gltf_mesh::{CoordSpace, MAX_SKIN_INFLUENCES, MeshAsset, MeshVertex, PoseKind, mat3_mul_vec, normal_matrix};
+use crate::line::{matrix_scale, scale_line_radii};
 use crate::math::{
     MAT4_IDENTITY, Mat4, Quat, cross3, dot3, mat4_mul, mat4_transform_dir, mat4_transform_point, normalize3,
     oct_decode_snorm16, oct_encode_snorm16, pack_tri_material, sub3,
 };
 use crate::tangents::{encode_tangent_angle, pack_tri_tangent_angles};
 use crate::tri_material_bits::pack_material_bits;
+use crate::vertex_color::vertex_color_eligible;
 use std::cell::RefCell;
 
 /// Marks a vertex tangent that cannot be packed (non-finite, or parallel to the vertex normal).
@@ -64,6 +66,9 @@ pub(crate) struct PoseScratch {
     /// ([`TANGENT_INVALID`] when it cannot be packed, or when the vertex has no normal).
     tan: Vec<[f32; 4]>,
     tan_q: Vec<u32>,
+    /// Uniform scale of each vertex's skinning matrix, for the radii of a line part's triangles
+    /// ([`crate::PartSurface::line`]); empty for other parts.
+    scale: Vec<f32>,
     /// Posed triangles in mesh order, before the BVH reorders them.
     tris: Vec<GpuMeshTri>,
 }
@@ -133,6 +138,7 @@ impl PoseScratch {
             self.nrm_ok = Vec::new();
             self.tan = Vec::new();
             self.tan_q = Vec::new();
+            self.scale = Vec::new();
         }
     }
 }
@@ -179,11 +185,15 @@ impl MeshAsset {
         out.reserve(self.parts.iter().map(|p| p.tris.len()).sum());
         for (part_idx, part) in self.parts.iter().enumerate() {
             let has_tangents = !part.surface.tangents.is_empty() && part.surface.tangents.len() == part.vertices.len();
+            let (vertex_colors, line) = (part.surface.vertex_colors, part.surface.line);
             scratch.pos.clear();
             scratch.nrm_enc.clear();
             scratch.nrm_ok.clear();
             scratch.tan.clear();
             scratch.tan_q.clear();
+            scratch.scale.clear();
+            // A node-animated part's one matrix scale (a skinned line part scales per vertex).
+            let mut part_scale = 1.0f32;
 
             let part_skin = self.skin.as_ref().and_then(|sk| sk.parts.get(part_idx)).and_then(Option::as_ref);
             let skin_range =
@@ -226,6 +236,9 @@ impl MeshAsset {
                         }
                         (m, normal_matrix(&m))
                     };
+                    if line {
+                        scratch.scale.push(matrix_scale(&m));
+                    }
                     let tangent = has_tangents.then(|| {
                         let t = part.surface.tangents[vi];
                         let td = map_p(mat4_transform_dir(&m, [t[0], t[1], t[2]]));
@@ -240,6 +253,9 @@ impl MeshAsset {
             } else {
                 let m = scratch.world.get(part.node_idx).copied().unwrap_or(MAT4_IDENTITY);
                 let nmat = normal_matrix(&m);
+                if line {
+                    part_scale = matrix_scale(&m);
+                }
                 // One matrix for the whole part, so consecutive vertices with the same normal (a
                 // flat face) share its encoding.
                 let mut last: Option<([u32; 3], (u32, bool))> = None;
@@ -265,7 +281,8 @@ impl MeshAsset {
             // The material id and transmissive flag depend on the part only.
             let part_bits = pack_material_bits(self, part_idx, 0);
             let (pos, nrm_enc, nrm_ok) = (&scratch.pos, &scratch.nrm_enc, &scratch.nrm_ok);
-            let (tan, tan_q) = (&scratch.tan, &scratch.tan_q);
+            let (tan, tan_q, scale) = (&scratch.tan, &scratch.tan_q, &scratch.scale);
+            let rgb = |v: &MeshVertex| [v.color[0], v.color[1], v.color[2]];
             for st in &part.tris {
                 let idx = st.indices.map(|i| i as usize);
                 let [i0, i1, i2] = idx;
@@ -307,7 +324,7 @@ impl MeshAsset {
                 } else {
                     (p0, e1, e2)
                 };
-                out.push(GpuMeshTri {
+                let mut tri = GpuMeshTri {
                     v0,
                     tex_layer: self.absolute_layer(st.tex_layer),
                     e1,
@@ -318,7 +335,19 @@ impl MeshAsset {
                     material: pack_tri_material(st.metallic, st.alpha_cutoff) | part_bits,
                     uv01: [va.uv[0], va.uv[1], vb.uv[0], vb.uv[1]],
                     uv2: [vc.uv[0], vc.uv[1], 0.0, uv2_w],
-                });
+                };
+                if vertex_colors && vertex_color_eligible(tri.material, tri.tex_layer, has_tangents) {
+                    tri.set_vertex_colors([rgb(va), rgb(vb), rgb(vc)]);
+                }
+                if line {
+                    // The radii scale with the posing matrix and then, like the corners, with the
+                    // normalisation.
+                    scale_line_radii(&mut tri, scale.get(i0).copied().unwrap_or(part_scale));
+                    if normalise {
+                        scale_line_radii(&mut tri, s);
+                    }
+                }
+                out.push(tri);
             }
         }
         scratch.release_large_buffers();

@@ -305,12 +305,8 @@ fn split_preserves_packed_tangents_and_skinning() {
             alpha_cutoff: 0.0,
         });
     }
-    let mut part = MeshPart {
-        node_idx: 0,
-        vertices: verts,
-        tris,
-        surface: PartSurface { material: 1, tangents: Vec::new(), uvs_missing: false },
-    };
+    let mut part =
+        MeshPart { node_idx: 0, vertices: verts, tris, surface: PartSurface { material: 1, ..PartSurface::default() } };
     part.surface.tangents = generate_part_tangents(&part);
 
     let q_ident = [0.0, 0.0, 0.0, 1.0];
@@ -352,7 +348,7 @@ fn split_preserves_packed_tangents_and_skinning() {
         Vec::new(),
         MeshImportOptions::scale(1.0).keep_origin(),
     )
-    .with_materials(vec![MeshMaterial { name: "m".into(), ..MeshMaterial::default() }])
+    .with_materials(vec![MeshMaterial { name: "m".into(), metallic: 1.0, ..MeshMaterial::default() }])
     .with_skin(skin)
     .unwrap();
 

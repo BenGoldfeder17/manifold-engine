@@ -22,6 +22,8 @@ struct RenderUniforms {
   // x = decal kinds in `decal_rects` (with NONE), y = placed decals after them, zw unused
   vfx_counts: vec4<u32>,
   view_player: vec4<u32>,
+  // rgb = flashlight colour (linear), w = flashlight candela (physical shading)
+  flash_color_cd: vec4<f32>,
 }
 
 struct AtlasRectGpu {
@@ -133,12 +135,14 @@ struct PrimarySurface {
   emission: vec4<f32>,  // rgb cd/m2 when a = 1; a = 0: derived from `emissive`
   occlusion: f32,       // material occlusion for indirect light only; 1 = none
   flags: u32,           // PS_FLAG_* and the class in bits 4-6
-  material: u32,        // mesh material id (GpuMeshTri.material bits 16-27) or cell material id
+  material: u32,        // mesh material id (GpuMeshTri.material bits 16-25) or cell material id
 }
 
 const PS_FLAG_VIEW_MODEL: u32 = 1u;
 const PS_FLAG_SAMPLED_EMITTER: u32 = 2u;
 const PS_FLAG_AUTHORED: u32 = 4u;
+// Reserved, never set: every mesh triangle is shaded from both sides (`mesh_shading_normal`), and
+// two-sided sheets are marked per triangle for the probes (`TRI_FLAG_DOUBLE_SIDED` in `march.wgsl`).
 const PS_FLAG_TWO_SIDED: u32 = 8u;
 const PS_CLASS_SHIFT: u32 = 4u;
 const PS_CLASS_MASK: u32 = 7u;
@@ -148,6 +152,8 @@ const SURFACE_CLASS_THIN_GLASS: u32 = 1u;
 const SURFACE_CLASS_SOLID_GLASS: u32 = 2u;
 const SURFACE_CLASS_WATER: u32 = 3u;
 const SURFACE_CLASS_FOLIAGE: u32 = 4u;
+// A mesh material with a subsurface class (skin, wax, marble) and no transmission or
+// translucency: its diffuse response is `subsurface_response` (physical shading).
 const SURFACE_CLASS_SUBSURFACE: u32 = 5u;
 
 // Return codes for `phys_resolve_step` (shared by `light.wgsl` and `light_styl.wgsl` / `light_phys_jobs.wgsl`).

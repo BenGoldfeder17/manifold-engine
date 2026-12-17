@@ -263,6 +263,15 @@ pub fn non_finite_values(world: &World) -> Vec<String> {
     }
     for l in &m.lights {
         let scalars = [l.intensity, l.radius, l.flicker, l.spot_cos];
+        if !all_finite(l.half_size.into_iter().chain(l.axis_u).chain(l.axis_v)) {
+            push(format!(
+                "light '{}': its source shape has a non-finite value (half_size={}, axis_u={}, axis_v={})",
+                l.id,
+                list_text(&l.half_size),
+                list_text(&l.axis_u),
+                list_text(&l.axis_v)
+            ));
+        }
         if !all_finite(l.pos.into_iter().chain(l.color).chain(l.spot_dir).chain(scalars)) {
             push(format!(
                 "light '{}': a setting has a non-finite value (pos={}, color={}, intensity={}, radius={}, flicker={}, spot_dir={}, spot_cos={})",

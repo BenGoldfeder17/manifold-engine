@@ -363,12 +363,36 @@ fn trace_meshes_in_cell(
                 let Some(tri) = meshes.tri(tri_idx) else {
                     continue;
                 };
-                let Some((t_hit, u, v)) = ray_tri_hit_uv(lo, ld, tri.v0, tri.e1, tri.e2, best_t) else {
+                let Some((t_face, u, v)) = ray_tri_hit_uv(lo, ld, tri.v0, tri.e1, tri.e2, best_t) else {
                     continue;
                 };
                 if tri.material & tri_reject != 0 {
                     continue;
                 }
+                // A line triangle stands for its segment's capsule at the true radius
+                // (`manifold_assets::line`); the hit is on the capsule, its normal points away from
+                // the segment.
+                if let Some(seg) = manifold_assets::line::line_segment(tri) {
+                    let Some((t_hit, n_local)) =
+                        manifold_assets::line::ray_line_hit(&seg, seg.radius, lo, ld, t_face, 1.0e-5, best_t)
+                    else {
+                        continue;
+                    };
+                    best_t = t_hit;
+                    let n = to_cell(n_local);
+                    let ng = if dot3(n, ray_d) < 0.0 { n } else { [-n[0], -n[1], -n[2]] };
+                    best = Some(MeshCellHit {
+                        t: t_hit,
+                        inst: inst_idx,
+                        tri: tri_idx,
+                        bary: [u, v],
+                        ng,
+                        ns: ng,
+                        entering: true,
+                    });
+                    continue;
+                }
+                let t_hit = t_face;
                 let cutoff = tri.alpha_cutoff();
                 if cutoff > 0.0 && alpha_at(tri, &p.scene.textures, u, v) < cutoff {
                     continue;

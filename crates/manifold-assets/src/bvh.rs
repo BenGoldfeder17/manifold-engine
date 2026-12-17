@@ -4,7 +4,7 @@ use crate::math::{
     cross3, dot3, normalize3, oct_decode_snorm16, srgb_to_linear, sub3, unpack_rgba8, unpack_rough_emit,
     unpack_tri_material,
 };
-use crate::mesh_material::{GpuMeshMaterial, MESH_MAT_DOUBLE_SIDED, MESH_MAT_SAMPLED_EMITTER};
+use crate::mesh_material::{GpuMeshMaterial, MESH_MAT_DOUBLE_SIDED, MESH_MAT_NO_LIGHT, MESH_MAT_SAMPLED_EMITTER};
 use bytemuck::{Pod, Zeroable};
 use manifold_core::topo::{pass_sight, unfold_all};
 use manifold_core::world::{CellId, Pose, World};
@@ -145,21 +145,34 @@ pub fn inst_passes_filter(flags: u32, kind: RayKind) -> bool {
     };
     (flags & reject) == 0
 }
-/// Shift of the 12-bit mesh material index inside `GpuMeshTri::material` (bits 16-27).
+/// Shift of the 10-bit mesh material index inside `GpuMeshTri::material` (bits 16-25).
 pub const TRI_MATERIAL_SHIFT: u32 = 16;
-/// Mask of the 12-bit mesh material index inside `GpuMeshTri::material`.
-pub const TRI_MATERIAL_MASK: u32 = 0xFFF;
-/// Triangle belongs to a transmissive material (`GpuMeshTri::material` bit 28).
-pub const TRI_FLAG_TRANSMISSIVE: u32 = 1 << 28;
-/// Triangle uses hashed alpha cutout (`GpuMeshTri::material` bit 29).
-pub const TRI_FLAG_HASHED_ALPHA: u32 = 1 << 29;
-/// Shadow rays pass through the triangle (`GpuMeshTri::material` bit 30), set from
+/// Mask of the 10-bit mesh material index inside `GpuMeshTri::material`: every entry of the
+/// [`crate::MESH_MATERIAL_COUNT`]-entry table fits.
+pub const TRI_MATERIAL_MASK: u32 = 0x3FF;
+const _: () = assert!(TRI_MATERIAL_MASK as usize + 1 >= crate::mesh_material::MESH_MATERIAL_COUNT);
+/// Shadow rays pass through the triangle (`GpuMeshTri::material` bit 26), set from
 /// [`crate::MeshMaterial::casts_shadow`]`: false`. The per-material twin of [`INST_FLAG_NO_SHADOW`].
-pub const TRI_FLAG_NO_SHADOW: u32 = 1 << 30;
-/// Reflection, GI and probe rays pass through the triangle (`GpuMeshTri::material` bit 31), set
+pub const TRI_FLAG_NO_SHADOW: u32 = 1 << 26;
+/// Reflection, GI and probe rays pass through the triangle (`GpuMeshTri::material` bit 27), set
 /// from [`crate::MeshMaterial::visible_to_secondary`]`: false`. The per-material twin of
 /// [`INST_FLAG_NO_SECONDARY`].
-pub const TRI_FLAG_NO_SECONDARY: u32 = 1 << 31;
+pub const TRI_FLAG_NO_SECONDARY: u32 = 1 << 27;
+/// Triangle belongs to a transmissive material (`GpuMeshTri::material` bit 28).
+pub const TRI_FLAG_TRANSMISSIVE: u32 = 1 << 28;
+/// Triangle whose coverage of a pixel is resolved by the renderer, not by its geometry
+/// (`GpuMeshTri::material` bit 29): the faces of a line's proxy prisms ([`crate::line::TRI_FLAG_LINE`]
+/// is this bit; see [`crate::line`]).
+pub const TRI_FLAG_HASHED_ALPHA: u32 = 1 << 29;
+/// Triangle is a two-sided sheet (`GpuMeshTri::material` bit 30): its back is a real surface, not
+/// the inside of a solid. Set from [`crate::PartSurface::double_sided`] or the part's
+/// [`crate::MeshMaterial::double_sided`]. Every mesh triangle is drawn from both sides anyway (the
+/// shading normal is turned toward the ray); the bit tells light probes that a ray reaching the
+/// back has not entered geometry.
+pub const TRI_FLAG_DOUBLE_SIDED: u32 = 1 << 30;
+/// Triangle carries per-vertex colours in `GpuMeshTri::uv2[2..4]` (`GpuMeshTri::material` bit 31;
+/// see [`crate::vertex_color`]).
+pub const TRI_FLAG_VERTEX_COLOR: u32 = 1 << 31;
 
 /// CPU twin of the ray-kind part of `leaf_accept` in `march.wgsl`: whether a ray of `kind` can
 /// stop at a triangle whose `GpuMeshTri::material` word is `material` ([`TRI_FLAG_NO_SHADOW`],
@@ -260,7 +273,9 @@ pub struct GpuMeshTri {
     /// shader wraps per sample).
     pub uv01: [f32; 4],
     /// Texture coordinates of vertex 2 in `[0..2]`; `[2]` = packed opacity micro-map (`u32` bits);
-    /// `[3]` = packed vertex tangents (`u32` bits, see [`crate::tangents`]).
+    /// `[3]` = packed vertex tangents (`u32` bits, see [`crate::tangents`]). With
+    /// [`TRI_FLAG_VERTEX_COLOR`] set in `material`, `[2]` and `[3]` hold the three vertex colours
+    /// instead (see [`crate::vertex_color`]).
     pub uv2: [f32; 4],
 }
 
@@ -1915,7 +1930,10 @@ pub fn tri_alpha_at_level(
 /// non-cutout, or `level > OMM_MAX_LEVEL`.
 #[inline]
 pub fn omm_cut_out(tri: &GpuMeshTri, u: f32, v: f32, level: u32) -> Option<bool> {
-    if level > crate::opacity_micromap::OMM_MAX_LEVEL || ((tri.material >> 8) & 0xFF) == 0 {
+    if level > crate::opacity_micromap::OMM_MAX_LEVEL
+        || ((tri.material >> 8) & 0xFF) == 0
+        || (tri.material & TRI_FLAG_VERTEX_COLOR) != 0
+    {
         return None;
     }
     match crate::opacity_micromap::omm_state(tri, u, v) {
@@ -2170,14 +2188,29 @@ fn cpu_ray_instances(
                 let Some(tri) = frame.tri(tri_idx) else {
                     continue;
                 };
-                let Some((t_hit, u, v)) = ray_tri_hit_uv(lo, ld, tri.v0, tri.e1, tri.e2, best_t) else {
+                let Some((t_face, u, v)) = ray_tri_hit_uv(lo, ld, tri.v0, tri.e1, tri.e2, best_t) else {
                     continue;
                 };
+                // A line triangle stands for its segment's capsule at the true radius (the CPU
+                // twins never widen a line to the pixel, unlike the G-buffer's camera rays).
+                let line_hit = match crate::line::line_segment(tri) {
+                    Some(seg) => match crate::line::ray_line_hit(&seg, seg.radius, lo, ld, t_face, RAY_T_MIN, best_t) {
+                        Some(hit) => Some(hit),
+                        None => continue,
+                    },
+                    None => None,
+                };
+                // A line triangle has no cut-out (its cutoff is 0), so for it `cut_out` is only the
+                // ray-kind filter of its material ([`tri_passes_filter`]), which still applies.
                 if cut_out(tri, inst, u, v) {
                     continue;
                 }
+                let t_hit = line_hit.map_or(t_face, |h| h.0);
                 best_t = t_hit;
-                let normal = shading_normal_facing(tri, u, v, ray_d, to_cell);
+                let normal = match line_hit {
+                    Some((_, n_local)) => to_cell(n_local),
+                    None => shading_normal_facing(tri, u, v, ray_d, to_cell),
+                };
                 let rgba = unpack_rgba8(tri.rgba);
                 let (rough, emissive) = unpack_rough_emit(tri.rough_emit);
                 best = Some(CpuMeshHit {
@@ -2247,6 +2280,9 @@ fn ray_aabb_intersects(o: [f32; 3], d: [f32; 3], lo: [f32; 3], hi: [f32; 3], t_m
 const EMISSIVE_STYL_TO_NITS: f32 = 614.4;
 const EMISSIVE_CELL_AREA_M2: f32 = 4.0;
 const EMISSIVE_FACE_OFFSET_CELLS: f32 = 0.005;
+/// Flux-weighted mean cosine between the single-sided emissive triangles' normals and their
+/// offsets from the emitter's centroid below which a 3D emitter counts as an inward-facing shell.
+const EMISSIVE_HOLLOW_MEAN_COS: f64 = -0.25;
 
 fn vec3_len(v: [f32; 3]) -> f32 {
     dot3(v, v).sqrt()
@@ -2304,23 +2340,31 @@ fn jacobi_3x3_axes(mut a: [[f64; 3]; 3]) -> [[f32; 3]; 3] {
     ]
 }
 
+/// Emitted radiance of one triangle in cd/m2, whether it is an explicit sampled emitter, whether
+/// it emits from both sides, and whether its material carries `MESH_MAT_NO_LIGHT` (never fitted
+/// into a light). A two-sided triangle is either marked itself ([`TRI_FLAG_DOUBLE_SIDED`], set
+/// from the part or its material) or has a double-sided table material, so a procedural sheet
+/// marked with `PartBuilder::set_double_sided` is the same light before and after a glTF round
+/// trip (which turns the part flag into a `doubleSided` material).
 fn tri_emission_nits(
     tri: &GpuMeshTri,
     materials: &[GpuMeshMaterial],
     tex_mean: &mut impl FnMut(u32) -> [f32; 3],
-) -> ([f32; 3], bool, bool) {
+) -> ([f32; 3], bool, bool, bool) {
+    let tri_double_sided = (tri.material & TRI_FLAG_DOUBLE_SIDED) != 0;
     let mat_id = (tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
     if mat_id != 0 && (mat_id as usize) < materials.len() {
         let m = materials[mat_id as usize];
         let explicit = (m.flags[0] & MESH_MAT_SAMPLED_EMITTER) != 0;
-        let double_sided = (m.flags[0] & MESH_MAT_DOUBLE_SIDED) != 0;
+        let double_sided = tri_double_sided || (m.flags[0] & MESH_MAT_DOUBLE_SIDED) != 0;
+        let no_light = (m.flags[0] & MESH_MAT_NO_LIGHT) != 0;
         let mut e = [
             if m.emissive[0].is_finite() { m.emissive[0].max(0.0) } else { 0.0 },
             if m.emissive[1].is_finite() { m.emissive[1].max(0.0) } else { 0.0 },
             if m.emissive[2].is_finite() { m.emissive[2].max(0.0) } else { 0.0 },
         ];
         if e[0] <= 0.0 && e[1] <= 0.0 && e[2] <= 0.0 {
-            return ([0.0; 3], explicit, double_sided);
+            return ([0.0; 3], explicit, double_sided, no_light);
         }
         if m.layers[3] != NO_MESH_TEX {
             let tm = tex_mean(m.layers[3]);
@@ -2334,11 +2378,12 @@ fn tri_emission_nits(
             ],
             explicit,
             double_sided,
+            no_light,
         )
     } else {
         let (_, emit_s) = unpack_rough_emit(tri.rough_emit);
         if !emit_s.is_finite() || emit_s <= 0.0 {
-            return ([0.0; 3], false, false);
+            return ([0.0; 3], false, tri_double_sided, false);
         }
         let rgba = unpack_rgba8(tri.rgba);
         let mut lin = [srgb_to_linear(rgba[0]), srgb_to_linear(rgba[1]), srgb_to_linear(rgba[2])];
@@ -2347,23 +2392,38 @@ fn tri_emission_nits(
             lin = [lin[0] * tm[0], lin[1] * tm[1], lin[2] * tm[2]];
         }
         let scale = emit_s * 1.35 * EMISSIVE_STYL_TO_NITS;
-        ([lin[0] * scale, lin[1] * scale, lin[2] * scale], false, false)
+        ([lin[0] * scale, lin[1] * scale, lin[2] * scale], false, tri_double_sided, false)
     }
 }
 
 /// Analyse `tris` in local mesh coordinates and fit one or two [`EmissiveMeshLocal`] area lights
 /// when the mesh has emissive triangles exceeding [`EMISSIVE_MESH_THRESHOLD_NITS`] or carrying
-/// [`MESH_MAT_SAMPLED_EMITTER`].
+/// [`MESH_MAT_SAMPLED_EMITTER`]. Triangles of a `MESH_MAT_NO_LIGHT` material are never fitted;
+/// [`EmissiveFit::suppressed`] reports that the mesh has some.
 pub(crate) fn analyze_emissive_mesh_tris(
     tris: &[GpuMeshTri],
     materials: &[GpuMeshMaterial],
     tex_mean: &mut impl FnMut(u32) -> [f32; 3],
+) -> EmissiveFit {
+    let mut any_emitter = false;
+    let mut suppressed = false;
+    let lights = fit_emissive_mesh_tris(tris, materials, tex_mean, &mut any_emitter, &mut suppressed);
+    EmissiveFit { lights, any_emitter, suppressed }
+}
+
+fn fit_emissive_mesh_tris(
+    tris: &[GpuMeshTri],
+    materials: &[GpuMeshMaterial],
+    tex_mean: &mut impl FnMut(u32) -> [f32; 3],
+    any_emitter: &mut bool,
+    any_suppressed: &mut bool,
 ) -> Vec<EmissiveMeshLocal> {
     struct EmTri {
         v: [[f32; 3]; 3],
         c: [f32; 3],
         n: [f32; 3],
         w: f64,
+        double_sided: bool,
     }
     let mut tris_em: Vec<EmTri> = Vec::new();
     let mut total_flux_rgb = [0.0f64; 3];
@@ -2373,9 +2433,20 @@ pub(crate) fn analyze_emissive_mesh_tris(
     let mut any_double_sided = false;
 
     for tri in tris {
-        let (emit_nits, explicit, double_sided) = tri_emission_nits(tri, materials, tex_mean);
+        let (emit_nits, explicit, double_sided, no_light) = tri_emission_nits(tri, materials, tex_mean);
         let lum = 0.2126 * emit_nits[0] + 0.7152 * emit_nits[1] + 0.0722 * emit_nits[2];
         if !(lum.is_finite() && (lum > EMISSIVE_MESH_THRESHOLD_NITS || (explicit && lum > 1.0e-3))) {
+            continue;
+        }
+        // A glowing line counts as glowing (so a placement's `emits_light = false` still drops
+        // its glow from bounce light), but its proxy prism is far wider than the line: it is
+        // never fitted into an area light.
+        *any_emitter = true;
+        if no_light {
+            *any_suppressed = true;
+            continue;
+        }
+        if tri.material & crate::line::TRI_FLAG_LINE != 0 {
             continue;
         }
         let cr = cross3(tri.e1, tri.e2);
@@ -2411,7 +2482,7 @@ pub(crate) fn analyze_emissive_mesh_tris(
         }
         total_weight += w;
         any_double_sided |= double_sided;
-        tris_em.push(EmTri { v: [v0, v1, v2], c, n: n_tri, w });
+        tris_em.push(EmTri { v: [v0, v1, v2], c, n: n_tri, w, double_sided });
     }
 
     if tris_em.is_empty() || total_weight <= 1.0e-6 {
@@ -2642,9 +2713,17 @@ pub(crate) fn analyze_emissive_mesh_tris(
     // (orb, bulb, lantern). Inward-facing hollow enclosures (normals pointing toward the centroid,
     // such as glowing cavities or furnace shells) cannot be represented by an outward sphere at
     // their centre; leave them un-extracted so bounce and reflection hits keep their true geometry.
+    // Only single-sided triangles vote: a double-sided triangle radiates both ways, so it can
+    // never be an inward-facing shell, and for crossed cards through the centroid its
+    // `dot(normal, offset)` is rounding noise. The shell is rejected only on a clear majority
+    // (flux-weighted mean cosine below `EMISSIVE_HOLLOW_MEAN_COS`), never on the sign of a sum
+    // near zero.
     let mut outward_sum = 0.0f64;
     let mut outward_weight = 0.0f64;
     for t in &tris_em {
+        if t.double_sided {
+            continue;
+        }
         let d = sub3(t.c, centroid);
         let d_len = vec3_len(d);
         if d_len > 1.0e-5 {
@@ -2652,7 +2731,7 @@ pub(crate) fn analyze_emissive_mesh_tris(
             outward_weight += t.w;
         }
     }
-    if outward_weight > 0.0 && outward_sum < 0.0 {
+    if outward_weight > 0.0 && outward_sum < EMISSIVE_HOLLOW_MEAN_COS * outward_weight {
         return Vec::new();
     }
 
@@ -2675,6 +2754,27 @@ pub(crate) fn analyze_emissive_mesh_tris(
         shape: EmissiveLightShape::Sphere,
         two_sided: false,
     }]
+}
+
+/// Result of [`analyze_emissive_mesh_tris`] for one mesh.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EmissiveFit {
+    /// The fitted area lights (none, one, or the two faces of a two-sided panel).
+    pub lights: Vec<EmissiveMeshLocal>,
+    /// The mesh has triangles bright enough to be fitted (whether or not a light came of them).
+    pub any_emitter: bool,
+    /// Some of those triangles belong to a `MESH_MAT_NO_LIGHT` material and were left out.
+    pub suppressed: bool,
+}
+
+impl EmissiveFit {
+    /// Instances of the mesh carry [`INST_FLAG_SAMPLED_EMITTER`], which drops their emission on
+    /// diffuse bounce, rough-reflection and probe hits: when lights were fitted (they carry the
+    /// light instead), when a material opted out, or when the placement opted out
+    /// (`emits_light` false) and the mesh glows at all.
+    pub fn flags_instances(&self, emits_light: bool) -> bool {
+        !self.lights.is_empty() || self.suppressed || (!emits_light && self.any_emitter)
+    }
 }
 
 /// Transform a local-space [`EmissiveMeshLocal`] emitter into a placement cell's chart.
@@ -2723,6 +2823,9 @@ pub(crate) fn transform_emissive_local(
 /// Extract fitted area lights for a hand-built [`MeshGpuFrame`] and stamp
 /// [`INST_FLAG_SAMPLED_EMITTER`] on matching instances. Frames built by
 /// [`crate::AssetRegistry::build_gpu_frame_with_clips`] populate `emissive_lights` automatically.
+/// A hand-built frame has no placements, so `MeshPlacement::emits_light` does not exist here:
+/// the per-material switch (`MeshMaterial::emits_light`) is honoured, and an instance that
+/// should give no light can be flagged `INST_FLAG_NO_SECONDARY` (skipped below).
 pub fn extract_emissive_lights_for_frame(frame: &mut MeshGpuFrame, materials: &[GpuMeshMaterial]) {
     // As the frame builder: only a placement seen by camera and secondary rays is a sampled light.
     const EMITTER_SKIP_FLAGS: u32 =
@@ -2731,7 +2834,7 @@ pub fn extract_emissive_lights_for_frame(frame: &mut MeshGpuFrame, materials: &[
     let total_tris = frame.tri_count();
     let mut no_tex = |_: u32| [1.0f32; 3];
     // Map (bvh_root, first_tri) -> local emitters so portal duplicates share analysis.
-    let mut by_bvh: std::collections::HashMap<(u32, u32), Vec<EmissiveMeshLocal>> = std::collections::HashMap::new();
+    let mut by_bvh: std::collections::HashMap<(u32, u32), EmissiveFit> = std::collections::HashMap::new();
     for inst in &frame.instances {
         let flags = inst.meta[2];
         if (flags & EMITTER_SKIP_FLAGS) != 0 {
@@ -2770,12 +2873,13 @@ pub fn extract_emissive_lights_for_frame(frame: &mut MeshGpuFrame, materials: &[
         if (flags & EMITTER_SKIP_FLAGS) != 0 {
             continue;
         }
-        let Some(locals) = by_bvh.get(&(inst.bvh_root, inst.meta[3])) else {
+        let Some(fit) = by_bvh.get(&(inst.bvh_root, inst.meta[3])) else {
             continue;
         };
-        if locals.is_empty() {
+        if !fit.flags_instances(true) {
             continue;
         }
+        let locals = &fit.lights;
         inst.meta[2] |= INST_FLAG_SAMPLED_EMITTER;
         if (flags & INST_FLAG_PORTAL_DUP) != 0 {
             continue;

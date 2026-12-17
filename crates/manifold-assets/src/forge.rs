@@ -496,6 +496,8 @@ pub const MESH_SHAPES: &[&str] = &[
     "capsule",
     "beam",
     "pipe",
+    "wire",
+    "line",
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -551,7 +553,7 @@ fn default_custom_cat() -> String {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MeshPartRecipe {
-    /// Primitive shape: `"box"`, `"cylinder"`, `"cone"`, `"frustum"`, `"sphere"`, `"torus"`, `"crystal"`, `"pyramid"`, `"capsule"`.
+    /// Primitive shape: `"box"`, `"cylinder"`, `"cone"`, `"frustum"`, `"sphere"`, `"torus"`, `"crystal"`, `"pyramid"`, `"capsule"`, `"wire"`, `"line"`.
     #[serde(default = "default_shape_box")]
     pub shape: String,
     #[serde(default = "default_root_node")]
@@ -602,6 +604,26 @@ pub struct MeshPartRecipe {
     /// resampled to `256x256` and multiplied by `color`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture: Option<String>,
+    /// The polyline of a `"wire"` (a tube of `radius` through these points, see
+    /// [`PartBuilder::add_wire_sides`]; `sides` defaults to 4) or a `"line"` (a line of true
+    /// `radius` drawn at least a pixel wide, see [`crate::line::LineBuilder`]). When empty, it runs
+    /// from `pos` to `pos2`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<[f32; 3]>,
+    /// The part is a two-sided sheet (cloth, a flag, a leaf card): see
+    /// [`crate::PartSurface::double_sided`]. Parts of one node with and without the key become
+    /// separate mesh parts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub double_sided: bool,
+}
+
+impl Default for MeshPartRecipe {
+    /// A `"box"` on the `root` node with the default colour and roughness; start from it
+    /// (`MeshPartRecipe { shape: "wire".into(), ..Default::default() }`) so later fields do not
+    /// break the build.
+    fn default() -> Self {
+        part_base(&default_shape_box(), &default_root_node(), &default_part_color(), default_roughness(), 0.0)
+    }
 }
 
 /// Complete declarative 3D model blueprint stored in `assets/recipes/meshes/<slug>.toml`
@@ -830,6 +852,9 @@ impl MeshRecipe {
             .collect();
 
         let mut builders: Vec<PartBuilder> = (0..nodes.len()).map(PartBuilder::new).collect();
+        let mut sheet_builders: Vec<Option<PartBuilder>> = (0..nodes.len()).map(|_| None).collect();
+        // Lines of a node are a mesh part of their own (`PartSurface::line`).
+        let mut line_builders: Vec<Option<crate::line::LineBuilder>> = (0..nodes.len()).map(|_| None).collect();
         let mut textures: Vec<Vec<u8>> = Vec::new();
         let mut large_textures: Vec<Vec<u8>> = Vec::new();
         let mut huge_textures: Vec<Vec<u8>> = Vec::new();
@@ -885,7 +910,16 @@ impl MeshRecipe {
                     }
                 }
             };
-            let pb = &mut builders[node_idx];
+            // Two-sided parts of a node get a builder (a mesh part) of their own: the flag is per part.
+            let pb = if part.double_sided {
+                sheet_builders[node_idx].get_or_insert_with(|| {
+                    let mut pb = PartBuilder::new(node_idx);
+                    pb.set_double_sided(true);
+                    pb
+                })
+            } else {
+                &mut builders[node_idx]
+            };
             pb.set_texture(layer);
             pb.set_metallic(part.metallic);
             let sides = |default: usize| part.sides.unwrap_or(default).clamp(3, 256);
@@ -1063,6 +1097,39 @@ impl MeshRecipe {
                         );
                     }
                 }
+                "wire" => {
+                    let r = part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.01 });
+                    let line: Vec<[f32; 3]> = if part.points.is_empty() {
+                        let p0 = part.pos;
+                        vec![p0, part.pos2.unwrap_or([p0[0], p0[1], p0[2] + part.height.unwrap_or(0.45)])]
+                    } else {
+                        part.points.clone()
+                    };
+                    if pb.add_wire_sides(&line, r, part.sides.unwrap_or(4), color, rough, emit) == 0 {
+                        return Err(format!(
+                            "part #{pi}: a wire needs at least two distinct finite points and a positive radius"
+                        ));
+                    }
+                }
+                "line" => {
+                    if part.texture.is_some() {
+                        return Err(format!("part #{pi}: a line carries no texture"));
+                    }
+                    let r = part.radius.unwrap_or(0.002);
+                    let points: Vec<[f32; 3]> = if part.points.is_empty() {
+                        let p0 = part.pos;
+                        vec![p0, part.pos2.unwrap_or([p0[0], p0[1], p0[2] + part.height.unwrap_or(0.45)])]
+                    } else {
+                        part.points.clone()
+                    };
+                    let lb = line_builders[node_idx].get_or_insert_with(|| crate::line::LineBuilder::new(node_idx));
+                    lb.set_metallic(part.metallic);
+                    if lb.add_line(&points, r, color, rough, emit) == 0 {
+                        return Err(format!(
+                            "part #{pi}: a line needs at least two distinct finite points and a positive radius"
+                        ));
+                    }
+                }
                 _ => {
                     // "capsule" | "beam" | "pipe"
                     let r = part.radius.unwrap_or_else(|| if part.size[0] > 0.0 { part.size[0] } else { 0.05 });
@@ -1078,7 +1145,13 @@ impl MeshRecipe {
             pb.set_texture(crate::bvh::NO_MESH_TEX);
         }
 
-        let parts = builders.into_iter().map(PartBuilder::finish).filter(|p| !p.tris.is_empty()).collect::<Vec<_>>();
+        let parts = builders
+            .into_iter()
+            .chain(sheet_builders.into_iter().flatten())
+            .map(PartBuilder::finish)
+            .chain(line_builders.into_iter().flatten().map(crate::line::LineBuilder::finish))
+            .filter(|p| !p.tris.is_empty())
+            .collect::<Vec<_>>();
         if parts.is_empty() {
             return Err(format!("mesh recipe '{slug}' produced zero triangles"));
         }
@@ -1304,6 +1377,8 @@ fn part_base(shape: &str, node: &str, color: &str, rough: f32, emit: f32) -> Mes
         metallic: 0.0,
         emissive: emit,
         texture: None,
+        points: Vec::new(),
+        double_sided: false,
     }
 }
 
@@ -4324,6 +4399,7 @@ pub fn create_level_asset(
             flicker: 0.0,
             spot_dir: [0.0; 3],
             spot_cos: 0.0,
+            ..BlueprintLightDef::default()
         }],
         triggers: vec![],
         doors: vec![],
@@ -4576,6 +4652,7 @@ pub fn studio_preview_blueprint(mesh_id: Option<&str>, material_slug: Option<&st
                 flicker: 0.0,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
             BlueprintLightDef {
                 id: "rim_cyan".into(),
@@ -4589,6 +4666,7 @@ pub fn studio_preview_blueprint(mesh_id: Option<&str>, material_slug: Option<&st
                 flicker: 0.0,
                 spot_dir: [0.0; 3],
                 spot_cos: 0.0,
+                ..BlueprintLightDef::default()
             },
         ],
         triggers: vec![],
@@ -4621,7 +4699,7 @@ anim_duration = 3.0
 anim_amplitude = 0.08
 
 [[parts]]
-shape = "frustum"      # box | cylinder | cone | frustum | sphere | torus | crystal | pyramid | capsule
+shape = "frustum"      # box | cylinder | cone | frustum | sphere | torus | crystal | pyramid | capsule | wire
 node = "root"
 pos = [0.0, 0.0, 0.0]
 radius = 0.24
@@ -4652,6 +4730,14 @@ metallic = 0.3
 texture = "textures/my_plate.png"  # optional .png/.jpg, relative to the assets dir; per-shape UVs
 # Other part fields: radius, radius_top, height, sides (segments; pyramid 4 = rectangular base),
 # minor_sides (torus tube), axis = "x" | "y" | "z" (cylinders).
+# double_sided = true      # per part: a two-sided sheet (cloth, flag, leaf card), so light probes
+#                          # beside it do not take its back for the inside of a solid.
+# shape = "wire": a tube of `radius` (default 0.01) through `points = [[x, y, z], ...]` (or from
+# `pos` to `pos2`), `sides` around (default 4). Keep wires at least about a pixel thick where they
+# are seen (see "Thin geometry" in AGENTS.md); thinner ones break into dots.
+# shape = "line": a line of true `radius` (default 0.002) through `points` (or `pos` to `pos2`),
+# drawn at least one traced pixel wide and as faint as its real coverage, so it never breaks into
+# dots (wires, strings, stitching). No texture; the .glb gets a plain tube of the true radius.
 # replace_builtin = true   # top-level: required when `id` is a built-in mesh
 "##
         }

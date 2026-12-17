@@ -103,6 +103,82 @@ pub struct AppOptions {
     /// a window or touching a GPU, print median/p90 tick & visual-build timings plus player state,
     /// and exit cleanly.
     pub simulate_secs: Option<f32>,
+    /// Frames a `--headless-shot` simulates and renders before it saves the last one
+    /// (`--shot-frames N`, 1..=4096; default [`DEFAULT_SHOT_FRAMES`] = 4). The temporal upscaler
+    /// adds one jittered sample per frame, so a still of thin geometry (wires, railings, text)
+    /// needs more frames than the default to settle: 16 to 32 with `--preset native`.
+    pub shot_frames: u32,
+    /// Supersampling of headless and scripted shots (`--shot-supersample N`, 1..=4; default 1 =
+    /// off): the shot is rendered at `N` times `initial_size` in each direction (HUD included,
+    /// which scales with the height) and box-filtered down in linear light to `initial_size`
+    /// before it is saved. This is what anti-aliases geometry thinner than a traced pixel (wires,
+    /// strings, stitching), which the temporal upscaler cannot: use it with `--preset native`. It
+    /// costs `N * N` times the pixels, and `N` is lowered (with a note on stderr) where the
+    /// larger picture would pass [`MAX_SHOT_SIDE`] pixels. The window is not affected.
+    pub shot_supersample: u32,
+}
+
+/// Frames a `--headless-shot` renders unless `--shot-frames` says otherwise.
+pub const DEFAULT_SHOT_FRAMES: u32 = 4;
+/// Largest `--shot-frames` value.
+pub const MAX_SHOT_FRAMES: u32 = 4096;
+/// Largest `--shot-supersample` factor.
+pub const MAX_SHOT_SUPERSAMPLE: u32 = 4;
+/// Longest side, in pixels, a supersampled shot is rendered at.
+pub const MAX_SHOT_SIDE: u32 = 8192;
+
+/// The supersampling factor a shot of `opts` uses: [`AppOptions::shot_supersample`] within
+/// `1..=MAX_SHOT_SUPERSAMPLE`, lowered until the rendered picture's longer side fits
+/// [`MAX_SHOT_SIDE`].
+pub fn shot_supersample_factor(opts: &AppOptions) -> u32 {
+    let longest = opts.initial_size.0.max(opts.initial_size.1).max(1);
+    let mut n = opts.shot_supersample.clamp(1, MAX_SHOT_SUPERSAMPLE);
+    while n > 1 && longest.saturating_mul(n) > MAX_SHOT_SIDE {
+        n -= 1;
+    }
+    n
+}
+
+/// `opts` with its picture `factor` times as large in each direction (for a supersampled shot).
+fn supersampled_options(opts: &AppOptions, factor: u32) -> AppOptions {
+    let size = (opts.initial_size.0.max(1) * factor, opts.initial_size.1.max(1) * factor);
+    let mut big = opts.clone();
+    big.initial_size = size;
+    big.render_config.output_size = size;
+    big
+}
+
+/// Box-filters an RGBA8 picture down by `factor` in each direction, averaging colour in linear
+/// light (alpha as stored). `width` and `height` are the size of `rgba` and must be multiples of
+/// `factor`. Returns the smaller picture's `(width, height, rgba)`.
+pub fn downsample_shot(width: u32, height: u32, rgba: &[u8], factor: u32) -> (u32, u32, Vec<u8>) {
+    let n = factor.max(1);
+    if n == 1 || rgba.len() != (width as usize) * (height as usize) * 4 {
+        return (width, height, rgba.to_vec());
+    }
+    let to_linear: Vec<f32> = (0..256).map(|v| manifold_assets::math::srgb_to_linear(v as f32 / 255.0)).collect();
+    let (w, h) = (width / n, height / n);
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    let inv = 1.0 / (n * n) as f32;
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0.0f32; 4];
+            for sy in 0..n {
+                for sx in 0..n {
+                    let o = (((y * n + sy) * width + x * n + sx) * 4) as usize;
+                    for c in 0..3 {
+                        sum[c] += to_linear[rgba[o + c] as usize];
+                    }
+                    sum[3] += rgba[o + 3] as f32;
+                }
+            }
+            for s in &sum[..3] {
+                out.push((manifold_assets::math::linear_to_srgb(s * inv).clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+            out.push((sum[3] * inv).round() as u8);
+        }
+    }
+    (w, h, out)
 }
 
 impl Default for AppOptions {
@@ -121,6 +197,8 @@ impl Default for AppOptions {
             start_view: None,
             target_fps: None,
             simulate_secs: None,
+            shot_frames: DEFAULT_SHOT_FRAMES,
+            shot_supersample: 1,
         }
     }
 }
@@ -286,6 +364,10 @@ pub const APP_FLAGS: &[&str] = &[
     "--shading",
     "--preset",
     "--max-render-height",
+    "--upscale",
+    "--sharpness",
+    "--shot-frames",
+    "--shot-supersample",
     "--target-fps",
     "--third-person",
     "--first-person",
@@ -465,6 +547,41 @@ impl AppOptions {
                         Ok(h) => opts.render_config.max_render_height = h,
                         Err(_) => eprintln!(
                             "manifold-app: ignoring --max-render-height '{v}' (expected a height in pixels, 0 for no cap)"
+                        ),
+                    }
+                    i += 1;
+                }
+                ("--upscale", Some(v)) => {
+                    match v.to_ascii_lowercase().as_str() {
+                        "auto" => opts.render_config.upscale_mode = UpscaleMode::Auto,
+                        "dlss" => opts.render_config.upscale_mode = UpscaleMode::Dlss,
+                        "tsr" | "fsr" | "tsr_rcas" => opts.render_config.upscale_mode = UpscaleMode::TsrRcas,
+                        "bilinear" | "none" => opts.render_config.upscale_mode = UpscaleMode::Bilinear,
+                        _ => eprintln!("manifold-app: ignoring --upscale '{v}' (expected auto, dlss, tsr or bilinear)"),
+                    }
+                    i += 1;
+                }
+                ("--sharpness", Some(v)) => {
+                    match v.parse::<f32>() {
+                        Ok(s) if s.is_finite() && (0.0..=1.0).contains(&s) => opts.render_config.rcas_sharpness = s,
+                        _ => eprintln!("manifold-app: ignoring --sharpness '{v}' (expected a number from 0 to 1)"),
+                    }
+                    i += 1;
+                }
+                ("--shot-frames", Some(v)) => {
+                    match v.parse::<u32>() {
+                        Ok(n) if (1..=MAX_SHOT_FRAMES).contains(&n) => opts.shot_frames = n,
+                        _ => eprintln!(
+                            "manifold-app: ignoring --shot-frames '{v}' (expected a whole number from 1 to {MAX_SHOT_FRAMES})"
+                        ),
+                    }
+                    i += 1;
+                }
+                ("--shot-supersample", Some(v)) => {
+                    match v.parse::<u32>() {
+                        Ok(n) if (1..=MAX_SHOT_SUPERSAMPLE).contains(&n) => opts.shot_supersample = n,
+                        _ => eprintln!(
+                            "manifold-app: ignoring --shot-supersample '{v}' (expected a whole number from 1 to {MAX_SHOT_SUPERSAMPLE})"
                         ),
                     }
                     i += 1;
@@ -997,10 +1114,11 @@ pub fn run_game<G: ManifoldGame + 'static>(mut game: G, opts: AppOptions) -> Res
         return Ok(());
     }
     if let Some(shot_path) = opts.headless_shot.clone() {
+        let frames = opts.shot_frames.clamp(1, MAX_SHOT_FRAMES);
         if opts.local_players > 1 {
-            return run_scripted_shot_players(&mut game, &opts, 4, |_, _| Vec::new(), &shot_path);
+            return run_scripted_shot_players(&mut game, &opts, frames, |_, _| Vec::new(), &shot_path);
         }
-        return run_scripted_shot(&mut game, &opts, 4, |_, _| PlayerInput::default(), &shot_path);
+        return run_scripted_shot(&mut game, &opts, frames, |_, _| PlayerInput::default(), &shot_path);
     }
 
     let event_loop = EventLoop::new().map_err(|e| format!("failed creating event loop: {e}"))?;
@@ -1282,6 +1400,20 @@ where
     S: FnMut(&mut G, u32) -> PlayerInput,
 {
     let mut stats = ScriptedShotStats::default();
+    let supersample = shot_supersample_factor(opts);
+    if supersample != opts.shot_supersample.max(1) {
+        eprintln!(
+            "manifold-app: --shot-supersample {} lowered to {supersample} for a {}x{} shot",
+            opts.shot_supersample, opts.initial_size.0, opts.initial_size.1
+        );
+    }
+    let big_opts;
+    let opts = if supersample > 1 {
+        big_opts = supersampled_options(opts, supersample);
+        &big_opts
+    } else {
+        opts
+    };
     let ctx = create_headless_context(opts.backend)?;
     let mut cfg = opts.render_config;
     cfg.output_size = opts.initial_size;
@@ -1389,6 +1521,7 @@ where
     {
         std::fs::create_dir_all(parent).map_err(|e| format!("failed creating '{}': {e}", parent.display()))?;
     }
+    let (out_w, out_h, rgba) = downsample_shot(out_w, out_h, &rgba, supersample);
     let img = AtlasImage { width: out_w, height: out_h, rgba };
     std::fs::write(path, img.encode_png()?).map_err(|e| format!("failed writing '{}': {e}", path.display()))?;
     println!(
@@ -1444,6 +1577,20 @@ where
     S: FnMut(&mut G, u32) -> Vec<PlayerInput>,
 {
     let mut stats = ScriptedShotStats::default();
+    let supersample = shot_supersample_factor(opts);
+    if supersample != opts.shot_supersample.max(1) {
+        eprintln!(
+            "manifold-app: --shot-supersample {} lowered to {supersample} for a {}x{} shot",
+            opts.shot_supersample, opts.initial_size.0, opts.initial_size.1
+        );
+    }
+    let big_opts;
+    let opts = if supersample > 1 {
+        big_opts = supersampled_options(opts, supersample);
+        &big_opts
+    } else {
+        opts
+    };
     let players = opts.local_players.clamp(1, MAX_PLAYERS);
     start_local_players(game, opts);
     let ctx = create_headless_context(opts.backend)?;
@@ -1557,6 +1704,7 @@ where
     {
         std::fs::create_dir_all(parent).map_err(|e| format!("failed creating '{}': {e}", parent.display()))?;
     }
+    let (out_w, out_h, rgba) = downsample_shot(out_w, out_h, &rgba, supersample);
     let img = AtlasImage { width: out_w, height: out_h, rgba };
     std::fs::write(path, img.encode_png()?).map_err(|e| format!("failed writing '{}': {e}", path.display()))?;
     println!(

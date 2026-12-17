@@ -371,6 +371,19 @@ fn secondary_probe_irradiance(cell: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f
   return probe_eval_sh_irradiance(sh, n);
 }
 
+// The same probes as `secondary_probe_irradiance(cell, pos, n)`, evaluated toward `-n`: with it,
+// `subsurface_irradiance` splits the field into its even and directional halves.
+fn secondary_probe_irradiance_back(cell: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+  if ((env.probe_grid.w & 1u) == 0u) {
+    return probe_fill_irradiance(cell, pos, -n);
+  }
+  let sh = probe_atlas_sh(cell, pos, n, false);
+  if (sh.w <= 0.0) {
+    return vec3<f32>(0.0);
+  }
+  return probe_eval_sh_irradiance(sh, -n);
+}
+
 // Radiance (cd/m2, not pre-exposed) of DebugView::Probes at a primary hit: the hit cell's nearest
 // probe, its irradiance at n over pi; blue = no data, magenta = invalid (both at mid grey after
 // pre-exposure).

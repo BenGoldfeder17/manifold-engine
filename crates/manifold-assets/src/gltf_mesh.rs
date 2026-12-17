@@ -7,8 +7,8 @@
 
 use crate::bvh::{BuiltBvh, GpuMeshTri, MESH_TEX_SIZE, NO_MESH_TEX, build_bvh};
 use crate::math::{
-    MAT4_IDENTITY, Mat4, QUAT_IDENTITY, Quat, lerp3, mat4_from_trs, mat4_mul, mat4_transform_point, normalize3,
-    pack_rgba_f32, pack_rough_emit, quat_normalize, quat_slerp,
+    MAT4_IDENTITY, Mat4, QUAT_IDENTITY, Quat, cross3, dot3, lerp3, mat4_from_trs, mat4_mul, mat4_transform_point,
+    normalize3, pack_rgba_f32, pack_rough_emit, quat_normalize, quat_slerp, sub3,
 };
 use crate::mesh_texture::{HUGE_MESH_TEX_BYTES, LARGE_MESH_TEX_BYTES, MeshTexClass, mesh_tex_class, mesh_tex_index};
 use crate::opacity_micromap::pack_opacity_micromap;
@@ -359,6 +359,10 @@ pub struct MeshVertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+    /// Vertex colour and alpha. Drawn per vertex only in a part whose
+    /// [`PartSurface::vertex_colors`] is set, where it is sRGB-encoded like [`StaticTri::rgba`];
+    /// otherwise the triangle's `rgba` is the colour drawn and this is only kept as authored
+    /// (linear for an imported glTF part, which the importer bakes into a texture or averages).
     pub color: [f32; 4],
 }
 
@@ -394,13 +398,38 @@ pub struct MeshPart {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PartSurface {
     /// 1-based index into [`MeshAsset::materials`]; `0` = none (procedural parts, or primitives
-    /// with the glTF default material).
+    /// with the glTF default material). When that material is in the GPU material table
+    /// ([`crate::MeshMaterial::needs_table_entry`]), physical shading takes roughness, metallic and
+    /// emission from the material and ignores the triangles' own values ([`StaticTri::rough_emit`]
+    /// and [`StaticTri::metallic`]), on primary hits, reflections, bounce light and probes alike; the
+    /// triangle colour and base texture still apply, and nothing is multiplied together (see
+    /// [`crate::MeshMaterial`]). A material that is not in the table is not used.
     pub material: u16,
     /// Per-vertex `TANGENT` attributes in glTF space before the node transform (`w` = bitangent
     /// sign); empty, or exactly `MeshPart::vertices.len()` entries.
     pub tangents: Vec<[f32; 4]>,
     /// `true` when the imported primitive had no `TEXCOORD` accessor for its material's UV set.
     pub uvs_missing: bool,
+    /// The part is a two-sided sheet (cloth, a leaf card, a sign): its triangles get
+    /// [`crate::TRI_FLAG_DOUBLE_SIDED`]. Every mesh triangle is drawn from both sides whatever this
+    /// says (the shading normal is turned toward the viewer); the flag tells light probes that the
+    /// back of the sheet is a real surface and not the inside of a solid, so a probe next to it is
+    /// not treated as buried. A part whose [`crate::MeshMaterial::double_sided`] is set counts too.
+    /// Set it with [`PartBuilder::set_double_sided`].
+    pub double_sided: bool,
+    /// Draw [`MeshVertex::color`] per vertex, interpolated across each triangle, instead of one
+    /// colour per triangle. The vertex colours are then sRGB-encoded like [`StaticTri::rgba`], which
+    /// stays the triangle's flat colour for the readers that want one (emitters, cut-out alpha).
+    /// Stored at 7 bits per channel (see [`crate::vertex_color`]). A triangle keeps its flat colour
+    /// when the part has vertex tangents or the triangle is a textured cut-out, because those need
+    /// the same storage. Set by [`PartBuilder::add_tri_colors`] / [`PartBuilder::add_quad_colors`].
+    pub vertex_colors: bool,
+    /// The part is a line (wires, strings, stitching): its triangles are the faces of thin proxy
+    /// prisms around the line's segments, each vertex's `uv` holding the line's true radius and the
+    /// prism's circumradius, and rays test each segment's capsule instead of the faces (drawn at
+    /// least one traced pixel wide for camera rays and blended by its coverage in physical
+    /// shading). Built by [`crate::line::LineBuilder`]; see [`crate::line`].
+    pub line: bool,
 }
 
 /// Most joint influences per vertex (glTF `JOINTS_0` / `WEIGHTS_0`).
@@ -1153,6 +1182,7 @@ impl MeshAsset {
             t.v0 = [(t.v0[0] + off[0]) * s, (t.v0[1] + off[1]) * s, (t.v0[2] + off[2]) * s];
             t.e1 = [t.e1[0] * s, t.e1[1] * s, t.e1[2] * s];
             t.e2 = [t.e2[0] * s, t.e2[1] * s, t.e2[2] * s];
+            crate::line::scale_line_radii(t, s);
         }
         tris
     }
@@ -1497,7 +1527,13 @@ fn sample_quat(times: &[f32], v: &[Quat], interp: Interpolation, t: f32) -> Quat
 /// UV conventions: box faces and quads map `0..1` across each face; cylinders, cones and frusta
 /// map `u` around the circumference (`i / sides`) and `v` up the side (`0` at the bottom), with
 /// caps mapped planar around `(0.5, 0.5)`; spheres map `u` around and `v` from the top pole (`0`)
-/// to the bottom pole (`1`); tori map `u` around the ring and `v` around the tube.
+/// to the bottom pole (`1`); tori map `u` around the ring and `v` around the tube; wires map `u`
+/// along the line and `v` around it.
+///
+/// The `rough` and `emit` arguments and [`PartBuilder::set_metallic`] are per-triangle values. If
+/// the finished part is later given a material that is in the material table
+/// ([`PartSurface::material`], see [`crate::MeshMaterial`]), physical shading takes roughness,
+/// metallic and emission from that material and ignores these.
 pub struct PartBuilder {
     node_idx: usize,
     vertices: Vec<MeshVertex>,
@@ -1505,6 +1541,8 @@ pub struct PartBuilder {
     tex_layer: u32,
     metallic: f32,
     alpha_cutoff: f32,
+    double_sided: bool,
+    vertex_colors: bool,
 }
 
 impl PartBuilder {
@@ -1516,7 +1554,17 @@ impl PartBuilder {
             tex_layer: NO_MESH_TEX,
             metallic: 0.0,
             alpha_cutoff: 0.0,
+            double_sided: false,
+            vertex_colors: false,
         }
+    }
+
+    /// Mark the whole part as a two-sided sheet ([`PartSurface::double_sided`]): for cloth, flags,
+    /// leaf cards and other surfaces made of single triangles seen from both sides. It does not
+    /// change how the triangles are drawn (both sides always are); it stops light probes near the
+    /// sheet from treating its back as the inside of a solid.
+    pub fn set_double_sided(&mut self, double_sided: bool) {
+        self.double_sided = double_sided;
     }
 
     /// Alpha-cutout threshold used by the triangles added from now on (`0` = opaque).
@@ -1530,7 +1578,8 @@ impl PartBuilder {
         self.tex_layer = layer;
     }
 
-    /// Metallic factor used by the triangles added from now on.
+    /// Metallic factor used by the triangles added from now on (ignored, like `rough` and `emit`,
+    /// when the part gets a material that is in the material table; see the type's documentation).
     pub fn set_metallic(&mut self, metallic: f32) {
         self.metallic = metallic.clamp(0.0, 1.0);
     }
@@ -1549,18 +1598,84 @@ impl PartBuilder {
         rough: f32,
         emit: f32,
     ) {
+        self.push_tri_full(pts, uvs, [normal; 3], [color; 3], color, rough, emit);
+    }
+
+    /// One triangle with its own normal and colour per vertex; `flat` is the triangle's
+    /// [`StaticTri::rgba`].
+    #[allow(clippy::too_many_arguments)]
+    fn push_tri_full(
+        &mut self,
+        pts: [[f32; 3]; 3],
+        uvs: [[f32; 2]; 3],
+        normals: [[f32; 3]; 3],
+        colors: [[f32; 4]; 3],
+        flat: [f32; 4],
+        rough: f32,
+        emit: f32,
+    ) {
         let base = self.vertices.len() as u32;
         for i in 0..3 {
-            self.vertices.push(MeshVertex { pos: pts[i], normal, uv: uvs[i], color });
+            self.vertices.push(MeshVertex { pos: pts[i], normal: normals[i], uv: uvs[i], color: colors[i] });
         }
         self.tris.push(StaticTri {
             indices: [base, base + 1, base + 2],
             tex_layer: self.tex_layer,
-            rgba: pack_rgba_f32(color),
+            rgba: pack_rgba_f32(flat),
             rough_emit: pack_rough_emit(rough, emit),
             metallic: self.metallic,
             alpha_cutoff: self.alpha_cutoff,
         });
+    }
+
+    /// Triangle with a colour per corner (sRGB-encoded like every builder colour), interpolated
+    /// across the face: weathering gradients and smooth vertex shading without extra triangles or
+    /// a texture. The finished part gets [`PartSurface::vertex_colors`]; the triangle's flat colour
+    /// (used where one colour per triangle is wanted, and its alpha everywhere) is the mean of the
+    /// three. See [`PartSurface::vertex_colors`] for when a triangle falls back to the flat colour.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_tri_colors(
+        &mut self,
+        pts: [[f32; 3]; 3],
+        uvs: [[f32; 2]; 3],
+        normal: [f32; 3],
+        colors: [[f32; 4]; 3],
+        rough: f32,
+        emit: f32,
+    ) {
+        let flat = [0, 1, 2, 3].map(|k| (colors[0][k] + colors[1][k] + colors[2][k]) / 3.0);
+        self.vertex_colors = true;
+        self.push_tri_full(pts, uvs, [normal; 3], colors, flat, rough, emit);
+    }
+
+    /// Quad with a colour per corner, split into `(0,1,2)` and `(0,2,3)`; see
+    /// [`PartBuilder::add_tri_colors`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_quad_colors(
+        &mut self,
+        quad: [[f32; 3]; 4],
+        uvs: [[f32; 2]; 4],
+        normal: [f32; 3],
+        colors: [[f32; 4]; 4],
+        rough: f32,
+        emit: f32,
+    ) {
+        self.add_tri_colors(
+            [quad[0], quad[1], quad[2]],
+            [uvs[0], uvs[1], uvs[2]],
+            normal,
+            [colors[0], colors[1], colors[2]],
+            rough,
+            emit,
+        );
+        self.add_tri_colors(
+            [quad[0], quad[2], quad[3]],
+            [uvs[0], uvs[2], uvs[3]],
+            normal,
+            [colors[0], colors[2], colors[3]],
+            rough,
+            emit,
+        );
     }
 
     /// Quad with explicit per-corner UVs, split into `(0,1,2)` and `(0,2,3)`.
@@ -1880,8 +1995,173 @@ impl PartBuilder {
         }
     }
 
+    /// A wire, rope or string: a tube of `radius` along the polyline `points`, with 4 sides
+    /// ([`PartBuilder::add_wire_sides`] chooses the count). Returns the number of triangles added.
+    pub fn add_wire(&mut self, points: &[[f32; 3]], radius: f32, color: [f32; 4], rough: f32, emit: f32) -> usize {
+        self.add_wire_sides(points, radius, 4, color, rough, emit)
+    }
+
+    /// A tube of `radius` and `sides` sides (clamped to `3..=32`) along the polyline `points`: one
+    /// ring per point, mitred at the bends (the mitre is limited to 4 radii at a sharp turn), closed
+    /// with a flat cap at each end, smooth-shaded around the tube. `u` runs `0..1` along the line by
+    /// length and `v` around it. Points with a non-finite coordinate and points closer than `1e-6`
+    /// to the one before are skipped; fewer than two points left, or a radius that is not a positive
+    /// number, adds nothing. Returns the number of triangles added:
+    /// `2 * sides * segments + 2 * sides`.
+    ///
+    /// Geometry thinner than about one traced pixel is hit by some camera rays and missed by
+    /// others, so it breaks into dots; keep a wire's radius at or above half of
+    /// `manifold_render::pixel_footprint` at the distance it is seen from.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_wire_sides(
+        &mut self,
+        points: &[[f32; 3]],
+        radius: f32,
+        sides: usize,
+        color: [f32; 4],
+        rough: f32,
+        emit: f32,
+    ) -> usize {
+        if !(radius.is_finite() && radius > 0.0) {
+            return 0;
+        }
+        let mut pts: Vec<[f32; 3]> = Vec::with_capacity(points.len());
+        for p in points {
+            if !p.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            if let Some(last) = pts.last() {
+                let d = sub3(*p, *last);
+                if dot3(d, d) < 1.0e-12 {
+                    continue;
+                }
+            }
+            pts.push(*p);
+        }
+        if pts.len() < 2 {
+            return 0;
+        }
+        let n = sides.clamp(3, 32);
+        let before = self.tris.len();
+        let segs: Vec<[f32; 3]> = pts.windows(2).map(|w| normalize3(sub3(w[1], w[0]))).collect();
+        let lens: Vec<f32> = pts
+            .windows(2)
+            .map(|w| {
+                let d = sub3(w[1], w[0]);
+                dot3(d, d).sqrt()
+            })
+            .collect();
+        let total: f32 = lens.iter().sum();
+
+        // A frame (a, b) across the first segment, carried along the line by projecting it onto
+        // the plane across each next segment, so the tube does not twist.
+        let perp = |d: [f32; 3], hint: [f32; 3]| -> [f32; 3] {
+            let h = sub3(hint, [d[0] * dot3(hint, d), d[1] * dot3(hint, d), d[2] * dot3(hint, d)]);
+            if dot3(h, h) > 1.0e-8 {
+                return normalize3(h);
+            }
+            let axis = if d[0].abs() <= d[1].abs() && d[0].abs() <= d[2].abs() {
+                [1.0, 0.0, 0.0]
+            } else if d[1].abs() <= d[2].abs() {
+                [0.0, 1.0, 0.0]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            normalize3(cross3(d, axis))
+        };
+        let mut a = perp(segs[0], [0.0; 3]);
+        let mut rings: Vec<Vec<([f32; 3], [f32; 3])>> = Vec::with_capacity(pts.len());
+        for (i, p) in pts.iter().enumerate() {
+            // The segment whose frame makes this ring, and the plane the ring lies in (across the
+            // line at an end, the bisector of the two segments at a bend).
+            let d = segs[i.min(segs.len() - 1)];
+            if i > 0 {
+                a = perp(d, a);
+            }
+            let b = cross3(d, a);
+            let plane = if i == 0 || i == segs.len() {
+                d
+            } else {
+                let s = [segs[i - 1][0] + d[0], segs[i - 1][1] + d[1], segs[i - 1][2] + d[2]];
+                if dot3(s, s) > 1.0e-8 { normalize3(s) } else { d }
+            };
+            let along = dot3(d, plane).max(0.25);
+            let ring = (0..n)
+                .map(|j| {
+                    let (s, c) = (j as f32 / n as f32 * TAU).sin_cos();
+                    let o = [0, 1, 2].map(|k| (a[k] * c + b[k] * s) * radius);
+                    // Slide the point along the segment onto the ring's plane (the mitre).
+                    let slide = dot3(o, plane) / along;
+                    let m = [0, 1, 2].map(|k| o[k] - d[k] * slide);
+                    ([p[0] + m[0], p[1] + m[1], p[2] + m[2]], normalize3(m))
+                })
+                .collect();
+            rings.push(ring);
+        }
+
+        let mut run = 0.0f32;
+        for i in 0..segs.len() {
+            let (u0, u1) = (run / total, (run + lens[i]) / total);
+            run += lens[i];
+            for j in 0..n {
+                let k = (j + 1) % n;
+                let (v0, v1) = (j as f32 / n as f32, (j + 1) as f32 / n as f32);
+                let (p00, n00) = rings[i][j];
+                let (p01, n01) = rings[i][k];
+                let (p10, n10) = rings[i + 1][j];
+                let (p11, n11) = rings[i + 1][k];
+                self.push_tri_full(
+                    [p00, p01, p11],
+                    [[u0, v0], [u0, v1], [u1, v1]],
+                    [n00, n01, n11],
+                    [color; 3],
+                    color,
+                    rough,
+                    emit,
+                );
+                self.push_tri_full(
+                    [p00, p11, p10],
+                    [[u0, v0], [u1, v1], [u1, v0]],
+                    [n00, n11, n10],
+                    [color; 3],
+                    color,
+                    rough,
+                    emit,
+                );
+            }
+        }
+        let last = pts.len() - 1;
+        let back = [-segs[0][0], -segs[0][1], -segs[0][2]];
+        for j in 0..n {
+            let k = (j + 1) % n;
+            let uv = |j: usize| {
+                let (s, c) = (j as f32 / n as f32 * TAU).sin_cos();
+                [0.5 + 0.5 * c, 0.5 + 0.5 * s]
+            };
+            self.push_tri([pts[0], rings[0][k].0, rings[0][j].0], [[0.5, 0.5], uv(k), uv(j)], back, color, rough, emit);
+            self.push_tri(
+                [pts[last], rings[last][j].0, rings[last][k].0],
+                [[0.5, 0.5], uv(j), uv(k)],
+                segs[last - 1],
+                color,
+                rough,
+                emit,
+            );
+        }
+        self.tris.len() - before
+    }
+
     pub fn finish(self) -> MeshPart {
-        MeshPart { node_idx: self.node_idx, vertices: self.vertices, tris: self.tris, surface: PartSurface::default() }
+        MeshPart {
+            node_idx: self.node_idx,
+            vertices: self.vertices,
+            tris: self.tris,
+            surface: PartSurface {
+                double_sided: self.double_sided,
+                vertex_colors: self.vertex_colors,
+                ..PartSurface::default()
+            },
+        }
     }
 }
 

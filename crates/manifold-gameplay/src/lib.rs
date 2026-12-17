@@ -13,15 +13,18 @@
 #![forbid(unsafe_code)]
 
 pub mod avatar;
+pub mod flashlight;
 pub mod level_manager;
 pub mod npc;
 mod players;
 pub mod session_audio;
 pub mod third_person;
 pub mod view_distance;
+pub mod view_model_attach;
 pub mod weapon;
 
 pub use avatar::{AvatarClips, AvatarState, PlayerAvatar};
+pub use flashlight::FlashlightMode;
 pub use level_manager::{
     CheckpointSnapshot, LevelDescriptor, LevelManager, LevelPlaylistEntry, LevelPlaylistManifest, LevelSource,
     ManagedGame, PersistentProgress, builtin_level_playlist_entries,
@@ -32,6 +35,7 @@ pub use npc::{
 };
 pub use session_audio::{AudioCommand, AudioEmitterDef, SessionAudio};
 pub use third_person::{OWN_BODY_HIDE_DIST, PlayerView, THIRD_PERSON_AIM_RANGE, ThirdPersonRig, ViewMode};
+pub use view_model_attach::ViewModelAttach;
 pub use weapon::{
     CarriedWeapon, FireMode, MuzzleFlash, WeaponBlast, WeaponDef, WeaponProjectile, WeaponRecoil, WeaponSounds,
 };
@@ -39,7 +43,6 @@ pub use weapon::{
 pub use manifold_assets::MeshTilt;
 use manifold_assets::{AssetRegistry, MeshGpuFrame, MeshPlacement};
 use manifold_core::consts::{BODY_H, BODY_H_CROUCH, BODY_R, EYE, EYE_CROUCH, decal, flag};
-use manifold_core::follow::walk_segment;
 use manifold_core::gpu::{GpuCell, LightBake, pack_cell, pack_cells};
 use manifold_core::march::{Surf, clear_line, march};
 use manifold_core::motion::{Body, try_move};
@@ -594,6 +597,11 @@ pub struct Actor {
     /// Opacity of the mesh in `0.0..=1.0` (default `1.0`; see `MeshPlacement::opacity`). Visual
     /// only: the collider stays.
     pub opacity: f32,
+    /// The mesh's glowing parts light the scene (default `true`, from
+    /// `ActorSpawnDef::emits_light`). `false`: in physical shading no area light is fitted from
+    /// this actor's mesh and its glow adds no bounce light; it is still seen glowing
+    /// (`MeshPlacement::emits_light`).
+    pub emits_light: bool,
     /// `Some` makes this actor a first-person view model (a held weapon, arms): the engine
     /// places it in front of the player's camera every frame in
     /// [`GameSession::build_visual_entities`], so `pose` and `z_offset` are ignored; it is drawn
@@ -602,6 +610,12 @@ pub struct Actor {
     /// physics, projectiles and blasts run), cannot be interacted
     /// with, pushed or hit by projectiles, and runs no archetype behaviour.
     pub view_model: Option<ViewModelMount>,
+    /// `Some` attaches this actor's mesh to another view-model actor (an arm on the tool it
+    /// holds): it is placed in the parent's model frame every frame, so it follows the parent's
+    /// mount as one rigid piece, is drawn in the parent holder's view, and is a view model in
+    /// every other respect ([`Actor::is_view_model`]). Ignored when `view_model` is `Some`.
+    /// While the parent is missing, dead or not a view model, it is not drawn.
+    pub view_model_parent: Option<ViewModelAttach>,
     /// In which split-screen views the actor is drawn (default: every view). Used by
     /// [`GameSession::build_visual_entities_for_view`].
     pub view_visibility: ViewVisibility,
@@ -723,6 +737,10 @@ pub struct ExtraMesh {
     /// Which rays see this mesh (default [`manifold_assets::bvh::RayMask::ALL`]). `casts_shadow:
     /// false` and `ray_mask.shadow: false` both disable shadows.
     pub ray_mask: manifold_assets::bvh::RayMask,
+    /// The mesh's glowing parts light the scene (default `true`). `false`: in physical shading
+    /// no area light is fitted from this mesh and its glow adds no bounce light; it is still
+    /// seen glowing, also in sharp reflections (`MeshPlacement::emits_light`).
+    pub emits_light: bool,
     /// Uniform scale (default 1.0).
     pub scale: f32,
     /// Pitch and roll after `pose.yaw` (visual only; see [`MeshTilt`]).
@@ -773,6 +791,7 @@ impl Default for ExtraMesh {
             absolute_z: false,
             casts_shadow: true,
             ray_mask: manifold_assets::bvh::RayMask::ALL,
+            emits_light: true,
             scale: 1.0,
             tilt: MeshTilt::NONE,
             anim_time: 0.0,
@@ -967,7 +986,9 @@ impl Actor {
             tilt: MeshTilt::new(def.pitch, def.roll),
             tint: [1.0; 3],
             opacity: 1.0,
+            emits_light: def.emits_light,
             view_model: None,
+            view_model_parent: None,
             view_visibility: ViewVisibility::All,
         }
     }
@@ -1520,7 +1541,18 @@ pub struct GameSession {
     warned_extra_meshes: BTreeSet<String>,
     /// Entries of `extra_meshes` left out by `cull_distance` in the last frame built.
     extra_meshes_culled: std::sync::atomic::AtomicU32,
+    /// Ids of attached view models already reported for a parent that cannot hold them.
+    warned_view_model_parents: BTreeSet<String>,
     pub dynamic_lights: Vec<DynamicLightDef>,
+    /// Every local player's flashlight: colour (linear RGB), cone (`spot_cos`), reach (`range`,
+    /// cells) and strength (`candela` in physical shading, `intensity` in stylised shading).
+    /// `enabled` is ignored: a player's own `flashlight_on` switches it. Default
+    /// `FlashlightState::default()` (2,000 cd, a 31-degree half-angle, 12 cells); a session
+    /// setting, so set it again in `on_level_loaded`.
+    pub flashlight: FlashlightState,
+    /// Where the first-person flashlight sits: the camera headlamp (default) or a shadow-casting
+    /// spot held away from the eye. See [`FlashlightMode`].
+    pub flashlight_mode: FlashlightMode,
     transient_lights: Vec<TransientLight>,
     rules: Vec<RuleState>,
     rules_started: bool,
@@ -1709,7 +1741,10 @@ impl GameSession {
             extra_meshes: Vec::new(),
             warned_extra_meshes: BTreeSet::new(),
             extra_meshes_culled: std::sync::atomic::AtomicU32::new(0),
+            warned_view_model_parents: BTreeSet::new(),
             dynamic_lights,
+            flashlight: FlashlightState::default(),
+            flashlight_mode: FlashlightMode::Headlamp,
             transient_lights: Vec::new(),
             rules,
             rules_started: false,
@@ -1890,7 +1925,7 @@ impl GameSession {
     /// model) is reported once per id in [`GameSession::setup_warnings`].
     pub fn spawn_actor(&mut self, actor: Actor) {
         if actor.body_id.is_none()
-            && actor.view_model.is_none()
+            && !actor.is_view_model()
             && matches!(actor.archetype, ActorArchetype::StalkerAi | ActorArchetype::DefenseTurret)
             && self.warned_bodyless.insert(actor.id.clone())
         {
@@ -2902,7 +2937,7 @@ impl GameSession {
     /// rule reacts to interacting with it. Crates, barrels, turrets and view models are not
     /// interactable.
     pub fn actor_is_interactable(&self, actor: &Actor) -> bool {
-        actor.view_model.is_none()
+        !actor.is_view_model()
             && (matches!(
                 actor.tag.as_deref(),
                 Some("pickup" | "interactable" | "relic" | "loot" | "objective_beacon" | "keycard")
@@ -2917,7 +2952,7 @@ impl GameSession {
     /// caught in a blast during this one.
     fn remove_view_model_bodies(&mut self) {
         for actor in &mut self.actors {
-            if actor.view_model.is_some()
+            if actor.is_view_model()
                 && let Some(bid) = actor.body_id.take()
             {
                 self.physics.remove_body(bid);
@@ -3376,6 +3411,7 @@ impl GameSession {
         self.check_anim_clips();
         self.check_view_rigs();
         self.check_extra_meshes();
+        self.check_view_model_parents();
         self.remove_view_model_bodies();
         let dt = dt.clamp(0.0, 0.1);
         let mut events = Vec::new();
@@ -4023,7 +4059,7 @@ impl GameSession {
                 continue;
             }
             // A view model is drawn at the camera and must not collide, be pushed or be shot.
-            if actor.view_model.is_some() {
+            if actor.is_view_model() {
                 if let Some(bid) = actor.body_id.take() {
                     self.physics.remove_body(bid);
                 }
@@ -4061,7 +4097,7 @@ impl GameSession {
         let world_len = self.world.len();
 
         for actor in &mut self.actors {
-            if !actor.alive || (actor.view_model.is_none() && (actor.pose.cell as usize) >= world_len) {
+            if !actor.alive || (!actor.is_view_model() && (actor.pose.cell as usize) >= world_len) {
                 continue;
             }
             let t = players::nearest_target(&targets, actor.pose.cell, [actor.pose.x, actor.pose.y]);
@@ -4074,7 +4110,7 @@ impl GameSession {
                 1.0
             };
             actor.anim_time += dt * speed_mult;
-            if actor.view_model.is_some() {
+            if actor.is_view_model() {
                 continue; // animates, but runs no turret or stalker behaviour
             }
 
@@ -4720,8 +4756,9 @@ impl GameSession {
             if !a.alive || !a.view_visibility.visible_in(view) {
                 continue;
             }
-            if let Some(mount) = &a.view_model {
-                if mount.player == view
+            if a.is_view_model() {
+                if let Some(mount) = self.view_model_mount(a)
+                    && mount.player == view
                     && let Some(view_camera) = &view_camera
                     && let Some(mesh_id) = &a.mesh_asset
                     && self.assets.mesh(mesh_id).is_some()
@@ -4758,6 +4795,7 @@ impl GameSession {
                     tilt: a.tilt,
                     tint: a.tint,
                     opacity: a.opacity,
+                    emits_light: a.emits_light,
                     ..Default::default()
                 });
             } else if a.archetype == ActorArchetype::StalkerAi && (a.pose.cell as usize) < self.world.len() {
@@ -4913,6 +4951,7 @@ impl GameSession {
                 absolute_z: e.absolute_z,
                 casts_shadow: e.casts_shadow,
                 ray_mask: e.ray_mask,
+                emits_light: e.emits_light,
                 scale: e.scale,
                 tilt: e.tilt,
                 anim_time: e.anim_time,
@@ -5038,13 +5077,15 @@ impl GameSession {
 
     /// Build active colored dynamic point/spot lights for [`manifold_render::FrameScene::dynamic_lights`].
     ///
-    /// The flashlight of a player in a built-in third-person view
-    /// ([`GameSession::third_person_active`]) is one of them: a spot light at the character's eye
-    /// (0.15 cells ahead of it along the aim, [`GameSession::aim_camera`]) pointing along the aim,
-    /// with the headlamp's colour, intensity, range and cone, seen in every view. Like every
-    /// dynamic light it casts no shadows, lights only the cells within 3 cell steps of the
-    /// character (the renderer's dynamic-light reach; the headlamp reaches 12 cells) and takes up
-    /// to 24 of the frame's 256 GPU dynamic-light slots (one per cell it reaches).
+    /// A player's flashlight is one of them whenever it is not the camera headlamp: in a built-in
+    /// third-person view ([`GameSession::third_person_active`]) a spot light at the character's
+    /// eye (0.15 cells ahead of it along the aim, [`GameSession::aim_camera`]), and in first
+    /// person with [`FlashlightMode::Handheld`] a spot at the mode's offset from the eye. Both
+    /// point along the aim, take [`GameSession::flashlight`]'s colour, cone and reach (`range`),
+    /// its `candela` in physical shading (where they are shadowed like any dynamic light) and its
+    /// `intensity` in stylised shading ([`DynamicLightInput::stylised_intensity`]), and are seen
+    /// in every view. Every light takes one entry of the frame's GPU dynamic-light table
+    /// ([`manifold_render::MAX_GPU_DYN_LIGHTS`], 4,096 entries) per cell within its reach.
     pub fn build_dynamic_lights(&self) -> Vec<DynamicLightInput> {
         let mut out = Vec::with_capacity(
             self.dynamic_lights.len()
@@ -5068,6 +5109,14 @@ impl GameSession {
                 radius: dl.radius,
                 spot_dir: dl.spot_dir,
                 spot_cos: dl.spot_cos,
+                shape: dl.shape,
+                units: dl.units,
+                half_size: dl.half_size,
+                axis_u: dl.axis_u,
+                axis_v: dl.axis_v,
+                two_sided: dl.two_sided,
+                casts_shadow: dl.casts_shadow,
+                profile_id: dl.profile_id,
                 ..DynamicLightInput::default()
             });
         }
@@ -5084,29 +5133,8 @@ impl GameSession {
                 ..DynamicLightInput::default()
             });
         }
-        // The headlamp's linear colour (1.0, 0.94, 0.82) to the power 1/2.2: dynamic-light colours
-        // are sRGB-like, raised to 2.2 by the lighting pass.
-        const CHARACTER_FLASHLIGHT_COLOR: [f32; 3] = [1.0, 0.972, 0.914];
-        let lamp = FlashlightState::default();
-        for i in 0..self.player_count() {
-            if !self.player(i).flashlight_on || !self.third_person_active(i) {
-                continue;
-            }
-            let aim = self.aim_camera(i);
-            let Some(end) = walk_segment(&self.world, aim.cell, aim.pos, aim.basis().0, 0.15, 0.02) else {
-                continue;
-            };
-            out.push(DynamicLightInput {
-                cell: end.cell,
-                pos: end.pos,
-                color: CHARACTER_FLASHLIGHT_COLOR,
-                intensity: lamp.intensity,
-                radius: lamp.range,
-                spot_dir: end.dir,
-                spot_cos: lamp.spot_cos,
-                ..DynamicLightInput::default()
-            });
-        }
+        // Flashlights that are spot lights this frame (third-person views, handheld mode).
+        out.extend((0..self.player_count()).filter_map(|i| self.flashlight_spot(i)));
         for proj in &self.physics.projectiles {
             out.push(DynamicLightInput {
                 cell: proj.pose.cell,
@@ -5295,10 +5323,7 @@ impl GameSession {
 
     /// [`GameSession::flashlight_state_for`] of player 0's view.
     pub fn flashlight_state(&self) -> FlashlightState {
-        FlashlightState {
-            enabled: self.player.flashlight_on && !self.third_person_active(0),
-            ..FlashlightState::default()
-        }
+        self.flashlight_state_for(0)
     }
 }
 

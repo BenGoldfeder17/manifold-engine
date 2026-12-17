@@ -337,7 +337,7 @@ fn tiling_and_overlap_fall_back_with_a_reason() {
     });
     let (tiled, rep_tiled) = load_report("tiled", &glb_tiled, 1.0);
     assert!(tiled.textures.is_empty());
-    assert!(rep_tiled.dropped.iter().any(|l| l.contains("tiling")), "expected tiling refusal, got: {rep_tiled:?}");
+    assert!(rep_tiled.kept.iter().any(|l| l.contains("tiling")), "expected tiling refusal, got: {rep_tiled:?}");
     let white = u32::from_le_bytes([255, 255, 255, 255]);
     assert_ne!(tiled.rest_bvh.tris[0].rgba, white, "fallback must keep averaged colour");
 
@@ -369,10 +369,7 @@ fn tiling_and_overlap_fall_back_with_a_reason() {
     });
     let (diff, rep_diff) = load_report("overlap_diff", &glb_diff, 1.0);
     assert!(diff.textures.is_empty());
-    assert!(
-        rep_diff.dropped.iter().any(|l| l.contains("overlapping")),
-        "expected overlapping refusal, got: {rep_diff:?}"
-    );
+    assert!(rep_diff.kept.iter().any(|l| l.contains("overlapping")), "expected overlapping refusal, got: {rep_diff:?}");
 
     // 3. Same UV region with equal colours -> baked cleanly.
     let overlap_same_cols = [
@@ -408,7 +405,7 @@ fn tiling_and_overlap_fall_back_with_a_reason() {
     let (no_uv, rep_no_uv) = load_report("no_uv", &glb_no_uv, 1.0);
     assert!(no_uv.textures.is_empty());
     assert!(
-        rep_no_uv.dropped.iter().any(|l| l.contains("no texture coordinates")),
+        rep_no_uv.kept.iter().any(|l| l.contains("no texture coordinates")),
         "expected no-UV refusal, got: {rep_no_uv:?}"
     );
 }

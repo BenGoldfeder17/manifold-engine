@@ -60,7 +60,8 @@ pub fn clipped_tri_box(tri: &GpuMeshTri) -> ([f32; 3], [f32; 3]) {
     let full = tri.aabb();
     let word = tri.uv2[2].to_bits();
     let transparent = |k: usize| (word >> (2 * k)) & 3 == OMM_TRANSPARENT;
-    if ((tri.material >> 8) & 0xFF) == 0 || !(0..16).any(transparent) {
+    // A triangle with vertex colours holds them in the micro-map's word; it has no micro-map.
+    if ((tri.material >> 8) & 0xFF) == 0 || tri.has_vertex_colors() || !(0..16).any(transparent) {
         return full;
     }
     let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);

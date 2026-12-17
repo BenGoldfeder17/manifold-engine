@@ -92,7 +92,7 @@ pub(crate) fn run_claimed(threads: usize, count: usize, task: &(dyn Fn(usize) + 
 }
 
 /// Everything of `asset` outside its geometry and animation that a posed triangle carries
-/// (normalisation, texture bases, material ids and per-material ray-mask bits), with the triangle
+/// (normalisation, texture bases, material ids and the per-part material bits), with the triangle
 /// count: a cached pose is used only while this is what it was posed with.
 pub(crate) fn pose_signature(asset: &MeshAsset) -> u64 {
     let mut h = 0x9E37_79B9_7F4A_7C15u64;
@@ -111,7 +111,7 @@ pub(crate) fn pose_signature(asset: &MeshAsset) -> u64 {
     mix(u64::from(asset.huge_tex_base) | ((asset.coord_space as u64) << 32));
     for part in 0..asset.parts.len() {
         // What a posed triangle carries above its metallic and cut-out bytes: the material id,
-        // transmission and the material's shadow / secondary ray bits.
+        // the material's shadow / secondary ray bits, transmission, line and double-sided.
         mix(u64::from(crate::tri_material_bits::pack_material_bits(asset, part, 0)));
     }
     h

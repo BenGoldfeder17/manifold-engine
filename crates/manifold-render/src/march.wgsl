@@ -51,16 +51,25 @@ const INST_FLAG_CLIPPED_BVH: u32 = 16384u;
 // `manifold_assets::INST_CUTOUT_LEVEL_SHIFT` / `_MASK`: 4-bit cutout mip level in meta.z (bits 8..11).
 const INST_CUTOUT_LEVEL_SHIFT: u32 = 8u;
 const INST_CUTOUT_LEVEL_MASK: u32 = 15u;
-// `manifold_assets::TRI_MATERIAL_SHIFT` / `_MASK`: 12-bit mesh material index in tri.material (bits 16..27).
+// `manifold_assets::TRI_MATERIAL_SHIFT` / `_MASK`: 10-bit mesh material index in tri.material (bits 16..25).
 const TRI_MATERIAL_SHIFT: u32 = 16u;
-const TRI_MATERIAL_MASK: u32 = 4095u;
+const TRI_MATERIAL_MASK: u32 = 1023u;
+// `manifold_assets::TRI_FLAG_NO_SHADOW` / `TRI_FLAG_NO_SECONDARY` (bits 26..27): per-material ray
+// masks, the triangle twins of `INST_FLAG_NO_SHADOW` / `INST_FLAG_NO_SECONDARY`.
+const TRI_FLAG_NO_SHADOW: u32 = 67108864u;
+const TRI_FLAG_NO_SECONDARY: u32 = 134217728u;
 // `manifold_assets::TRI_FLAG_TRANSMISSIVE` / `TRI_FLAG_HASHED_ALPHA` (bits 28..29).
 const TRI_FLAG_TRANSMISSIVE: u32 = 268435456u;
 const TRI_FLAG_HASHED_ALPHA: u32 = 536870912u;
-// `manifold_assets::TRI_FLAG_NO_SHADOW` / `TRI_FLAG_NO_SECONDARY` (bits 30..31): per-material ray
-// masks, the triangle twins of `INST_FLAG_NO_SHADOW` / `INST_FLAG_NO_SECONDARY`.
-const TRI_FLAG_NO_SHADOW: u32 = 1073741824u;
-const TRI_FLAG_NO_SECONDARY: u32 = 2147483648u;
+// `manifold_assets::TRI_FLAG_DOUBLE_SIDED` (bit 30): a two-sided sheet, its back is a real surface.
+const TRI_FLAG_DOUBLE_SIDED: u32 = 1073741824u;
+// `manifold_assets::TRI_FLAG_VERTEX_COLOR` (bit 31): `omm` and `tangents` hold 3 x RGB777 vertex colours.
+const TRI_FLAG_VERTEX_COLOR: u32 = 2147483648u;
+// `manifold_assets::TRI_FLAG_LINE` (= `TRI_FLAG_HASHED_ALPHA`): a face of a line's proxy prism;
+// `uv01.x` = the line's true radius, `uv01.y` = the prism's circumradius (`manifold_assets::line`).
+const TRI_FLAG_LINE: u32 = 536870912u;
+// `manifold_assets::LINE_PROXY_FIT`: the widest capsule radius a proxy prism holds, over its circumradius.
+const LINE_PROXY_FIT: f32 = 0.7;
 // `manifold_assets::VIEW_MODEL_REACH`: view-model hits this close to the eye win over walls.
 const VIEW_MODEL_REACH: f32 = 1.5;
 // `mode_flags.w` bit: the frame has view-model instances.
@@ -90,8 +99,8 @@ struct GpuMeshTri {
   material: u32,      // bits 0..7 metallic, bits 8..15 alpha-cutout threshold (0 = opaque)
   uv01: vec4<f32>,    // unwrapped (u0, v0, u1, v1)
   uv2_xy: vec2<f32>,  // unwrapped (u2, v2)
-  omm: u32,           // opacity micro-map u32
-  tangents: u32,      // packed vertex tangents u32
+  omm: u32,           // opacity micro-map u32 (vertex colours with TRI_FLAG_VERTEX_COLOR)
+  tangents: u32,      // packed vertex tangents u32 (vertex colours with TRI_FLAG_VERTEX_COLOR)
 }
 
 struct GpuMeshInst {
@@ -535,19 +544,167 @@ fn inst_passes_filter(inst: GpuMeshInst, job_kind: u32) -> bool {
   return (inst.inst_info.z & reject) == 0u && mesh_inst_opacity(inst) > walk_opacity_threshold;
 }
 
-// Whether a ray of `job_kind` that reaches triangle `tri` at barycentrics `bary` (weights of
-// vertices 1 and 2) stops there. Every job kind treats alpha cut-outs alike; shadow and secondary
-// rays also pass through a material masked from them (`manifold_assets::bvh::tri_passes_filter`).
-fn leaf_accept(tri: GpuMeshTri, bary: vec2<f32>, job_kind: u32) -> bool {
+// Whether a ray of `job_kind` passes through triangle `tri` because its material is masked from
+// that kind (`TRI_FLAG_NO_SHADOW` / `TRI_FLAG_NO_SECONDARY`; camera rays see every triangle).
+// CPU twin: `manifold_assets::bvh::tri_passes_filter`.
+fn tri_kind_rejected(tri: GpuMeshTri, job_kind: u32) -> bool {
   let reject = select(
     select(TRI_FLAG_NO_SECONDARY, TRI_FLAG_NO_SHADOW, job_kind == JOB_KIND_SHADOW),
     0u,
     job_kind == JOB_KIND_PRIMARY,
   );
-  if ((tri.material & reject) != 0u) {
+  return (tri.material & reject) != 0u;
+}
+
+// Whether a ray of `job_kind` that reaches triangle `tri` at barycentrics `bary` (weights of
+// vertices 1 and 2) stops there. Every job kind treats alpha cut-outs alike; shadow and secondary
+// rays also pass through a material masked from them (`tri_kind_rejected`).
+fn leaf_accept(tri: GpuMeshTri, bary: vec2<f32>, job_kind: u32) -> bool {
+  if (tri_kind_rejected(tri, job_kind)) {
     return false;
   }
   return !mesh_tri_cut_out(tri, bary.x, bary.y);
+}
+
+// One segment of a line, read back from a face of its proxy prism: each corner lies the prism's
+// circumradius `rc` from its ring's centre along its normal, and the rings stand `rc` beyond the
+// segment's ends. CPU twin: `manifold_assets::line::line_segment`.
+struct LineSeg {
+  a: vec3<f32>,
+  b: vec3<f32>,
+  r: f32,
+  r_max: f32,
+}
+
+fn line_tri_segment(tri: GpuMeshTri) -> LineSeg {
+  let rc = tri.uv01.y;
+  let c0 = tri.v0 - oct_decode_snorm16(tri.normals.x) * rc;
+  let c1 = tri.v0 + tri.e1 - oct_decode_snorm16(tri.normals.y) * rc;
+  let c2 = tri.v0 + tri.e2 - oct_decode_snorm16(tri.normals.z) * rc;
+  let d01 = dot(c1 - c0, c1 - c0);
+  let d02 = dot(c2 - c0, c2 - c0);
+  let d12 = dot(c2 - c1, c2 - c1);
+  var a = c0;
+  var b = c1;
+  if (d02 >= d01 && d02 >= d12) {
+    b = c2;
+  } else if (d12 >= d01 && d12 >= d02) {
+    a = c1;
+    b = c2;
+  }
+  let axis = (b - a) * inverseSqrt(max(dot(b - a, b - a), 1.0e-30));
+  return LineSeg(a + axis * rc, b - axis * rc, tri.uv01.x, LINE_PROXY_FIT * rc);
+}
+
+// Entry distance along the unit direction `rd` from `o` into the capsule of radius `r` around
+// `a`-`b` (negative when the entry is behind `o`); `BIG_T` when the line misses it. Solved across
+// the axis, so a radius far below the distances involved stays exact.
+fn ray_capsule_entry(o: vec3<f32>, rd: vec3<f32>, a: vec3<f32>, b: vec3<f32>, r: f32) -> f32 {
+  let ba = b - a;
+  let len = length(ba);
+  let u = ba / max(len, 1.0e-30);
+  let oa = o - a;
+  let ou = dot(oa, u);
+  let du = dot(rd, u);
+  let op = oa - u * ou;
+  let dp = rd - u * du;
+  let qa = dot(dp, dp);
+  let qb = dot(op, dp);
+  let qc = dot(op, op) - r * r;
+  if (qa > 1.0e-12) {
+    let h = qb * qb - qa * qc;
+    if (h < 0.0) { return BIG_T; }
+    let t = (-qb - sqrt(h)) / qa;
+    let y = ou + t * du;
+    if (y > 0.0 && y < len) { return t; }
+  }
+  var best = BIG_T;
+  let oc_a = o - a;
+  let tb_a = dot(rd, oc_a);
+  let pa = oc_a - rd * tb_a;
+  let ha = r * r - dot(pa, pa);
+  if (ha >= 0.0) { best = -tb_a - sqrt(ha); }
+  let oc_b = o - b;
+  let tb_b = dot(rd, oc_b);
+  let pb = oc_b - rd * tb_b;
+  let hb = r * r - dot(pb, pb);
+  if (hb >= 0.0) { best = min(best, -tb_b - sqrt(hb)); }
+  return best;
+}
+
+// The radius a camera ray draws line segment `seg` with where one traced pixel is `pixel` wide
+// (local units): half a pixel, at least the true radius, at most what the proxy prism holds. The
+// line's coverage of the pixel is `seg.r` over it. CPU twin: `manifold_assets::line::line_drawn_radius`.
+fn line_drawn_radius(seg: LineSeg, pixel: f32) -> f32 {
+  return min(max(0.5 * pixel, seg.r), max(seg.r_max, seg.r));
+}
+
+// A ray `o + t d` (local mesh space) that met line triangle `tri`'s proxy face at `t_face`: the
+// `t` at which it enters the segment's capsule, or -1. Camera rays (`px_angle` > 0: the width of
+// one traced pixel per unit of distance, `t_base` the distance walked before this cell) see the
+// capsule widened by `line_drawn_radius`, so a line is at least one pixel wide and never breaks
+// into dots (the light pass then blends it with what is behind by its coverage); every other ray
+// sees the true radius. CPU twin: `manifold_assets::line::ray_line_hit`.
+fn line_hit_t(
+  tri: GpuMeshTri,
+  o: vec3<f32>,
+  d: vec3<f32>,
+  t_face: f32,
+  t_max: f32,
+  px_angle: f32,
+  t_base: f32,
+) -> f32 {
+  let seg = line_tri_segment(tri);
+  let dl = length(d);
+  var r = seg.r;
+  if (px_angle > 0.0) {
+    r = line_drawn_radius(seg, px_angle * (t_base + t_face) * dl);
+  }
+  let rd = d / dl;
+  let tc = ray_capsule_entry(o + d * t_face, rd, seg.a, seg.b, r);
+  if (tc >= BIG_T * 0.5) { return -1.0; }
+  let t = t_face + tc / dl;
+  if (t <= 1.0e-5 || t >= t_max) { return -1.0; }
+  return t;
+}
+
+// The mesh triangle test of every walk: `ray_tri_hit` with the alpha cut-out (`leaf_accept`), or
+// for a line triangle its capsule (`line_hit_t`; `px_angle` and `t_base` as there, 0 for anything
+// but camera rays). Returns vec3(t, u, v); t <= 0 = miss.
+fn mesh_leaf_hit(
+  tri: GpuMeshTri,
+  o: vec3<f32>,
+  d: vec3<f32>,
+  t_max: f32,
+  job_kind: u32,
+  px_angle: f32,
+  t_base: f32,
+) -> vec3<f32> {
+  let th = ray_tri_hit(o, d, tri.v0, tri.e1, tri.e2, t_max);
+  if (th.x <= 0.0) { return th; }
+  if ((tri.material & TRI_FLAG_LINE) != 0u) {
+    // A line has no cut-out, but its material's ray masks still apply.
+    if (tri_kind_rejected(tri, job_kind)) { return vec3<f32>(-1.0); }
+    return vec3<f32>(line_hit_t(tri, o, d, th.x, t_max, px_angle, t_base), th.yz);
+  }
+  if (!leaf_accept(tri, th.yz, job_kind)) { return vec3<f32>(-1.0); }
+  return th;
+}
+
+// Shading normal (cell chart, facing the ray `d`) of a hit `th` from `mesh_leaf_hit` on `tri`,
+// for a ray `o_local + t d_local`: a line's capsule normal (away from its segment), otherwise
+// `mesh_shading_normal`.
+fn mesh_hit_normal(inst: GpuMeshInst, tri: GpuMeshTri, th: vec3<f32>, o_local: vec3<f32>, d_local: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+  if ((tri.material & TRI_FLAG_LINE) != 0u) {
+    let seg = line_tri_segment(tri);
+    let p = o_local + d_local * th.x;
+    let ba = seg.b - seg.a;
+    let s = clamp(dot(p - seg.a, ba) / max(dot(ba, ba), 1.0e-30), 0.0, 1.0);
+    var n = mesh_local_to_cell_n(inst, p - (seg.a + ba * s));
+    if (dot(n, d) > 0.0) { n = -n; }
+    return n;
+  }
+  return mesh_shading_normal(inst, tri, th.y, th.z, d);
 }
 
 fn mesh_local_to_cell_n(inst: GpuMeshInst, n: vec3<f32>) -> vec3<f32> {
@@ -584,6 +741,24 @@ fn mesh_tri_bary(tri: GpuMeshTri, p: vec3<f32>) -> vec2<f32> {
   let den = max(d00 * d11 - d01 * d01, 1.0e-20);
   let uv = vec2<f32>(d11 * d20 - d01 * d21, d00 * d21 - d01 * d20) / den;
   return clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
+}
+
+// One packed RGB777 vertex colour (`manifold_assets::vertex_color`).
+fn unpack_rgb777(p: u32) -> vec3<f32> {
+  return vec3<f32>(f32(p & 127u), f32((p >> 7u) & 127u), f32((p >> 14u) & 127u)) / 127.0;
+}
+
+// sRGB-encoded base colour of a mesh triangle at barycentrics (u, v): its three vertex colours
+// interpolated when it carries them, its flat `rgba` colour otherwise. CPU twin:
+// `manifold_assets::GpuMeshTri::color_at`.
+fn mesh_tri_color(tri: GpuMeshTri, u: f32, v: f32) -> vec3<f32> {
+  if ((tri.material & TRI_FLAG_VERTEX_COLOR) == 0u) {
+    return unpack_rgba8_wgsl(tri.rgba).rgb;
+  }
+  let c0 = unpack_rgb777(tri.omm & 0x1FFFFFu);
+  let c1 = unpack_rgb777((tri.omm >> 21u) | ((tri.tangents & 0x3FFu) << 11u));
+  let c2 = unpack_rgb777((tri.tangents >> 10u) & 0x1FFFFFu);
+  return c0 * (1.0 - u - v) + c1 * u + c2 * v;
 }
 
 fn unpack_rgba8_wgsl(p: u32) -> vec4<f32> {
