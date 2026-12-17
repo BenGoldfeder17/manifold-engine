@@ -30,17 +30,23 @@ pub const INST_FLAG_SHADOW_ONLY: u32 = 1 << 5;
 pub const INST_FLAG_NO_SECONDARY: u32 = 1 << 6;
 /// The instance carries a sampled emitter material (`INST_FLAG_SAMPLED_EMITTER` in `march.wgsl`).
 pub const INST_FLAG_SAMPLED_EMITTER: u32 = 1 << 7;
-/// Shift of the 4-bit cutout mip level inside `GpuMeshInst::meta[2]` (bits 8-11; bits 12-31 free).
+/// The instance is skipped by camera (G-buffer) rays (`INST_FLAG_NO_PRIMARY` in `march.wgsl`) and
+/// by nothing else: shadow, reflection and GI rays still test it unless their own bit says otherwise.
+pub const INST_FLAG_NO_PRIMARY: u32 = 1 << 12;
+/// Shift of the 4-bit cutout mip level inside `GpuMeshInst::meta[2]` (bits 8-11; bit 12 is
+/// [`INST_FLAG_NO_PRIMARY`]; bits 13-31 free).
 pub const INST_CUTOUT_LEVEL_SHIFT: u32 = 8;
 /// Mask of the 4-bit cutout mip level after shifting (`GpuMeshInst::meta[2]`; bits 12-31 free).
 pub const INST_CUTOUT_LEVEL_MASK: u32 = 0xF;
-/// Instance-flag bits a placement's ray mask and `casts_shadow` own (4-6). The frame builder
-/// assigns exactly these bits on every instance of a world placement.
-pub const INST_RAY_MASK_BITS: u32 = INST_FLAG_NO_SHADOW | INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY;
+/// Instance-flag bits a placement's ray mask and `casts_shadow` own (4-6 and 12). The frame
+/// builder assigns exactly these bits on every instance of a world placement.
+pub const INST_RAY_MASK_BITS: u32 =
+    INST_FLAG_NO_SHADOW | INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY | INST_FLAG_NO_PRIMARY;
 
 /// Which rays see a mesh placement ([`crate::starter::MeshPlacement::ray_mask`]). Default: all.
-/// `primary: false` hides the mesh from reflection and GI rays too (it becomes a shadow-only
-/// proxy, [`INST_FLAG_SHADOW_ONLY`]); a mask with no ray at all places nothing.
+/// The three ray kinds are independent, so every combination is a distinct mask: e.g.
+/// [`RayMask::SECONDARY_ONLY`] is a stand-in only reflections and GI see, and
+/// [`RayMask::PRIMARY_ONLY`] a camera-only mesh. A mask with no ray at all places nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RayMask {
     /// Camera (G-buffer) rays.
@@ -62,11 +68,23 @@ impl RayMask {
     pub const SHADOW_ONLY: Self = Self { primary: false, shadow: true, secondary: false };
     pub const NO_SHADOW: Self = Self { primary: true, shadow: false, secondary: true };
     pub const NO_SECONDARY: Self = Self { primary: true, shadow: true, secondary: false };
+    /// Hidden from the camera, seen by shadow, reflection and GI rays: a cheap stand-in for a
+    /// mesh placed [`RayMask::PRIMARY_ONLY`].
+    pub const NO_PRIMARY: Self = Self { primary: false, shadow: true, secondary: true };
+    /// Seen by reflection, GI, near-field, transmission and probe rays only: a cheap stand-in
+    /// for a mesh placed [`RayMask::NO_SECONDARY`].
+    pub const SECONDARY_ONLY: Self = Self { primary: false, shadow: false, secondary: true };
+    /// Seen by the camera only (no shadow, absent from reflections and bounce light).
+    pub const PRIMARY_ONLY: Self = Self { primary: true, shadow: false, secondary: false };
 
     /// `INST_FLAG_*` bits for this mask: `!shadow` -> [`INST_FLAG_NO_SHADOW`]; `!secondary` ->
-    /// [`INST_FLAG_NO_SECONDARY`]; `!primary` -> [`INST_FLAG_SHADOW_ONLY`] |
-    /// [`INST_FLAG_NO_SECONDARY`].
+    /// [`INST_FLAG_NO_SECONDARY`]; `!primary` -> [`INST_FLAG_NO_PRIMARY`]. The one exception is
+    /// exactly [`RayMask::SHADOW_ONLY`], which keeps its older encoding [`INST_FLAG_SHADOW_ONLY`] |
+    /// [`INST_FLAG_NO_SECONDARY`] (the same rays, and the flag the renderer keys shadow proxies on).
     pub fn inst_flags(self) -> u32 {
+        if self == Self::SHADOW_ONLY {
+            return INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY;
+        }
         let mut flags = 0u32;
         if !self.shadow {
             flags |= INST_FLAG_NO_SHADOW;
@@ -75,14 +93,14 @@ impl RayMask {
             flags |= INST_FLAG_NO_SECONDARY;
         }
         if !self.primary {
-            flags |= INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY;
+            flags |= INST_FLAG_NO_PRIMARY;
         }
         flags
     }
 
     /// `false` when no ray sees it (the frame builder skips the placement).
     pub fn any(self) -> bool {
-        self.primary || self.shadow
+        self.primary || self.shadow || self.secondary
     }
 }
 
@@ -105,13 +123,13 @@ impl RayKind {
 }
 
 /// CPU twin of `inst_passes_filter` in `march.wgsl` for instance flags `flags` (`meta[2]`):
-/// primary rays skip [`INST_FLAG_SHADOW_ONLY`]; shadow rays skip [`INST_FLAG_VIEWMODEL`] and
+/// primary rays skip [`INST_FLAG_SHADOW_ONLY`] and [`INST_FLAG_NO_PRIMARY`]; shadow rays skip [`INST_FLAG_VIEWMODEL`] and
 /// [`INST_FLAG_NO_SHADOW`]; secondary rays skip [`INST_FLAG_VIEWMODEL`],
 /// [`INST_FLAG_NO_SECONDARY`] and [`INST_FLAG_SHADOW_ONLY`]. (View models for primary rays are
 /// the G-buffer's separate phase, [`cpu_ray_view_model`].)
 pub fn inst_passes_filter(flags: u32, kind: RayKind) -> bool {
     let reject = match kind {
-        RayKind::Primary => INST_FLAG_SHADOW_ONLY,
+        RayKind::Primary => INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_PRIMARY,
         RayKind::Shadow => INST_FLAG_VIEWMODEL | INST_FLAG_NO_SHADOW,
         RayKind::Secondary => INST_FLAG_VIEWMODEL | INST_FLAG_NO_SECONDARY | INST_FLAG_SHADOW_ONLY,
     };
@@ -123,8 +141,27 @@ pub const TRI_MATERIAL_SHIFT: u32 = 16;
 pub const TRI_MATERIAL_MASK: u32 = 0xFFF;
 /// Triangle belongs to a transmissive material (`GpuMeshTri::material` bit 28).
 pub const TRI_FLAG_TRANSMISSIVE: u32 = 1 << 28;
-/// Triangle uses hashed alpha cutout (`GpuMeshTri::material` bit 29; bits 30-31 reserved).
+/// Triangle uses hashed alpha cutout (`GpuMeshTri::material` bit 29).
 pub const TRI_FLAG_HASHED_ALPHA: u32 = 1 << 29;
+/// Shadow rays pass through the triangle (`GpuMeshTri::material` bit 30), set from
+/// [`crate::MeshMaterial::casts_shadow`]`: false`. The per-material twin of [`INST_FLAG_NO_SHADOW`].
+pub const TRI_FLAG_NO_SHADOW: u32 = 1 << 30;
+/// Reflection, GI and probe rays pass through the triangle (`GpuMeshTri::material` bit 31), set
+/// from [`crate::MeshMaterial::visible_to_secondary`]`: false`. The per-material twin of
+/// [`INST_FLAG_NO_SECONDARY`].
+pub const TRI_FLAG_NO_SECONDARY: u32 = 1 << 31;
+
+/// CPU twin of the ray-kind part of `leaf_accept` in `march.wgsl`: whether a ray of `kind` can
+/// stop at a triangle whose `GpuMeshTri::material` word is `material` ([`TRI_FLAG_NO_SHADOW`],
+/// [`TRI_FLAG_NO_SECONDARY`]). Camera rays see every triangle.
+pub fn tri_passes_filter(material: u32, kind: RayKind) -> bool {
+    let reject = match kind {
+        RayKind::Primary => 0,
+        RayKind::Shadow => TRI_FLAG_NO_SHADOW,
+        RayKind::Secondary => TRI_FLAG_NO_SECONDARY,
+    };
+    (material & reject) == 0
+}
 /// How far (cells, along the primary ray from the eye) a view-model instance is drawn
 /// (`VIEW_MODEL_REACH` in `march.wgsl`). Its hits within this distance win over any wall.
 pub const VIEW_MODEL_REACH: f32 = 1.5;
@@ -1956,7 +1993,7 @@ pub fn cpu_ray_mesh_in_cell_kind<L: AsRef<[u8]>>(
         ray_d,
         t_max,
         |inst| inst.cell == cell && inst.meta[2] & INST_FLAG_VIEWMODEL == 0 && inst_passes_filter(inst.meta[2], kind),
-        |tri, _inst, u, v| tri_cut_out_layers(tri, textures, large, u, v),
+        |tri, _inst, u, v| !tri_passes_filter(tri.material, kind) || tri_cut_out_layers(tri, textures, large, u, v),
     )
 }
 
@@ -1978,7 +2015,10 @@ pub fn cpu_ray_mesh_in_cell_cutout(
         ray_d,
         t_max,
         |inst| inst.cell == cell && inst.meta[2] & INST_FLAG_VIEWMODEL == 0 && inst_passes_filter(inst.meta[2], kind),
-        |tri, inst, u, v| tri_cut_out_at_level(tri, alpha, u, v, inst_cutout_level(inst.meta[2])),
+        |tri, inst, u, v| {
+            !tri_passes_filter(tri.material, kind)
+                || tri_cut_out_at_level(tri, alpha, u, v, inst_cutout_level(inst.meta[2]))
+        },
     )
 }
 

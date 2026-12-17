@@ -93,6 +93,14 @@ pub struct MeshMaterial {
     /// Opt-in flag promoting this material to an extracted physical area light (`MESH_MAT_SAMPLED_EMITTER`)
     /// even when its emitted luminance is below [`crate::EMISSIVE_MESH_THRESHOLD_NITS`].
     pub sampled_emitter: bool,
+    /// Shadow rays stop at this material's triangles (default `true`). `false` sets
+    /// [`crate::TRI_FLAG_NO_SHADOW`] on them: the per-material form of
+    /// [`crate::bvh::RayMask::NO_SHADOW`] (e.g. leaf cards that cast no shadow on a trunk that does).
+    pub casts_shadow: bool,
+    /// Reflection, GI and probe rays stop at this material's triangles (default `true`). `false`
+    /// sets [`crate::TRI_FLAG_NO_SECONDARY`] on them: the per-material form of
+    /// [`crate::bvh::RayMask::NO_SECONDARY`].
+    pub visible_to_secondary: bool,
 }
 
 /// Procedural micro-grain policy on a mesh material (`assets.toml` key `grain`).
@@ -153,6 +161,8 @@ impl Default for MeshMaterial {
             subsurface: SubsurfaceClass::None,
             normal_convention: MeshNormalConvention::OpenGl,
             sampled_emitter: false,
+            casts_shadow: true,
+            visible_to_secondary: true,
         }
     }
 }

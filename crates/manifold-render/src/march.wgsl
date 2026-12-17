@@ -40,15 +40,21 @@ const INST_FLAG_SHADOW_ONLY: u32 = 32u;
 const INST_FLAG_NO_SECONDARY: u32 = 64u;
 // `manifold_assets::INST_FLAG_SAMPLED_EMITTER`: carries a sampled emitter material.
 const INST_FLAG_SAMPLED_EMITTER: u32 = 128u;
-// `manifold_assets::INST_CUTOUT_LEVEL_SHIFT` / `_MASK`: 4-bit cutout mip level in meta.z (bits 8..11; 12..31 free).
+// `manifold_assets::INST_FLAG_NO_PRIMARY`: skipped by camera rays only.
+const INST_FLAG_NO_PRIMARY: u32 = 4096u;
+// `manifold_assets::INST_CUTOUT_LEVEL_SHIFT` / `_MASK`: 4-bit cutout mip level in meta.z (bits 8..11).
 const INST_CUTOUT_LEVEL_SHIFT: u32 = 8u;
 const INST_CUTOUT_LEVEL_MASK: u32 = 15u;
 // `manifold_assets::TRI_MATERIAL_SHIFT` / `_MASK`: 12-bit mesh material index in tri.material (bits 16..27).
 const TRI_MATERIAL_SHIFT: u32 = 16u;
 const TRI_MATERIAL_MASK: u32 = 4095u;
-// `manifold_assets::TRI_FLAG_TRANSMISSIVE` / `TRI_FLAG_HASHED_ALPHA` (bits 28..29; 30..31 reserved).
+// `manifold_assets::TRI_FLAG_TRANSMISSIVE` / `TRI_FLAG_HASHED_ALPHA` (bits 28..29).
 const TRI_FLAG_TRANSMISSIVE: u32 = 268435456u;
 const TRI_FLAG_HASHED_ALPHA: u32 = 536870912u;
+// `manifold_assets::TRI_FLAG_NO_SHADOW` / `TRI_FLAG_NO_SECONDARY` (bits 30..31): per-material ray
+// masks, the triangle twins of `INST_FLAG_NO_SHADOW` / `INST_FLAG_NO_SECONDARY`.
+const TRI_FLAG_NO_SHADOW: u32 = 1073741824u;
+const TRI_FLAG_NO_SECONDARY: u32 = 2147483648u;
 // `manifold_assets::VIEW_MODEL_REACH`: view-model hits this close to the eye win over walls.
 const VIEW_MODEL_REACH: f32 = 1.5;
 // `mode_flags.w` bit: the frame has view-model instances.
@@ -429,13 +435,13 @@ fn mesh_tri_cut_out(tri: GpuMeshTri, u: f32, v: f32) -> bool {
 }
 
 // Instance flags each ray kind rejects (`manifold_assets::bvh::inst_passes_filter`).
-const INST_REJECT_PRIMARY: u32 = INST_FLAG_SHADOW_ONLY;
+const INST_REJECT_PRIMARY: u32 = INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_PRIMARY;
 const INST_REJECT_SHADOW: u32 = INST_FLAG_VIEWMODEL | INST_FLAG_NO_SHADOW;
 const INST_REJECT_SECONDARY: u32 = INST_FLAG_VIEWMODEL | INST_FLAG_NO_SECONDARY | INST_FLAG_SHADOW_ONLY;
 
 // Whether a ray of `job_kind` tests instance `inst` at all (checked before its bounds, so a skipped
-// instance's BVH is never entered). Primary rays skip shadow-only proxies (the G-buffer decides the
-// view-model phase itself); shadow rays skip view models and NO_SHADOW; secondary rays skip view
+// instance's BVH is never entered). Primary rays skip shadow-only proxies and NO_PRIMARY (the G-buffer
+// decides the view-model phase itself); shadow rays skip view models and NO_SHADOW; secondary rays skip view
 // models, NO_SECONDARY and SHADOW_ONLY.
 fn inst_passes_filter(inst: GpuMeshInst, job_kind: u32) -> bool {
   let reject = select(
@@ -447,8 +453,17 @@ fn inst_passes_filter(inst: GpuMeshInst, job_kind: u32) -> bool {
 }
 
 // Whether a ray of `job_kind` that reaches triangle `tri` at barycentrics `bary` (weights of
-// vertices 1 and 2) stops there. Every job kind treats alpha cut-outs alike.
+// vertices 1 and 2) stops there. Every job kind treats alpha cut-outs alike; shadow and secondary
+// rays also pass through a material masked from them (`manifold_assets::bvh::tri_passes_filter`).
 fn leaf_accept(tri: GpuMeshTri, bary: vec2<f32>, job_kind: u32) -> bool {
+  let reject = select(
+    select(TRI_FLAG_NO_SECONDARY, TRI_FLAG_NO_SHADOW, job_kind == JOB_KIND_SHADOW),
+    0u,
+    job_kind == JOB_KIND_PRIMARY,
+  );
+  if ((tri.material & reject) != 0u) {
+    return false;
+  }
   return !mesh_tri_cut_out(tri, bary.x, bary.y);
 }
 

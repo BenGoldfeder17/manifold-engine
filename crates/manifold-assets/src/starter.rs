@@ -79,6 +79,8 @@ use std::sync::Arc;
 /// transmission = 0.0            # 0..1
 /// subsurface = "none"           # "none" | "skin" | "wax" | "marble"
 /// normal_convention = "opengl"  # "gl" | "opengl" | "dx" | "directx"
+/// casts_shadow = true           # false: shadow rays pass through this material
+/// secondary = true              # false: reflection / GI / probe rays pass through it
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MeshMaterialKeys {
@@ -95,6 +97,13 @@ pub struct MeshMaterialKeys {
     pub normal_convention: Option<crate::mesh_material::MeshNormalConvention>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampled_emitter: Option<bool>,
+    /// `false`: shadow rays pass through this material ([`crate::MeshMaterial::casts_shadow`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub casts_shadow: Option<bool>,
+    /// `false`: reflection, GI and probe rays pass through this material
+    /// ([`crate::MeshMaterial::visible_to_secondary`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary: Option<bool>,
     /// Keys this engine does not know (kept on round-trip, warned about).
     #[serde(flatten)]
     pub unknown: std::collections::BTreeMap<String, toml::Value>,
@@ -123,6 +132,12 @@ pub fn apply_material_keys(mesh: &mut MeshAsset, keys: &[MeshMaterialKeys]) -> V
         }
         if let Some(v) = mk.sampled_emitter {
             m.sampled_emitter = v;
+        }
+        if let Some(v) = mk.casts_shadow {
+            m.casts_shadow = v;
+        }
+        if let Some(v) = mk.secondary {
+            m.visible_to_secondary = v;
         }
     };
     for mk in keys {
@@ -1681,8 +1696,10 @@ impl AssetRegistry {
         if pushed_materials {
             self.mesh_materials_revision += 1;
         }
-        if has_own_layers || assigned_ids {
-            // The cached rest pose holds absolute layers and material ids: rebuild it.
+        let masked_material = mesh.materials.iter().any(|m| !m.casts_shadow || !m.visible_to_secondary);
+        if has_own_layers || assigned_ids || masked_material {
+            // The cached rest pose holds absolute layers, material ids and per-material ray-mask
+            // bits: rebuild it.
             mesh.rest_bvh = mesh.compute_rest_bvh();
         }
         if replace {

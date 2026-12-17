@@ -62,13 +62,14 @@ pub use bvh::{
 };
 pub use bvh::{
     EMISSIVE_MESH_THRESHOLD_NITS, EmissiveLightShape, EmissiveMeshLight, INST_CUTOUT_LEVEL_MASK,
-    INST_CUTOUT_LEVEL_SHIFT, INST_FLAG_NO_SECONDARY, INST_FLAG_NO_SHADOW, INST_FLAG_SAMPLED_EMITTER,
-    INST_FLAG_SHADOW_ONLY, INST_FLAG_VIEWMODEL, MESH_TILT_EPSILON, MeshTilt, TRI_FLAG_HASHED_ALPHA,
-    TRI_FLAG_TRANSMISSIVE, TRI_MATERIAL_MASK, TRI_MATERIAL_SHIFT, VIEW_MODEL_REACH, cpu_ray_view_model,
-    extract_emissive_lights_for_frame, footprint_radius_tilted, invert_c2l, make_gpu_mesh_inst_tilted, mesh_axes,
-    place_bvh_instance_in_world_tilted, place_view_model_instance,
+    INST_CUTOUT_LEVEL_SHIFT, INST_FLAG_NO_PRIMARY, INST_FLAG_NO_SECONDARY, INST_FLAG_NO_SHADOW,
+    INST_FLAG_SAMPLED_EMITTER, INST_FLAG_SHADOW_ONLY, INST_FLAG_VIEWMODEL, MESH_TILT_EPSILON, MeshTilt,
+    TRI_FLAG_HASHED_ALPHA, TRI_FLAG_NO_SECONDARY, TRI_FLAG_NO_SHADOW, TRI_FLAG_TRANSMISSIVE, TRI_MATERIAL_MASK,
+    TRI_MATERIAL_SHIFT, VIEW_MODEL_REACH, cpu_ray_view_model, extract_emissive_lights_for_frame,
+    footprint_radius_tilted, invert_c2l, make_gpu_mesh_inst_tilted, mesh_axes, place_bvh_instance_in_world_tilted,
+    place_view_model_instance,
 };
-pub use bvh::{MAX_INSTANCE_COPY_STEPS, instance_unfold_limits};
+pub use bvh::{MAX_INSTANCE_COPY_STEPS, instance_unfold_limits, tri_passes_filter};
 pub use bvh::{cpu_ray_mesh_in_cell_layers, cpu_ray_view_model_layers, tri_alpha_layers, tri_alpha_layers_stored};
 pub use forge::{
     BuiltinKind, ForgeBuildSummary, ForgedPbrOutput, MaterialRecipe, MeshNodeRecipe, MeshPartRecipe, MeshRecipe,
