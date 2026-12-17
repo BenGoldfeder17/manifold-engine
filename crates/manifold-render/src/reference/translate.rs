@@ -261,10 +261,11 @@ pub fn ref_sun_from_settings(sky: &SkySettings) -> Option<RefSun> {
         // One direct light: the moon takes the slot once the sun gives none (`Environment::apply`).
         sun.or_else(|| {
             let (m, moon_radius) = crate::night_sky::moon_direct(&atm, &sky.moon)?;
-            m.radiance
-                .iter()
-                .all(|v| v.is_finite() && *v >= 0.0)
-                .then_some(RefSun { dir_root: m.dir, angular_radius: moon_radius.min(0.1), radiance: m.radiance })
+            m.radiance.iter().all(|v| v.is_finite() && *v >= 0.0).then_some(RefSun {
+                dir_root: m.dir,
+                angular_radius: moon_radius.min(0.1),
+                radiance: m.radiance,
+            })
         })?
     } else {
         if dir[2] <= 0.0 || !lux_ok {

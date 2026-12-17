@@ -781,7 +781,8 @@ fn reference_sun_matches_the_renderer_under_clouds() {
                 let mut sky = cloudy(model, coverage);
                 sky.sun_dir = dir_from_el_az(40.0, az as f32);
                 let what = format!("{model:?} coverage {coverage} azimuth {az}");
-                let sun = assert_reference_sun_matches(&sky, &what).expect("the sun is up and the clouds let some through");
+                let sun =
+                    assert_reference_sun_matches(&sky, &what).expect("the sun is up and the clouds let some through");
                 let shade = crate::clouds::light_shade(&sky.clouds, sky.sun_dir);
                 darkest = darkest.min(shade);
                 let mut open = sky;
@@ -832,7 +833,8 @@ fn reference_sun_matches_the_renderer_at_night_with_a_moon() {
     for az in (0..360).step_by(20) {
         clouded.moon.dir = dir_from_el_az(50.0, az as f32);
         let moon = assert_reference_sun_matches(&clouded, &format!("clouded moon, azimuth {az}"));
-        let open = SkySettings { clouds: manifold_core::world::CloudLayer { shade_sun: false, ..clouded.clouds }, ..clouded };
+        let open =
+            SkySettings { clouds: manifold_core::world::CloudLayer { shade_sun: false, ..clouded.clouds }, ..clouded };
         if let (Some(m), Some(o)) = (moon, crate::reference::ref_sun_from_settings(&open)) {
             dimmed += usize::from(m.radiance[1] < 0.9 * o.radiance[1]);
         }

@@ -14,7 +14,18 @@ fn scratch_dir(name: &str) -> PathBuf {
 fn shot(dir: &Path, name: &str, flags: &[&str]) -> Vec<u8> {
     let out_path = dir.join(format!("{name}.png"));
     let out = Command::new(env!("CARGO_BIN_EXE_manifold"))
-        .args(["shot", "--size", "160x90", "--quality", "off", "--frames", "2", "--upscale", "tsr", "--out"])
+        .args([
+            "shot",
+            "--size",
+            "160x90",
+            "--quality",
+            "off",
+            "--frames",
+            "2",
+            "--upscale",
+            "tsr",
+            "--out",
+        ])
         .arg(&out_path)
         .args(flags)
         .current_dir(dir)

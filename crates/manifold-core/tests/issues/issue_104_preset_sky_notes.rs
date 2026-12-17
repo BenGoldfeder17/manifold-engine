@@ -89,8 +89,9 @@ fn every_note_has_its_own_kind_in_the_order_of_the_plain_list() {
 fn a_game_that_set_its_physical_fog_is_not_told_fog_color_is_ignored() {
     let fog_color = [0.2, 0.1, 0.4];
     let mut sky = SkySettings { enabled: true, ..SkySettings::default() };
-    let kinds =
-        |sky: &SkySettings| physical_sky_notes_by_kind(sky, fog_color, 0.03).into_iter().map(|(k, _)| k).collect::<Vec<_>>();
+    let kinds = |sky: &SkySettings| {
+        physical_sky_notes_by_kind(sky, fog_color, 0.03).into_iter().map(|(k, _)| k).collect::<Vec<_>>()
+    };
     // Not configured: the physical fog follows `fog_density`, so the colour is worth a note.
     assert_eq!(kinds(&sky), vec![SkyNoteKind::FogColor]);
     // Configured, off or on: no note.
