@@ -424,7 +424,10 @@ impl AppOptions {
     /// `--target-fps N` (dynamic resolution, window only),
     /// `--assets <dir>` (repeatable: an ordered search path), `--players N`, `--split horizontal|vertical`,
     /// `--third-person` / `--first-person` ([`AppOptions::start_view`]; the last one given wins)
-    /// and `--fullscreen` / `--windowed` (the last one given wins) from
+    /// and `--fullscreen` / `--windowed` (the last one given wins), and, listed in
+    /// [`APP_FLAGS`] with the rest, `--upscale`, `--sharpness` (kept as given whichever side of
+    /// `--shading` it is on), `--shot-frames`, `--shot-supersample`, `--simulate <secs>`,
+    /// `--export-audio <dir>` and `--headless-timing fixed|measured|<ms>`, from
     /// `std::env::args()`. Values that cannot be parsed are reported on stderr and the default
     /// is kept. Any other `--` flag is reported on stderr (with the nearest known flag when it
     /// looks like a typo), listed in [`AppOptions::unknown_flags`] and ignored; a game that reads

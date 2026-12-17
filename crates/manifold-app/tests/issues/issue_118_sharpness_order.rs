@@ -3,7 +3,7 @@
 //! (`--sharpness 0.15 --shading stylised` became 0.45).
 
 use manifold_app::AppOptions;
-use manifold_render::{PHYSICAL_RCAS_SHARPNESS, ShadingModel, STYLISED_RCAS_SHARPNESS};
+use manifold_render::{PHYSICAL_RCAS_SHARPNESS, STYLISED_RCAS_SHARPNESS, ShadingModel};
 
 fn parse(list: &[&str]) -> AppOptions {
     let args: Vec<String> = list.iter().map(|s| s.to_string()).collect();
@@ -12,8 +12,10 @@ fn parse(list: &[&str]) -> AppOptions {
 
 #[test]
 fn an_explicit_sharpness_survives_shading_in_either_order() {
-    for (a, b) in [(["--sharpness", "0.15"], ["--shading", "stylised"]), (["--shading", "stylised"], ["--sharpness", "0.15"])]
-    {
+    for (a, b) in [
+        (["--sharpness", "0.15"], ["--shading", "stylised"]),
+        (["--shading", "stylised"], ["--sharpness", "0.15"]),
+    ] {
         let o = parse(&[a[0], a[1], b[0], b[1]]);
         assert_eq!(o.render_config.shading, ShadingModel::Stylised);
         assert_eq!(o.render_config.rcas_sharpness, 0.15, "{a:?} {b:?}");
