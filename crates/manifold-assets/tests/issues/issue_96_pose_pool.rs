@@ -470,7 +470,7 @@ fn building_frames_from_a_worker_of_another_rayon_pool_does_not_deadlock() {
     assert!(finished.recv_timeout(std::time::Duration::from_secs(120)).is_ok(), "the frame builds deadlocked");
 }
 
-/// `cargo test -p manifold-assets --release --test issue_96_pose_pool -- --ignored --nocapture`
+/// `cargo test -p manifold-assets --release --test issues -- --ignored --nocapture issue_96_pose_pool::`
 ///
 /// The case from the issue: 16 distinct poses of a 4,800-triangle skinned mesh per build, with
 /// the frame dropped after each build (as before the change) and handed back for reuse.

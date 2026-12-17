@@ -1,10 +1,8 @@
 //! Issue 155: `AssetRegistry::add_mesh` refuses meshes with NaN or infinite geometry, naming the
 //! mesh, and leaves the registry as it was.
 
-mod meshfin_support;
-
+use crate::meshfin_support::{bend_clip, bone_nodes, box_part, lift_clip, strip_part, strip_skin};
 use manifold_assets::{AssetRegistry, CoordSpace, MESH_TEX_BYTES, MeshAsset, MeshImportOptions};
-use meshfin_support::{bend_clip, bone_nodes, box_part, lift_clip, strip_part, strip_skin};
 
 fn boxy(id: &str) -> MeshAsset {
     MeshAsset::finish_full_with_options(

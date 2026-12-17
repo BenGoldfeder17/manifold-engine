@@ -1,12 +1,10 @@
 //! Issue 140: importing a skinned `.glb` measures its sizing bounds once, with the skin applied
 //! (the importer used to size the mesh, attach the skin and size it again).
 
-mod meshfin_support;
-
+use crate::meshfin_support::{bend_clip, bone_nodes, box_part, lift_clip, strip_part, strip_skin};
 use manifold_assets::gltf_import::load_gltf_bytes_with_report;
 use manifold_assets::gltf_mesh::bounds_pose_evaluations;
 use manifold_assets::{MeshAsset, MeshImportOptions, NO_MESH_TEX};
-use meshfin_support::{bend_clip, bone_nodes, box_part, lift_clip, strip_part, strip_skin};
 
 /// Each test clip has keys at 0, half and full length, which are among its 25 uniform samples.
 const SAMPLES_PER_CLIP: u64 = 25;

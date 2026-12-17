@@ -263,7 +263,7 @@ fn a_map_too_large_for_the_cache_is_drawn_and_reported() {
 
 /// Measured before / after for the report: three `1024x1024` maps for each of four ground slots,
 /// painted by a generator against read back from the cache. `cargo test -p manifold-assets
-/// --test issue_133_override_cache -- --ignored --nocapture`.
+/// --test issues -- --ignored --nocapture issue_133_override_cache::`.
 #[test]
 #[ignore = "timing printout"]
 fn bench_cached_start_against_bake() {

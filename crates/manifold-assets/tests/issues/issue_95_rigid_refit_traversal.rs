@@ -5,7 +5,7 @@
 //! frame's BVH is traced by the same stackless walk the GPU runs (closest hit, `miss_skip` ropes)
 //! and compared with the SAH build of the same triangles.
 //!
-//! `cargo test -p manifold-assets --release --test issue_95_rigid_refit_traversal -- --nocapture`
+//! `cargo test -p manifold-assets --release --test issues -- --nocapture issue_95_rigid_refit_traversal::`
 //! prints the table.
 
 use std::path::Path;

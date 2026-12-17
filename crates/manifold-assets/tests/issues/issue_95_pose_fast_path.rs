@@ -502,7 +502,7 @@ fn posed_bvh_holds_the_reference_triangles() {
     }
 }
 
-/// `cargo test -p manifold-assets --release --test issue_95_pose_fast_path -- --ignored --nocapture`
+/// `cargo test -p manifold-assets --release --test issues -- --ignored --nocapture issue_95_pose_fast_path::`
 #[test]
 #[ignore]
 fn posing_time_with_and_without_tangents() {

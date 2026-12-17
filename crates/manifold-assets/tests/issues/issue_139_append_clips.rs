@@ -1,11 +1,9 @@
 //! Issue 139: clips added to a finished mesh refresh its sizing and rest BVH, and a mesh whose
 //! clips were pushed by hand is caught by the registry.
 
-mod meshfin_support;
-
+use crate::meshfin_support::{bend_clip, bone_nodes, box_part, finish_fingerprint, lift_clip, strip_part, strip_skin};
 use manifold_assets::bvh::build_bvh;
 use manifold_assets::{AnimationClip, AssetRegistry, CoordSpace, MeshAsset, MeshImportOptions, NO_MESH_TEX};
-use meshfin_support::{bend_clip, bone_nodes, box_part, finish_fingerprint, lift_clip, strip_part, strip_skin};
 
 fn finished(id: &str, clips: Vec<AnimationClip>) -> MeshAsset {
     MeshAsset::finish_full_with_options(
