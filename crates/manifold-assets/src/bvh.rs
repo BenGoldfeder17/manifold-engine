@@ -2222,16 +2222,22 @@ fn jacobi_3x3_axes(mut a: [[f64; 3]; 3]) -> [[f32; 3]; 3] {
     ]
 }
 
+/// Emitted radiance (nits), whether the triangle is an explicit sampled emitter, and whether it
+/// emits from both sides: a two-sided triangle is either marked itself ([`TRI_FLAG_DOUBLE_SIDED`],
+/// set from the part or its material) or has a double-sided table material, so a procedural
+/// sheet marked with `PartBuilder::set_double_sided` is the same light before and after a glTF
+/// round trip (which turns the part flag into a `doubleSided` material).
 fn tri_emission_nits(
     tri: &GpuMeshTri,
     materials: &[GpuMeshMaterial],
     tex_mean: &mut impl FnMut(u32) -> [f32; 3],
 ) -> ([f32; 3], bool, bool) {
+    let tri_double_sided = (tri.material & TRI_FLAG_DOUBLE_SIDED) != 0;
     let mat_id = (tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
     if mat_id != 0 && (mat_id as usize) < materials.len() {
         let m = materials[mat_id as usize];
         let explicit = (m.flags[0] & MESH_MAT_SAMPLED_EMITTER) != 0;
-        let double_sided = (m.flags[0] & MESH_MAT_DOUBLE_SIDED) != 0;
+        let double_sided = tri_double_sided || (m.flags[0] & MESH_MAT_DOUBLE_SIDED) != 0;
         let mut e = [
             if m.emissive[0].is_finite() { m.emissive[0].max(0.0) } else { 0.0 },
             if m.emissive[1].is_finite() { m.emissive[1].max(0.0) } else { 0.0 },
@@ -2256,7 +2262,7 @@ fn tri_emission_nits(
     } else {
         let (_, emit_s) = unpack_rough_emit(tri.rough_emit);
         if !emit_s.is_finite() || emit_s <= 0.0 {
-            return ([0.0; 3], false, false);
+            return ([0.0; 3], false, tri_double_sided);
         }
         let rgba = unpack_rgba8(tri.rgba);
         let mut lin = [srgb_to_linear(rgba[0]), srgb_to_linear(rgba[1]), srgb_to_linear(rgba[2])];
@@ -2265,7 +2271,7 @@ fn tri_emission_nits(
             lin = [lin[0] * tm[0], lin[1] * tm[1], lin[2] * tm[2]];
         }
         let scale = emit_s * 1.35 * EMISSIVE_STYL_TO_NITS;
-        ([lin[0] * scale, lin[1] * scale, lin[2] * scale], false, false)
+        ([lin[0] * scale, lin[1] * scale, lin[2] * scale], false, tri_double_sided)
     }
 }
 

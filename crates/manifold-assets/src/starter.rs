@@ -77,7 +77,7 @@ use std::sync::Arc;
 /// authored = true
 /// grain = "off"                 # "auto" | "on" | "off"
 /// transmission = 0.0            # 0..1
-/// subsurface = "none"           # "none" | "skin" | "wax" | "marble" (stored, not shaded yet: warns)
+/// subsurface = "none"           # "none" | "skin" | "wax" | "marble" (softer diffuse, physical shading)
 /// normal_convention = "opengl"  # "gl" | "opengl" | "dx" | "directx"
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1654,9 +1654,11 @@ impl AssetRegistry {
         let mut mat_ids = Vec::with_capacity(mesh.materials.len());
         let mut overflow_warnings: Vec<String> = Vec::new();
         for mat in &mesh.materials {
-            if mat.subsurface != crate::mesh_material::SubsurfaceClass::None {
+            let see_through = (mat.transmission.is_finite() && mat.transmission > 0.0)
+                || (mat.translucency.is_finite() && mat.translucency > 0.0);
+            if mat.subsurface != crate::mesh_material::SubsurfaceClass::None && see_through {
                 overflow_warnings.push(format!(
-                    "mesh '{}': material '{}' sets subsurface = {:?}, which is stored but not shaded yet; it is drawn as an ordinary opaque surface",
+                    "mesh '{}': material '{}' sets subsurface = {:?} together with transmission or translucency; the subsurface class is ignored (it applies to opaque materials only)",
                     mesh.id, mat.name, mat.subsurface
                 ));
             }

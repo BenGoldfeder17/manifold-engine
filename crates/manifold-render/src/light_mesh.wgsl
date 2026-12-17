@@ -382,6 +382,8 @@ fn shade_mesh_pbr(
       }
     } else if ((m.flags.x & MESH_MAT_TRANSLUCENT_FOLIAGE) != 0u) {
       ps.flags = ps.flags | ((SURFACE_CLASS_FOLIAGE & PS_CLASS_MASK) << PS_CLASS_SHIFT);
+    } else if (((m.flags.x >> MESH_MAT_SUBSURFACE_SHIFT) & 7u) != 0u) {
+      ps.flags = ps.flags | ((SURFACE_CLASS_SUBSURFACE & PS_CLASS_MASK) << PS_CLASS_SHIFT);
     }
   }
   if (id != 0u && (PHYSICAL || (m.flags.x & MESH_MAT_AUTHORED) != 0u)) {

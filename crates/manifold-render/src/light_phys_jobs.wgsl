@@ -481,6 +481,19 @@ fn pp_translucency(pp: ptr<function, PhysPixel>) -> f32 {
   return f32((mesh_materials.m[mid].flags.y >> MESH_MAT_TRANSLUCENCY_SHIFT) & 0xFFu) / 255.0;
 }
 
+// Subsurface class of the pixel's surface (`SubsurfaceClass`: 1 skin, 2 wax, 3 marble), 0 for
+// every surface without one. Its diffuse response is `subsurface_response`.
+fn pp_subsurface(pp: ptr<function, PhysPixel>) -> u32 {
+  if (pp_surf_class(pp) != SURFACE_CLASS_SUBSURFACE) {
+    return 0u;
+  }
+  let mid = pp_material(pp);
+  if (mid == 0u || mid >= MESH_MATERIAL_COUNT) {
+    return 0u;
+  }
+  return (mesh_materials.m[mid].flags.x >> MESH_MAT_SUBSURFACE_SHIFT) & 7u;
+}
+
 fn phys_sun_term(pp: ptr<function, PhysPixel>, s_dir: vec3<f32>) -> vec3<f32> {
   if (!sun_enabled() || s_dir.z <= 0.01) {
     return vec3<f32>(0.0);
@@ -500,7 +513,7 @@ fn phys_sun_term(pp: ptr<function, PhysPixel>, s_dir: vec3<f32>) -> vec3<f32> {
   let f0 = pp_mat_f0(pp);
   let kd = pp_mat_kd(pp);
   let rough = pp_mat_rough(pp);
-  return e * (base * kd * (ndl / PI) + brdf_spec(n, view_dir, s_dir, f0, rough));
+  return e * (base * kd * (subsurface_response(ndl, pp_subsurface(pp)) / PI) + brdf_spec(n, view_dir, s_dir, f0, rough));
 }
 
 fn phys_miss_pixel(ip: vec2<i32>, hit_surf: u32, hit_t: f32, primary_dir: vec3<f32>) -> LightOut {
@@ -642,25 +655,20 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
 
   let quality = u.mode_flags.x;
   let all_unshadowed = quality == 0u || hit_vm;
+  // A translucent sheet also takes the unshadowed lights on its far side (diffuse only), and a
+  // subsurface material takes them with its softer response.
+  let near_trans = pp_translucency(&pp);
+  let near_sss = pp_subsurface(&pp);
   if ((u.mode_flags.w & 0x00FFFF04u) != 0u) {
     let dyn_acc = phys_dynamic_lights(
-      h.cell, h.pos, s.shade_n, view_dir, h.primary_dir, mat.f0, mat.rough, h.t, all_unshadowed,
+      h.cell, h.pos, s.shade_n, view_dir, h.primary_dir, mat.f0, mat.rough, h.t, all_unshadowed, near_trans, near_sss,
     );
     pp.diff = pp.diff + dyn_acc.diff;
     pp.spec = pp.spec + dyn_acc.spec;
-    // A translucent sheet also takes these lights on its far side (diffuse only).
-    let dyn_trans = pp_translucency(&pp);
-    if (dyn_trans > 0.0) {
-      let dyn_back = phys_dynamic_lights(
-        h.cell, h.pos, -s.shade_n, view_dir, h.primary_dir, mat.f0, mat.rough, h.t, all_unshadowed,
-      );
-      pp.diff = pp.diff + dyn_back.diff * dyn_trans;
-    }
   }
 
   if (all_unshadowed) {
     let c = cells[h.cell];
-    let lum_trans = pp_translucency(&pp);
     for (var k: u32 = 0u; k < u32(LIGHTS_PER_CELL); k = k + 1u) {
       if (!luminaire_usable(c, k)) { continue; }
       let raw = c.light_src[k];
@@ -675,11 +683,11 @@ fn phys_begin_pixel(s: PrimarySurface, h: PrimaryHit, ip: vec2<i32>, pixel_seed:
       let ndl = max(ndl_raw, 0.0);
       if (ndl > 0.0) {
         let e = luminaire_point_irradiance(src, prof_id, q, h.pos);
-        pp.diff = pp.diff + e * (ndl / PI);
+        pp.diff = pp.diff + e * (subsurface_response(ndl, near_sss) / PI);
         pp.spec = pp.spec + e * brdf_spec(s.shade_n, view_dir, l, mat.f0, mat.rough);
-      } else if (lum_trans > 0.0 && ndl_raw < 0.0) {
+      } else if (near_trans > 0.0 && ndl_raw < 0.0) {
         let e = luminaire_point_irradiance(src, prof_id, q, h.pos);
-        pp.diff = pp.diff + e * (lum_trans * -ndl_raw / PI);
+        pp.diff = pp.diff + e * (near_trans * -ndl_raw / PI);
       }
     }
     var sun_c = vec3<f32>(0.0);
@@ -709,7 +717,8 @@ fn end_job(pp: ptr<function, PhysPixel>, outcome: u32) {
       let ndl = select(max(ndl_raw, 0.0), -ndl_raw, through);
       let lflags = pp_light_flags(pp);
       let stoch = (lflags & LLS_FLAG_STOCHASTIC) != 0u;
-      let d_add = w * (ndl / PI);
+      let resp = select(subsurface_response(ndl, pp_subsurface(pp)), vec3<f32>(ndl), through);
+      let d_add = w * (resp / PI);
       (*pp).diff = (*pp).diff + scrub_nonfinite_pos(d_add);
       let rough = pp_mat_rough(pp);
       // The highlight of a sampled emitter comes from this light sample on rough surfaces and
@@ -1475,6 +1484,11 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
   var diff_out = vec3<f32>(0.0);
   if (!is_glass) {
     let primary_sh = probe_atlas_sh(h_cell, h_pos, shade_n, true);
+    // A subsurface material softens the sky and bounce light too: the probes' irradiance through
+    // `subsurface_irradiance`, a cosine-distributed bounce ray by `subsurface_ratio`.
+    let sss = pp_subsurface(pp);
+    let gi_cos = dot(shade_n, decode_oct_normal(unpack2x16snorm((*pp).gi_dir_oct)));
+    let gi_weight = subsurface_ratio(gi_cos, sss);
     var indirect: vec3<f32>;
     if (probes_active) {
       let has_near = quality >= 2u && gi_done && slot_state((*pp).slot_b) == SLOT_HIT;
@@ -1484,15 +1498,24 @@ fn phys_finish_pixel(pp: ptr<function, PhysPixel>) -> LightOut {
       if (primary_sh.w > 0.0) {
         pr_irr = probe_eval_sh_irradiance(primary_sh, shade_n);
         pr_rad = probe_eval_sh_radiance(primary_sh, gi_dir);
+        if (sss != 0u) {
+          pr_irr = subsurface_irradiance(pr_irr, probe_eval_sh_irradiance(primary_sh, -shade_n), sss);
+        }
       } else {
         pr_irr = probe_fill_irradiance(h_cell, h_pos, shade_n);
         pr_rad = pr_irr / PI;
+        if (sss != 0u) {
+          pr_irr = subsurface_irradiance(pr_irr, probe_fill_irradiance(h_cell, h_pos, -shade_n), sss);
+        }
       }
-      indirect = select(pr_irr / PI, max(pr_irr / PI + (gi_sum - pr_rad), vec3<f32>(0.0)), has_near);
+      indirect = select(pr_irr / PI, max(pr_irr / PI + (gi_sum - pr_rad) * gi_weight, vec3<f32>(0.0)), has_near);
     } else if (quality == 3u && gi_done) {
-      indirect = gi_sum;
+      indirect = gi_sum * gi_weight;
     } else {
       indirect = probe_fill_irradiance(h_cell, h_pos, shade_n) / PI;
+      if (sss != 0u) {
+        indirect = subsurface_irradiance(indirect, probe_fill_irradiance(h_cell, h_pos, -shade_n) / PI, sss);
+      }
     }
     indirect = indirect * occlusion;
     // Sky and bounce light on the far side of a translucent sheet come through diffusely.

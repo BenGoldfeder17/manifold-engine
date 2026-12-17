@@ -132,10 +132,9 @@ pub struct MeshMaterial {
     /// through it. Stylised shading ignores it, and it is ignored when `transmission` is above 0.
     #[doc(alias = "cloth")]
     pub translucency: f32,
-    /// Subsurface scattering class. **Stored and uploaded, not shaded yet**: no shader reads it, so
-    /// every class is drawn as an ordinary opaque surface, and the registry warns when a mesh with
-    /// a class other than `None` is added. For light passing through thin sheets use
-    /// [`MeshMaterial::translucency`].
+    /// Subsurface scattering class: a softer, per-channel diffuse falloff in physical shading (see
+    /// [`SubsurfaceClass`]). Ignored when `transmission` or `translucency` is above 0, and by
+    /// stylised shading. For light passing through thin sheets use [`MeshMaterial::translucency`].
     pub subsurface: SubsurfaceClass,
     /// Green-channel convention of this material's normal map.
     pub normal_convention: MeshNormalConvention,
@@ -165,17 +164,111 @@ pub enum MeshNormalConvention {
     DirectX,
 }
 
-/// Subsurface scattering class (`assets.toml` key `subsurface`). Reserved: the class is stored,
-/// round-tripped and packed into the GPU material record, but no shader reads it yet, so `Skin`,
-/// `Wax` and `Marble` are drawn like `None` (`AssetRegistry::add_mesh` warns about them).
+/// Subsurface scattering class (`assets.toml` key `subsurface`): light that enters the surface and
+/// leaves it nearby, which softens the diffuse falloff toward the terminator and, where one colour
+/// scatters further than the others, tints it (the red band of skin).
+///
+/// Physical shading (primary hits, reflections, bounce light and probes, and the CPU reference
+/// integrator) replaces Lambert's cosine with [`SubsurfaceClass::diffuse_response`]: per colour
+/// channel `cos (1 + w) / ((cos + w) N(w))`, where `w` is the channel's wrap
+/// ([`SubsurfaceClass::scatter_wrap`]; smaller = more scattering) and `N(w)` keeps the energy
+/// (under even light from every side the surface reflects exactly its albedo, as Lambert does).
+/// Light is still taken on the lit side only (it does not wrap past the terminator into the
+/// shadow, which a ray-traced shadow would cut off anyway), so the response is 0 at grazing light
+/// and rises faster than the cosine: the lit side is flatter and the terminator softer, with the
+/// channels that scatter more carrying further toward it. Sky and bounce light from the probes are
+/// softened the same way (their directional part is scaled by [`SubsurfaceClass::irradiance_band1`]).
+/// The class applies to materials without `transmission` or `translucency` (those are shaded as
+/// glass or as translucent sheets). Stylised shading ignores it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubsurfaceClass {
+    /// Lambert diffuse (no scattering).
     #[default]
     None,
+    /// Red scatters far, green less, blue least: soft, warm terminators.
     Skin,
+    /// Strong, nearly even scattering: soft and slightly warm.
     Wax,
+    /// Mild, nearly neutral scattering.
     Marble,
+}
+
+/// Per-channel wrap of [`SubsurfaceClass::Skin`] (linear RGB; `SUBSURFACE_WRAP_SKIN` in the shaders).
+pub const SUBSURFACE_WRAP_SKIN: [f32; 3] = [0.35, 1.0, 1.6];
+/// Per-channel wrap of [`SubsurfaceClass::Wax`] (`SUBSURFACE_WRAP_WAX` in the shaders).
+pub const SUBSURFACE_WRAP_WAX: [f32; 3] = [0.2, 0.3, 0.45];
+/// Per-channel wrap of [`SubsurfaceClass::Marble`] (`SUBSURFACE_WRAP_MARBLE` in the shaders).
+pub const SUBSURFACE_WRAP_MARBLE: [f32; 3] = [0.5, 0.55, 0.6];
+
+/// `N(w) = 2 (1 + w) (1 - w ln((1 + w) / w))`: the hemisphere integral of `x (1 + w) / (x + w)`
+/// over `pi`, so dividing by it keeps the energy of the Lambert lobe.
+fn subsurface_norm(w: f64) -> f64 {
+    2.0 * (1.0 + w) * (1.0 - w * ((1.0 + w) / w).ln())
+}
+
+impl SubsurfaceClass {
+    /// The class packed in a [`GpuMeshMaterial`]'s `flags[0]` (bits 8-10, [`MESH_MAT_SUBSURFACE_SHIFT`]);
+    /// an unknown value reads as `None`.
+    pub fn from_gpu_flags(flags0: u32) -> Self {
+        match (flags0 >> MESH_MAT_SUBSURFACE_SHIFT) & 0x7 {
+            1 => Self::Skin,
+            2 => Self::Wax,
+            3 => Self::Marble,
+            _ => Self::None,
+        }
+    }
+
+    /// Per-channel wrap `w` of the class's diffuse response (linear RGB), `None` for Lambert.
+    pub fn scatter_wrap(self) -> Option<[f32; 3]> {
+        match self {
+            Self::None => None,
+            Self::Skin => Some(SUBSURFACE_WRAP_SKIN),
+            Self::Wax => Some(SUBSURFACE_WRAP_WAX),
+            Self::Marble => Some(SUBSURFACE_WRAP_MARBLE),
+        }
+    }
+
+    /// The diffuse response to light arriving at cosine `cos` to the normal, per channel: what
+    /// replaces Lambert's `cos` (so the diffuse radiance is `albedo * E * response / pi` for a
+    /// light of irradiance `E` at normal incidence). `cos` is clamped to `0..=1`; `None` returns
+    /// `cos` itself.
+    pub fn diffuse_response(self, cos: f32) -> [f32; 3] {
+        let x = f64::from(cos.clamp(0.0, 1.0));
+        match self.scatter_wrap() {
+            None => [x as f32; 3],
+            Some(w) => w.map(|w| {
+                let w = f64::from(w);
+                (x * (1.0 + w) / ((x + w) * subsurface_norm(w))) as f32
+            }),
+        }
+    }
+
+    /// [`SubsurfaceClass::diffuse_response`] divided by `cos` (finite at `cos = 0`): the factor a
+    /// cosine-weighted sample of the diffuse lobe is multiplied by.
+    pub fn diffuse_ratio(self, cos: f32) -> [f32; 3] {
+        let x = f64::from(cos.clamp(0.0, 1.0));
+        match self.scatter_wrap() {
+            None => [1.0; 3],
+            Some(w) => w.map(|w| {
+                let w = f64::from(w);
+                ((1.0 + w) / ((x + w) * subsurface_norm(w))) as f32
+            }),
+        }
+    }
+
+    /// Ratio of the response's first spherical-harmonic band to Lambert's (`1` for `None`): an L1
+    /// irradiance field `E(n) = a + b . n` gives the class `a + band1 * b . n`.
+    pub fn irradiance_band1(self) -> [f32; 3] {
+        match self.scatter_wrap() {
+            None => [1.0; 3],
+            Some(w) => w.map(|w| {
+                let w = f64::from(w);
+                let lg = ((1.0 + w) / w).ln();
+                (3.0 * (1.0 + w) * (0.5 - w + w * w * lg) / subsurface_norm(w)) as f32
+            }),
+        }
+    }
 }
 
 impl Default for MeshMaterial {

@@ -110,6 +110,7 @@ pub use mesh_material::{
     MESH_MATERIAL_COUNT, MeshMaterial, NO_MESH_MATERIAL,
 };
 pub use mesh_material::{GrainMode, MeshNormalConvention, SubsurfaceClass};
+pub use mesh_material::{SUBSURFACE_WRAP_MARBLE, SUBSURFACE_WRAP_SKIN, SUBSURFACE_WRAP_WAX};
 pub use mesh_texture::{
     COVERAGE_REFERENCE_CUTOFF, LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MESH_TEX_CLASS_MASK, MESH_TEX_HUGE_BITS,
     MESH_TEX_INDEX_MASK, MESH_TEX_LARGE_BIT, MeshLayerKind, is_large_layer, layer_mip_chain, mip_chain,

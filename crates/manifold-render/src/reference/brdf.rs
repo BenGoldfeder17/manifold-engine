@@ -182,6 +182,21 @@ pub fn eval(m: &BrdfInput, n: [f32; 3], v: [f32; 3], l: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// The diffuse (Lambert) part of [`eval`], which does not depend on the directions: what a
+/// subsurface class reweights by its response (`SubsurfaceClass::diffuse_ratio`).
+pub fn diffuse(m: &BrdfInput) -> [f32; 3] {
+    if m.model == BsdfModel::Lambert {
+        return [m.base[0] * FRAC_1_PI, m.base[1] * FRAC_1_PI, m.base[2] * FRAC_1_PI];
+    }
+    let metallic = m.metallic.clamp(0.0, 1.0);
+    let f_avg = fresnel_avg(f0_of(m.base, metallic));
+    [
+        m.base[0] * (1.0 - metallic) * (1.0 - f_avg[0]) * FRAC_1_PI,
+        m.base[1] * (1.0 - metallic) * (1.0 - f_avg[1]) * FRAC_1_PI,
+        m.base[2] * (1.0 - metallic) * (1.0 - f_avg[2]) * FRAC_1_PI,
+    ]
+}
+
 /// Evaluate the sampling PDF `pdf(l)` (solid-angle measure) of [`sample`] for unit `n`, `v`, `l`.
 pub fn pdf(m: &BrdfInput, n: [f32; 3], v: [f32; 3], l: [f32; 3]) -> f32 {
     let ndv = dot3(n, v);

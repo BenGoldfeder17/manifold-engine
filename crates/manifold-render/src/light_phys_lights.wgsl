@@ -405,6 +405,10 @@ fn phys_dynamic_lights(
   rough: f32,
   t: f32,
   include_shadowed: bool,
+  // Thin-sheet translucency (0..1): a light behind the surface adds this share of its diffuse.
+  trans: f32,
+  // Subsurface class (0 = none): the diffuse response of a light in front (`subsurface_response`).
+  sss: u32,
 ) -> LightAcc {
   var acc = LightAcc(vec3<f32>(0.0), vec3<f32>(0.0));
   let min_d2 = MIN_LIGHT_DIST_M * MIN_LIGHT_DIST_M;
@@ -419,7 +423,7 @@ fn phys_dynamic_lights(
       let intensity = vec3<f32>(1.0, 0.94, 0.82) * (max(u.sun_color.w, 0.0) * FLASH_CD_PER_UNIT);
       let irr = intensity * (cone * win / max(d_m * d_m, min_d2));
       let ndl = max(dot(shade_n, view_dir), 0.0);
-      acc.diff = acc.diff + irr * (ndl / PI);
+      acc.diff = acc.diff + irr * (subsurface_response(ndl, sss) / PI);
       acc.spec = acc.spec + irr * brdf_spec(shade_n, view_dir, view_dir, f0, rough);
     }
   }
@@ -439,8 +443,10 @@ fn phys_dynamic_lights(
     let rad = max(dl.pos_radius.w, 0.1);
     if (dist >= rad || dist < 1.0e-4) { continue; }
     let ldir = lv / dist;
-    let ndl = max(dot(shade_n, ldir), 0.0);
-    if (ndl <= 0.0) { continue; }
+    let ndl_raw = dot(shade_n, ldir);
+    let ndl = max(ndl_raw, 0.0);
+    let through = ndl_raw < 0.0 && trans > 0.0;
+    if (ndl <= 0.0 && !through) { continue; }
     let shape = dl.cell_flags.y & LIGHT_FLAG_SHAPE_MASK;
     let has_emit_cos = shape == LIGHT_SHAPE_RECT || shape == LIGHT_SHAPE_DISC;
     let n_len2 = dot(dl.spot_dir_cos.xyz, dl.spot_dir_cos.xyz);
@@ -458,7 +464,11 @@ fn phys_dynamic_lights(
       point_window(dist, rad),
     );
     if (irr.x <= 0.0 && irr.y <= 0.0 && irr.z <= 0.0) { continue; }
-    acc.diff = acc.diff + irr * (ndl / PI);
+    if (through) {
+      acc.diff = acc.diff + irr * (trans * -ndl_raw / PI);
+      continue;
+    }
+    acc.diff = acc.diff + irr * (subsurface_response(ndl, sss) / PI);
     acc.spec = acc.spec + irr * brdf_spec(shade_n, view_dir, ldir, f0, rough);
   }
   return acc;

@@ -150,7 +150,8 @@ const SURFACE_CLASS_THIN_GLASS: u32 = 1u;
 const SURFACE_CLASS_SOLID_GLASS: u32 = 2u;
 const SURFACE_CLASS_WATER: u32 = 3u;
 const SURFACE_CLASS_FOLIAGE: u32 = 4u;
-// Reserved, never assigned: subsurface classes are stored on materials but not shaded yet.
+// A mesh material with a subsurface class (skin, wax, marble) and no transmission or
+// translucency: its diffuse response is `subsurface_response` (physical shading).
 const SURFACE_CLASS_SUBSURFACE: u32 = 5u;
 
 // Return codes for `phys_resolve_step` (shared by `light.wgsl` and `light_styl.wgsl` / `light_phys_jobs.wgsl`).

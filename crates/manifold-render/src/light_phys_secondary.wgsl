@@ -115,6 +115,7 @@ struct SecondarySurface {
   emission: vec3<f32>,
   metallic: f32,
   translucency: f32, // thin-sheet diffuse transmission factor (0 = opaque)
+  subsurface: u32,    // subsurface class (0 = none; `subsurface_response`)
 }
 
 // Thin-sheet diffuse transmission factor (`MeshMaterial::translucency`, 0..1) of mesh triangle
@@ -210,6 +211,7 @@ fn secondary_mesh_surface(hit: PendingHit) -> SecondarySurface {
   let mat_id = (tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
   var emission: vec3<f32>;
   var translucency = 0.0;
+  var subsurface = 0u;
   if (mat_id != 0u && mat_id < MESH_MATERIAL_COUNT) {
     // A table material replaces the triangle's roughness, metallic and emission, as on primary
     // hits (`shade_mesh_pbr`); its maps are not sampled here.
@@ -219,12 +221,14 @@ fn secondary_mesh_surface(hit: PendingHit) -> SecondarySurface {
     emission = max(m.emissive.rgb, vec3<f32>(0.0)) * STYL_TO_NITS;
     if ((m.flags.x & MESH_MAT_TRANSLUCENT_FOLIAGE) != 0u) {
       translucency = f32((m.flags.y >> MESH_MAT_TRANSLUCENCY_SHIFT) & 0xFFu) / 255.0;
+    } else if ((m.flags.x & MESH_MAT_TRANSMISSIVE) == 0u) {
+      subsurface = (m.flags.x >> MESH_MAT_SUBSURFACE_SHIFT) & 7u;
     }
   } else {
     let emit_s = (f32((tri.rough_emit >> 16u) & 0xFFFFu) / 65535.0) * 4.0;
     emission = base * (emit_s * 1.35 * STYL_TO_NITS);
   }
-  return SecondarySurface(base, rough, emission, metallic, translucency);
+  return SecondarySurface(base, rough, emission, metallic, translucency, subsurface);
 }
 
 struct GlassShadowStep {
@@ -360,11 +364,11 @@ fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exc
   if (hit.surf == SURF_MESH) {
     surf = secondary_mesh_surface(hit);
   } else if (hit.surf == SURF_SPRITE) {
-    surf = SecondarySurface(vec3<f32>(SECONDARY_SPRITE_ALBEDO), 0.9, vec3<f32>(0.0), 0.0, 0.0);
+    surf = SecondarySurface(vec3<f32>(SECONDARY_SPRITE_ALBEDO), 0.9, vec3<f32>(0.0), 0.0, 0.0, 0u);
   } else {
     let sample_level = select(cone, -1.0, (hit.mirrored & PENDING_FLAG_DIFFUSE_GI) != 0u);
     let ss = cell_surface_sample(hit.cell, hit.surf, hit.pos, hit.n, hit.index, sample_level);
-    surf = SecondarySurface(ss.albedo, ss.rough, ss.emission, ss.metallic, 0.0);
+    surf = SecondarySurface(ss.albedo, ss.rough, ss.emission, ss.metallic, 0.0, 0u);
   }
 
   let n_f = select(hit.n, -hit.n, dot(hit.n, hit.dir) > 0.0);
@@ -372,6 +376,10 @@ fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exc
   let rho = surf.base * diffuse_factor(f0, surf.metallic) + f0 * surf.metallic;
 
   var irr = secondary_probe_irradiance(hit.cell, hit.pos, n_f);
+  // A subsurface material softens every light it takes (`subsurface_response`), the probes' too.
+  if (surf.subsurface != 0u) {
+    irr = subsurface_irradiance(irr, secondary_probe_irradiance_back(hit.cell, hit.pos, n_f), surf.subsurface);
+  }
   // Light arriving on the far side of a translucent sheet (cloth, canvas, leaves): bounce and sky
   // light from the probes there, and the sun when it is behind the sheet (`sun_vis` was then
   // traced from the far side). It leaves this side diffusely, scaled by the sheet's factor.
@@ -382,7 +390,7 @@ fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exc
   if (sun_enabled() && hit.sun_vis > 0.0) {
     let s_dir = dir_root_to_chart(sun_root(), chart.y, chart.x != 0u);
     let ndl_sun = dot(n_f, s_dir);
-    irr = irr + sun_irradiance_rgb(env.sun_radiance) * (max(ndl_sun, 0.0) * hit.sun_vis);
+    irr = irr + sun_irradiance_rgb(env.sun_radiance) * (subsurface_response(ndl_sun, surf.subsurface) * hit.sun_vis);
     if (surf.translucency > 0.0) {
       irr_back = irr_back + sun_irradiance_rgb(env.sun_radiance) * (max(-ndl_sun, 0.0) * hit.sun_vis);
     }
@@ -392,7 +400,7 @@ fn shade_secondary(hit: PendingHit, light: LocalLightSample, light_vis: f32, exc
     let l_len2 = dot(lv, lv);
     if (l_len2 > 1.0e-10) {
       let l_dir = lv * inverseSqrt(l_len2);
-      irr = irr + light.weight * (max(dot(n_f, l_dir), 0.0) * light_vis);
+      irr = irr + light.weight * (subsurface_response(dot(n_f, l_dir), surf.subsurface) * light_vis);
     }
   }
 
