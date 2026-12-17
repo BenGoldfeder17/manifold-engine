@@ -624,7 +624,7 @@ mod tests {
 
     #[test]
     fn every_resampling_read_matches_the_decoded_clip() {
-        // The resampler reads up to 32 frames around a position (Hermite at a step of 1 or less,
+        // The resampler reads up to 48 frames around a position (Hermite at a step of 1 or less,
         // a crossfade just above 1, the windowed sinc above that). Through the block cache it
         // gives the decoded clip's result bit for bit, also across block boundaries, at the
         // ends of a one-shot and across the seam of a loop.

@@ -1,4 +1,4 @@
-﻿//! The clip counts the docs and doc comments quote (#171): the built-in catalog has 65 entries,
+//! The clip counts the docs and doc comments quote (#171): the built-in catalog has 65 entries,
 //! 49 SFX / ambience clips and 16 music tracks. A change to the catalog fails here, so the
 //! numbers in `docs/AUDIO.md`, `README.md`, `AGENTS.md` and the doc comments get updated with it,
 //! and the sizes those texts quote are checked against it. The Rust snippets of
