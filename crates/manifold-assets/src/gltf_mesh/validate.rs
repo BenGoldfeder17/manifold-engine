@@ -135,14 +135,18 @@ impl MeshAsset {
             }
         }
         match &self.skin {
-            Some(skin) => self.check_skin(skin),
+            Some(skin) => self.check_skin(skin, false),
             None => Ok(()),
         }
     }
 
-    /// What [`MeshAsset::with_skin`] requires of `skin` for this mesh's parts and nodes.
-    pub(super) fn check_skin(&self, skin: &MeshSkin) -> Result<(), String> {
-        if skin.parts.len() != self.parts.len() {
+    /// What [`MeshAsset::with_skin`] requires of `skin` for this mesh's parts and nodes. With
+    /// `exact` set, `skin.parts` must have one entry per part (what `with_skin` and the builder
+    /// demand). Without it a shorter list passes, as the posing code has always allowed: a part
+    /// without an entry is posed by its node like a rigid part, so a game that pushes a rigid
+    /// part onto a skinned mesh after `with_skin` keeps working. A longer list is refused.
+    pub(super) fn check_skin(&self, skin: &MeshSkin, exact: bool) -> Result<(), String> {
+        if skin.parts.len() > self.parts.len() || (exact && skin.parts.len() != self.parts.len()) {
             return Err(format!(
                 "mesh '{}': skin.parts has {} entries but mesh has {} parts",
                 self.id,

@@ -358,7 +358,7 @@ impl MeshBuilder {
         mesh.materials = self.materials;
         mesh.sizing_bounds = self.bounds;
         if let Some(skin) = self.skin {
-            mesh.check_skin(&skin)?;
+            mesh.check_skin(&skin, true)?;
             mesh.skin = Some(skin);
         }
         mesh.validate_source()?;

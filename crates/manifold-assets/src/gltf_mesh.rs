@@ -905,13 +905,16 @@ impl MeshAsset {
     }
 
     pub(crate) fn with_skin_without_bvh(mut self, skin: MeshSkin) -> Result<Self, String> {
-        self.check_skin(&skin)?;
+        self.check_skin(&skin, true)?;
         // A skin without a skinned part moves no vertex, so the bounds are unchanged.
         let moves_vertices = skin.parts.iter().any(Option::is_some) || self.is_skinned();
+        // A mesh whose clips were changed by hand is stale already: do not mark it current when
+        // nothing is measured here.
+        let was_current = !self.needs_refresh();
         self.skin = Some(skin);
         if moves_vertices {
             self.compute_normalization();
-        } else {
+        } else if was_current {
             self.sized_stamp = self.sizing_stamp();
         }
         Ok(self)
@@ -922,7 +925,7 @@ impl MeshAsset {
     /// `finish_full_without_bvh` followed by `with_skin_without_bvh`, which measures twice.
     pub(crate) fn sized_with_skin_without_bvh(mut self, skin: Option<MeshSkin>) -> Result<Self, String> {
         if let Some(skin) = skin {
-            self.check_skin(&skin)?;
+            self.check_skin(&skin, true)?;
             self.skin = Some(skin);
         }
         self.compute_normalization();
