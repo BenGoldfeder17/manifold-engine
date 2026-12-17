@@ -90,10 +90,12 @@ fn probe_job_cap(job: u32) -> u32 {
 }
 
 // True when a probe ray hit the back of a closed mesh surface (inside-geometry signal).
-// Alpha-cut triangles and double-sided materials are never back faces.
+// Alpha-cut triangles, two-sided sheets (`TRI_FLAG_DOUBLE_SIDED`, set from the part or its
+// material) and double-sided materials are never back faces.
 fn probe_mesh_back_face(inst_idx: u32, tri_idx: u32, d: vec3<f32>) -> bool {
   let tri = mesh_tris[tri_idx];
   if (mesh_tri_cutoff(tri) > 0.0) { return false; }
+  if ((tri.material & TRI_FLAG_DOUBLE_SIDED) != 0u) { return false; }
   let mid = (tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
   if (mid != 0u && mid < MESH_MATERIAL_COUNT && (mesh_materials.m[mid].flags.x & MESH_MAT_DOUBLE_SIDED) != 0u) { return false; }
   let nf = oct_decode_snorm16(tri.normals.x) + oct_decode_snorm16(tri.normals.y) + oct_decode_snorm16(tri.normals.z);

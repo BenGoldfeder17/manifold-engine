@@ -38,10 +38,13 @@ pub fn omm_state(tri: &GpuMeshTri, u: f32, v: f32) -> u32 {
     (tri.uv2[2].to_bits() >> (2 * k)) & 3
 }
 
-/// Set every micro-map word in `tris` to 0 (`OMM_UNKNOWN` everywhere).
+/// Set every micro-map word in `tris` to 0 (`OMM_UNKNOWN` everywhere). Triangles that carry vertex
+/// colours in that word ([`crate::TRI_FLAG_VERTEX_COLOR`]) are left alone.
 pub fn clear_micromaps(tris: &mut [GpuMeshTri]) {
     for tri in tris {
-        tri.uv2[2] = 0.0;
+        if !tri.has_vertex_colors() {
+            tri.uv2[2] = 0.0;
+        }
     }
 }
 
@@ -74,6 +77,10 @@ pub fn fill_micromaps_up_to(tris: &mut [GpuMeshTri], mesh: &MeshAsset, max_level
     let mut word_memo: HashMap<(u32, [u32; 6], u8, u8), u32> = HashMap::new();
 
     for tri in tris.iter_mut() {
+        if tri.has_vertex_colors() {
+            // The word holds vertex colours; such a triangle is never a textured cut-out.
+            continue;
+        }
         let cutoff = ((tri.material >> 8) & 0xFF) as u8;
         if cutoff == 0 || tri.tex_layer == NO_MESH_TEX {
             tri.uv2[2] = 0.0;

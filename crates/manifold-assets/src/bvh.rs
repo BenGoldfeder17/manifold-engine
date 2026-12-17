@@ -123,8 +123,17 @@ pub const TRI_MATERIAL_SHIFT: u32 = 16;
 pub const TRI_MATERIAL_MASK: u32 = 0xFFF;
 /// Triangle belongs to a transmissive material (`GpuMeshTri::material` bit 28).
 pub const TRI_FLAG_TRANSMISSIVE: u32 = 1 << 28;
-/// Triangle uses hashed alpha cutout (`GpuMeshTri::material` bit 29; bits 30-31 reserved).
+/// Triangle uses hashed alpha cutout (`GpuMeshTri::material` bit 29).
 pub const TRI_FLAG_HASHED_ALPHA: u32 = 1 << 29;
+/// Triangle is a two-sided sheet (`GpuMeshTri::material` bit 30): its back is a real surface, not
+/// the inside of a solid. Set from [`crate::PartSurface::double_sided`] or the part's
+/// [`crate::MeshMaterial::double_sided`]. Every mesh triangle is drawn from both sides anyway (the
+/// shading normal is turned toward the ray); the bit tells light probes that a ray reaching the
+/// back has not entered geometry.
+pub const TRI_FLAG_DOUBLE_SIDED: u32 = 1 << 30;
+/// Triangle carries per-vertex colours in `GpuMeshTri::uv2[2..4]` (`GpuMeshTri::material` bit 31;
+/// see [`crate::vertex_color`]).
+pub const TRI_FLAG_VERTEX_COLOR: u32 = 1 << 31;
 /// How far (cells, along the primary ray from the eye) a view-model instance is drawn
 /// (`VIEW_MODEL_REACH` in `march.wgsl`). Its hits within this distance win over any wall.
 pub const VIEW_MODEL_REACH: f32 = 1.5;
@@ -213,7 +222,9 @@ pub struct GpuMeshTri {
     /// shader wraps per sample).
     pub uv01: [f32; 4],
     /// Texture coordinates of vertex 2 in `[0..2]`; `[2]` = packed opacity micro-map (`u32` bits);
-    /// `[3]` = packed vertex tangents (`u32` bits, see [`crate::tangents`]).
+    /// `[3]` = packed vertex tangents (`u32` bits, see [`crate::tangents`]). With
+    /// [`TRI_FLAG_VERTEX_COLOR`] set in `material`, `[2]` and `[3]` hold the three vertex colours
+    /// instead (see [`crate::vertex_color`]).
     pub uv2: [f32; 4],
 }
 
@@ -1824,7 +1835,10 @@ pub fn tri_alpha_at_level(
 /// non-cutout, or `level > OMM_MAX_LEVEL`.
 #[inline]
 pub fn omm_cut_out(tri: &GpuMeshTri, u: f32, v: f32, level: u32) -> Option<bool> {
-    if level > crate::opacity_micromap::OMM_MAX_LEVEL || ((tri.material >> 8) & 0xFF) == 0 {
+    if level > crate::opacity_micromap::OMM_MAX_LEVEL
+        || ((tri.material >> 8) & 0xFF) == 0
+        || (tri.material & TRI_FLAG_VERTEX_COLOR) != 0
+    {
         return None;
     }
     match crate::opacity_micromap::omm_state(tri, u, v) {

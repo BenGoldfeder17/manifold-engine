@@ -14,8 +14,9 @@
 //! - one material per distinct (roughness, metallic, emission, texture, mesh material) with
 //!   `KHR_materials_emissive_strength` when the emission exceeds 1, plus any imported normal,
 //!   ORM (`occlusionTexture` + `metallicRoughnessTexture`), emissive map and `doubleSided` flag;
-//! - per-triangle colour (`COLOR_0`), the vertex normals, triangle texture coordinates and any
-//!   kept vertex tangents (`TANGENT`);
+//! - per-triangle colour (`COLOR_0`; per-vertex colour for a part with
+//!   [`crate::PartSurface::vertex_colors`]), the vertex normals, triangle texture coordinates and
+//!   any kept vertex tangents (`TANGENT`);
 //! - the mesh's texture layers as embedded PNG images;
 //! - skins of skinned parts (`JOINTS_0`, `WEIGHTS_0`, inverse bind matrices);
 //! - every animation clip, by name, with its interpolation mode.
@@ -124,6 +125,8 @@ struct MatKey {
     tex_layer: u32,
     alpha_cutoff_bits: u32,
     material: u16,
+    /// [`crate::PartSurface::double_sided`] of the part (a two-sided sheet without a material).
+    double_sided: bool,
 }
 
 fn mat_key(part: &MeshPart, st: &StaticTri) -> MatKey {
@@ -133,6 +136,7 @@ fn mat_key(part: &MeshPart, st: &StaticTri) -> MatKey {
         tex_layer: st.tex_layer,
         alpha_cutoff_bits: st.alpha_cutoff.to_bits(),
         material: part.surface.material,
+        double_sided: part.surface.double_sided,
     }
 }
 
@@ -339,9 +343,9 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
             if let Some(tex) = tex_for_layer(mesh_mat.emissive_layer) {
                 m["emissiveTexture"] = json!({ "index": tex });
             }
-            if mesh_mat.double_sided {
-                m["doubleSided"] = json!(true);
-            }
+        }
+        if key.double_sided || mm.is_some_and(|mesh_mat| mesh_mat.double_sided) {
+            m["doubleSided"] = json!(true);
         }
         mat_keys.push(key);
         b_mats.push(m);
@@ -390,7 +394,13 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
                     let n = if n[0] * n[0] + n[1] * n[1] + n[2] * n[2] > 1.0e-12 { normalize3(n) } else { geo };
                     nrm.extend_from_slice(&n);
                     uvs.extend_from_slice(&v.uv);
-                    col.extend_from_slice(&rgba);
+                    if part.surface.vertex_colors {
+                        // Per-vertex colours are sRGB-encoded too; the alpha stays the triangle's.
+                        let lin = |x: f32| srgb_to_linear(if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 });
+                        col.extend_from_slice(&[lin(v.color[0]), lin(v.color[1]), lin(v.color[2]), c[3]]);
+                    } else {
+                        col.extend_from_slice(&rgba);
+                    }
                 }
                 if has_tangents {
                     for idx in st.indices {

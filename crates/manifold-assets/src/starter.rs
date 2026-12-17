@@ -77,7 +77,7 @@ use std::sync::Arc;
 /// authored = true
 /// grain = "off"                 # "auto" | "on" | "off"
 /// transmission = 0.0            # 0..1
-/// subsurface = "none"           # "none" | "skin" | "wax" | "marble"
+/// subsurface = "none"           # "none" | "skin" | "wax" | "marble" (stored, not shaded yet: warns)
 /// normal_convention = "opengl"  # "gl" | "opengl" | "dx" | "directx"
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1654,6 +1654,12 @@ impl AssetRegistry {
         let mut mat_ids = Vec::with_capacity(mesh.materials.len());
         let mut overflow_warnings: Vec<String> = Vec::new();
         for mat in &mesh.materials {
+            if mat.subsurface != crate::mesh_material::SubsurfaceClass::None {
+                overflow_warnings.push(format!(
+                    "mesh '{}': material '{}' sets subsurface = {:?}, which is stored but not shaded yet; it is drawn as an ordinary opaque surface",
+                    mesh.id, mat.name, mat.subsurface
+                ));
+            }
             if mat.needs_table_entry() {
                 if self.mesh_materials.len() < crate::MESH_MATERIAL_COUNT {
                     let id = self.mesh_materials.len() as u16;

@@ -184,7 +184,7 @@ fn secondary_mesh_surface(hit: PendingHit) -> SecondarySurface {
     dot(inst.c2l_row2.xyz, hit.pos) + inst.c2l_row2.w,
   );
   let bary = mesh_tri_bary(tri, p_local);
-  var col = unpack_rgba8_wgsl(tri.rgba).rgb;
+  var col = mesh_tri_color(tri, bary.x, bary.y);
   if (tri.tex_layer != NO_MESH_TEX) {
     let uv = mesh_tri_uv(tri, bary.x, bary.y);
     col = col * secondary_mesh_texel(inst, tri, uv, pending_cone(hit)).rgb;

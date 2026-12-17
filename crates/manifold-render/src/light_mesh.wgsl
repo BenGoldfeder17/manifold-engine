@@ -235,8 +235,8 @@ fn shade_mesh_pbr(
       + log2(max(u.res_info.y, 1.0) / max(u.res_info.w, 1.0));
   }
 
-  // 2. Base colour (sRGB-encoded; decoded once in resolve).
-  var col = unpack_rgba8_wgsl(tri.rgba).rgb;
+  // 2. Base colour (sRGB-encoded; decoded once in resolve), per vertex where the triangle has it.
+  var col = mesh_tri_color(tri, bary.x, bary.y);
   let has_base = mesh_word_present(tri.tex_layer);
   if (has_base) {
     if (PHYSICAL) {
@@ -387,9 +387,6 @@ fn shade_mesh_pbr(
   if (id != 0u && (PHYSICAL || (m.flags.x & MESH_MAT_AUTHORED) != 0u)) {
     ps.flags = ps.flags | PS_FLAG_AUTHORED;
   }
-  if (id != 0u && (m.flags.x & MESH_MAT_DOUBLE_SIDED) != 0u) {
-    ps.flags = ps.flags | PS_FLAG_TWO_SIDED;
-  }
   if ((inst.inst_info.z & INST_FLAG_VIEWMODEL) != 0u) {
     ps.flags = ps.flags | PS_FLAG_VIEW_MODEL;
   }
@@ -417,7 +414,7 @@ fn shade_mesh_primary(h: PrimaryHit) -> PrimarySurface {
     return shade_mesh_pbr(h, inst, tri, bary, id, m);
   }
   // Base colour and texture are both sRGB-encoded albedo (decoded once, in the resolve pass).
-  var col = unpack_rgba8_wgsl(tri.rgba).rgb;
+  var col = mesh_tri_color(tri, bary.x, bary.y);
   if (mesh_word_present(tri.tex_layer)) {
     let d_hit = dir_in_hit_chart(h.primary_dir, h.rot_code, h.view_flip);
     let cos_view = abs(dot(h.geom_n, normalize(d_hit)));

@@ -46,9 +46,13 @@ const INST_CUTOUT_LEVEL_MASK: u32 = 15u;
 // `manifold_assets::TRI_MATERIAL_SHIFT` / `_MASK`: 12-bit mesh material index in tri.material (bits 16..27).
 const TRI_MATERIAL_SHIFT: u32 = 16u;
 const TRI_MATERIAL_MASK: u32 = 4095u;
-// `manifold_assets::TRI_FLAG_TRANSMISSIVE` / `TRI_FLAG_HASHED_ALPHA` (bits 28..29; 30..31 reserved).
+// `manifold_assets::TRI_FLAG_TRANSMISSIVE` / `TRI_FLAG_HASHED_ALPHA` (bits 28..29).
 const TRI_FLAG_TRANSMISSIVE: u32 = 268435456u;
 const TRI_FLAG_HASHED_ALPHA: u32 = 536870912u;
+// `manifold_assets::TRI_FLAG_DOUBLE_SIDED` (bit 30): a two-sided sheet, its back is a real surface.
+const TRI_FLAG_DOUBLE_SIDED: u32 = 1073741824u;
+// `manifold_assets::TRI_FLAG_VERTEX_COLOR` (bit 31): `omm` and `tangents` hold 3 x RGB777 vertex colours.
+const TRI_FLAG_VERTEX_COLOR: u32 = 2147483648u;
 // `manifold_assets::VIEW_MODEL_REACH`: view-model hits this close to the eye win over walls.
 const VIEW_MODEL_REACH: f32 = 1.5;
 // `mode_flags.w` bit: the frame has view-model instances.
@@ -78,8 +82,8 @@ struct GpuMeshTri {
   material: u32,      // bits 0..7 metallic, bits 8..15 alpha-cutout threshold (0 = opaque)
   uv01: vec4<f32>,    // unwrapped (u0, v0, u1, v1)
   uv2_xy: vec2<f32>,  // unwrapped (u2, v2)
-  omm: u32,           // opacity micro-map u32
-  tangents: u32,      // packed vertex tangents u32
+  omm: u32,           // opacity micro-map u32 (vertex colours with TRI_FLAG_VERTEX_COLOR)
+  tangents: u32,      // packed vertex tangents u32 (vertex colours with TRI_FLAG_VERTEX_COLOR)
 }
 
 struct GpuMeshInst {
@@ -486,6 +490,24 @@ fn mesh_tri_bary(tri: GpuMeshTri, p: vec3<f32>) -> vec2<f32> {
   let den = max(d00 * d11 - d01 * d01, 1.0e-20);
   let uv = vec2<f32>(d11 * d20 - d01 * d21, d00 * d21 - d01 * d20) / den;
   return clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
+}
+
+// One packed RGB777 vertex colour (`manifold_assets::vertex_color`).
+fn unpack_rgb777(p: u32) -> vec3<f32> {
+  return vec3<f32>(f32(p & 127u), f32((p >> 7u) & 127u), f32((p >> 14u) & 127u)) / 127.0;
+}
+
+// sRGB-encoded base colour of a mesh triangle at barycentrics (u, v): its three vertex colours
+// interpolated when it carries them, its flat `rgba` colour otherwise. CPU twin:
+// `manifold_assets::GpuMeshTri::color_at`.
+fn mesh_tri_color(tri: GpuMeshTri, u: f32, v: f32) -> vec3<f32> {
+  if ((tri.material & TRI_FLAG_VERTEX_COLOR) == 0u) {
+    return unpack_rgba8_wgsl(tri.rgba).rgb;
+  }
+  let c0 = unpack_rgb777(tri.omm & 0x1FFFFFu);
+  let c1 = unpack_rgb777((tri.omm >> 21u) | ((tri.tangents & 0x3FFu) << 11u));
+  let c2 = unpack_rgb777((tri.tangents >> 10u) & 0x1FFFFFu);
+  return c0 * (1.0 - u - v) + c1 * u + c2 * v;
 }
 
 fn unpack_rgba8_wgsl(p: u32) -> vec4<f32> {

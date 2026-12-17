@@ -2101,18 +2101,22 @@ fn finish_materials(cx: &mut ImportCx<'_>, materials: &ImportedMaterials, asset:
             continue;
         }
         let node_name = asset.nodes.get(part.node_idx).map(|n| n.name.as_str()).unwrap_or("?");
+        // A part that cannot be baked keeps its colours per vertex on the GPU where its triangles
+        // have room for them, and only otherwise falls back to one colour per triangle.
+        let mut not_baked = |part: &mut MeshPart, reason: String| {
+            let head = format!("mesh '{asset_id}' part {part_idx} (node '{node_name}')");
+            if use_gpu_vertex_colours(part) {
+                cx.report.kept.push(format!("{head}: vertex colours drawn per vertex, not baked ({reason})"));
+            } else {
+                cx.report.dropped.push(format!("{head}: vertex colours averaged per triangle ({reason})"));
+            }
+        };
         if part.surface.uvs_missing {
-            cx.report.dropped.push(format!(
-                "mesh '{asset_id}' part {part_idx} (node '{node_name}'): vertex colours averaged per triangle ({})",
-                BakeRefusal::NoUvs.reason()
-            ));
+            not_baked(part, BakeRefusal::NoUvs.reason().to_string());
             continue;
         }
         if baked_layers >= cx.limits.max_images {
-            cx.report.dropped.push(format!(
-                "mesh '{asset_id}' part {part_idx} (node '{node_name}'): vertex colours averaged per triangle (the model already has {} baked layers)",
-                cx.limits.max_images
-            ));
+            not_baked(part, format!("the model already has {} baked layers", cx.limits.max_images));
             continue;
         }
 
@@ -2170,17 +2174,30 @@ fn finish_materials(cx: &mut ImportCx<'_>, materials: &ImportedMaterials, asset:
                     "mesh '{asset_id}' part {part_idx} (node '{node_name}'): vertex colours baked into a {side}x{side} layer"
                 ));
             }
-            Err(refusal) => {
-                cx.report.dropped.push(format!(
-                    "mesh '{asset_id}' part {part_idx} (node '{node_name}'): vertex colours averaged per triangle ({})",
-                    refusal.reason()
-                ));
-            }
+            Err(refusal) => not_baked(part, refusal.reason().to_string()),
         }
     }
 
     let _ = any_baked;
     Ok(())
+}
+
+/// Switch an imported part to per-vertex colours on the GPU ([`PartSurface::vertex_colors`]):
+/// its vertex colours, linear as glTF stores them, become sRGB-encoded like `StaticTri::rgba`.
+/// Returns `false` and changes nothing when the part's triangles have no room for them (vertex
+/// tangents, or a textured cut-out; see [`crate::vertex_color`]).
+fn use_gpu_vertex_colours(part: &mut MeshPart) -> bool {
+    let has_tangents = !part.surface.tangents.is_empty();
+    if has_tangents || part.tris.iter().any(|t| t.alpha_cutoff > 0.0 && t.tex_layer != NO_MESH_TEX) {
+        return false;
+    }
+    for v in &mut part.vertices {
+        for c in v.color.iter_mut().take(3) {
+            *c = linear_to_srgb(if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
+        }
+    }
+    part.surface.vertex_colors = true;
+    true
 }
 
 /// Attaches the skins and per-part skin data to the finished mesh, copying any skin notes into
@@ -2426,7 +2443,13 @@ fn compact_part_subset(
         node_idx: part.node_idx,
         vertices,
         tris,
-        surface: PartSurface { material: part.surface.material, tangents, uvs_missing: part.surface.uvs_missing },
+        surface: PartSurface {
+            material: part.surface.material,
+            tangents,
+            uvs_missing: part.surface.uvs_missing,
+            double_sided: part.surface.double_sided,
+            vertex_colors: part.surface.vertex_colors,
+        },
     };
     let out_skin = part_skin.map(|ps| PartSkin { skin: ps.skin, joints: skin_joints, weights: skin_weights });
     (out_part, out_skin)
