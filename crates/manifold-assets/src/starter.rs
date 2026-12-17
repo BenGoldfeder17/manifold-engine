@@ -374,7 +374,10 @@ pub const DEFAULT_TEXTURE_BUDGET: u64 = 2 << 30;
 pub const MAX_CLASS_ARRAY_BYTES: u64 = 3 << 29;
 
 /// Which way the green channel of a tangent-space normal map points (side-car key
-/// `normal_convention`). The engine's own generated maps are DirectX.
+/// `normal_convention`). The built-in materials' baked maps and `manifold make material` /
+/// `manifold asset import` outputs are DirectX, which is the default; the realism kit's surfaces,
+/// glTF and Blender maps are OpenGL (see [`MaterialOverride::gl_upright`]). A map read with the
+/// wrong convention shades as if lit from the opposite side along the image's vertical axis.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NormalConvention {
     /// Green points up the image (`+Y`; glTF, Blender, Unity, most libraries' "GL" maps).
@@ -574,8 +577,14 @@ impl Default for CustomSlotMeta {
 pub type CustomPbrLayerSlices<'a> = (&'a [u8], &'a [u8], &'a [u8], u32);
 
 /// An image-based material for [`AssetRegistry::set_material_override`]. Build it with
-/// [`MaterialOverride::new`] and set fields; it is `#[non_exhaustive]` so later fields (more maps)
-/// do not break games.
+/// [`MaterialOverride::new`] (the engine's own conventions: DirectX normals, legacy image layout)
+/// or [`MaterialOverride::gl_upright`] (OpenGL normals, upright images: glTF, Blender and the
+/// realism kit) and set fields or chain the `with_*` setters; it is `#[non_exhaustive]` so later
+/// fields (more maps) do not break games.
+///
+/// Overrides share the registry's texture pools with mesh textures: three layers of the `256`,
+/// `1024` or `2048` class per override, within that class's capacity and
+/// [`AssetRegistry::texture_budget`]; see [`crate::texture_pools`].
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct MaterialOverride {
@@ -619,6 +628,59 @@ impl MaterialOverride {
             world_uv: false,
             macro_strength: 0.0,
         }
+    }
+
+    /// Like [`MaterialOverride::new`] for maps authored the way glTF, Blender and the realism kit
+    /// (`KitSurfaceEntry`) write them: [`NormalConvention::OpenGl`] and `image_upright = true`
+    /// (rows top-down, columns left to right as seen from the surface's front).
+    pub fn gl_upright(albedo: AtlasImage) -> Self {
+        Self { normal_convention: NormalConvention::OpenGl, image_upright: true, ..Self::new(albedo) }
+    }
+
+    /// Set the tangent-space normal map (read with `normal_convention`).
+    pub fn with_normal(mut self, normal: AtlasImage) -> Self {
+        self.normal = Some(normal);
+        self
+    }
+
+    /// Set the occlusion / roughness / metallic map (alpha masks the emission).
+    pub fn with_orm(mut self, orm: AtlasImage) -> Self {
+        self.orm = Some(orm);
+        self
+    }
+
+    /// Set the linear emissive colour and its strength.
+    pub fn with_emissive(mut self, emissive: [f32; 3], strength: f32) -> Self {
+        self.emissive = emissive;
+        self.emissive_strength = strength;
+        self
+    }
+
+    /// Set the image size in cells for a cell-local slot (`(0, 1]`).
+    pub fn with_scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    /// Sample floors, ceilings and walls in continuous patch texture space, one image every
+    /// `scale` cells (`(0, 64]`).
+    pub fn with_world_uv(mut self, scale: f32) -> Self {
+        self.world_uv = true;
+        self.scale = scale;
+        self
+    }
+
+    /// Set the slow albedo / roughness variation (`0..=1`, world-UV slots only).
+    pub fn with_macro_strength(mut self, macro_strength: f32) -> Self {
+        self.macro_strength = macro_strength;
+        self
+    }
+
+    /// Set the normal map convention and the image layout explicitly.
+    pub fn with_conventions(mut self, normal_convention: NormalConvention, image_upright: bool) -> Self {
+        self.normal_convention = normal_convention;
+        self.image_upright = image_upright;
+        self
     }
 }
 
