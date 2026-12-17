@@ -57,6 +57,12 @@ fn start_job_styl(
       let r2 = hash_f32(pixel_seed, 101u) - 0.5;
       let r3 = hash_f32(pixel_seed, 103u) - 0.5;
       refl_d = normalize(refl_d + vec3<f32>(r1, r2, r3) * refl_lobe_scale(rough));
+      // A jittered ray that leaves under the surface is folded back above it rather than lost,
+      // so a wide lobe at a grazing view does not drop the reflection on random frames.
+      let below = dot(refl_d, geom_n);
+      if (below < 0.0) {
+        refl_d = refl_d - geom_n * (2.0 * below);
+      }
     }
     if (dot(refl_d, geom_n) <= 0.001) { return js; }
     let ndv_r = max(dot(shade_n, view_dir), 0.0);

@@ -572,10 +572,12 @@ pub struct SkySettings {
     /// Normalized direction *towards* the sun in root frame.
     pub sun_dir: [f32; 3],
     pub sun_color: [f32; 3],
-    /// Stylised multiplier; physical shading uses `sun_illuminance_lux`. The default 2.6 is a
-    /// hard midday sun: sunlit ground is many times brighter than ground in shade, so pale
-    /// surfaces facing the sun come close to white and dark ones in shade close to black. Lower
-    /// it (and brighten `zenith_color` / `horizon_color`, which light the shade) for less
+    /// Stylised multiplier; physical shading uses `sun_illuminance_lux` (this value only scales
+    /// the glow around the sun in the physical `Gradient` sky). The default is 2.0; before it
+    /// was 2.6, a hard midday sun under which pale surfaces facing the sun came close to white
+    /// and dark ones in shade close to black (the shipped levels set their own value, many of
+    /// them 2.6). Sunlit ground is still many times brighter than ground in shade: lower it
+    /// further (and brighten `zenith_color` / `horizon_color`, which light the shade) for less
     /// contrast; [`SkySettings::soft_daylight`] is such a setting.
     pub sun_intensity: f32,
     /// Sun illuminance at normal incidence in lux (physical shading only; default 100,000).
@@ -612,7 +614,7 @@ impl Default for SkySettings {
             horizon_color: [0.55, 0.70, 0.88],
             sun_dir: [0.4472136, 0.35777086, 0.8198916],
             sun_color: [1.0, 0.96, 0.88],
-            sun_intensity: 2.6,
+            sun_intensity: 2.0,
             sun_illuminance_lux: default_sun_illuminance_lux(),
             sun_angular_radius: default_sun_angular_radius(),
             model: SkyModel::Gradient,
@@ -627,10 +629,11 @@ impl Default for SkySettings {
 
 impl SkySettings {
     /// An enabled sky with softer daylight than [`SkySettings::default`] for stylised shading: a
-    /// weaker sun (`sun_intensity` 1.8 instead of 2.6) under a brighter sky, so sunlit surfaces
-    /// keep their colour and shaded ones stay readable (about half the contrast between sun and
-    /// shade). Physical shading takes its sun from `sun_illuminance_lux` and is changed only
-    /// through the sky colours of the `Gradient` model.
+    /// weaker sun (`sun_intensity` 1.8 instead of 2.0) under a brighter sky, so sunlit surfaces
+    /// keep their colour and shaded ones stay readable (about two thirds of the default's
+    /// contrast between sun and shade, half of the old 2.6 default's). Physical shading takes its
+    /// sun from `sun_illuminance_lux` and is changed only through the sky colours (and sun glow)
+    /// of the `Gradient` model.
     pub fn soft_daylight() -> Self {
         Self {
             enabled: true,

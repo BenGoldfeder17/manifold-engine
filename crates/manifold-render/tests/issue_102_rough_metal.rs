@@ -1,6 +1,6 @@
 //! Issue 102: stylised reflections respect roughness (a partly metallic surface at roughness 0.6
-//! must not show a mirror image of its surroundings), and `SkySettings::soft_daylight` lowers the
-//! contrast between sun and shade.
+//! must not show a mirror image of its surroundings), the default sun is softer than the old 2.6,
+//! and `SkySettings::soft_daylight` lowers the contrast between sun and shade further.
 
 use manifold_assets::{AssetRegistry, AtlasImage, MaterialOverride};
 use manifold_core::builder::WorldBuilder;
@@ -184,11 +184,20 @@ fn soft_daylight_has_less_contrast_than_the_default_sun() {
         mean(sunlit.iter().map(|&i| lit[i].unwrap())) / mean(sunlit.iter().map(|&i| shade[i].unwrap()))
     };
     let (c_default, c_soft) = (ratio(&lit_d, &shade_d), ratio(&lit_s, &shade_s));
-    eprintln!("issue 102: sunlit / shaded floor light: default sky {c_default:.2}, soft_daylight {c_soft:.2}");
+    // The old default sun (2.6) under the same sky.
+    let old = SkySettings { sun_intensity: 2.6, ..default };
+    let (lit_o, shade_o) = (courtyard_floor_light(&ctx, old), courtyard_floor_light(&ctx, no_sun(old)));
+    let c_old = ratio(&lit_o, &shade_o);
+    eprintln!(
+        "issue 102: sunlit / shaded floor light: old default sun {c_old:.2}, default sky {c_default:.2}, \
+         soft_daylight {c_soft:.2}"
+    );
+    assert!(c_default < 0.85 * c_old, "the default is softer than the old 2.6 sun: {c_default} against {c_old}");
     assert!(c_soft < 0.7 * c_default, "soft daylight: {c_soft} against {c_default}");
     assert!(c_soft > 1.5, "the sun still reads as a sun: {c_soft}");
     // The shade is brighter and the sunlit ground no brighter than before.
     let level = |img: &[Option<f32>]| mean(sunlit.iter().map(|&i| img[i].unwrap()));
+    assert!(level(&lit_d) < level(&lit_o), "sunlit ground is less bright than under the old default");
     assert!(level(&shade_s) > 1.15 * level(&shade_d), "shade {} -> {}", level(&shade_d), level(&shade_s));
     assert!(level(&lit_s) < level(&lit_d), "sunlit {} -> {}", level(&lit_d), level(&lit_s));
 }
