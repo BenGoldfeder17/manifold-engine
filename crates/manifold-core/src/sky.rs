@@ -126,6 +126,10 @@ impl SkySettings {
     /// [`Self::SUN_NOON_LUX`]: the default before it was softened to 2.0, and the value many
     /// shipped levels use.
     pub const NOON_SUN_INTENSITY: f32 = 2.6;
+    /// The stylised `sun_intensity` of [`SkySettings::soft_daylight`]. Like
+    /// [`Self::NOON_SUN_INTENSITY`] it is not reported by [`physical_sky_notes`]: the preset leaves
+    /// the physical sun at its default on purpose.
+    pub const SOFT_DAYLIGHT_SUN_INTENSITY: f32 = 1.8;
 
     /// The `sun_illuminance_lux` that matches a stylised `sun_intensity`: a clear-noon intensity
     /// ([`Self::NOON_SUN_INTENSITY`], `2.6`) is the default sun ([`Self::SUN_NOON_LUX`]) and the
@@ -165,9 +169,41 @@ fn rgb_text(c: [f32; 3]) -> String {
 /// settings and for a level that sets the physical values as well.
 ///
 /// `fog_color` and `fog_density` are the level's ([`LevelMeta`]) or the frame's. The renderer
-/// prints each note once and keeps them in `Renderer::sky_notes`; `manifold validate --physical`
-/// prints them for a level file.
+/// prints one note of each [`SkyNoteKind`] (the first it meets) and keeps them in
+/// `Renderer::sky_notes`; `manifold validate --physical` prints them for a level file. The suns of
+/// the engine's own presets are not reported: the default, the clear noon
+/// ([`SkySettings::NOON_SUN_INTENSITY`]) and [`SkySettings::soft_daylight`]'s
+/// ([`SkySettings::SOFT_DAYLIGHT_SUN_INTENSITY`]).
 pub fn physical_sky_notes(sky: &SkySettings, fog_color: [f32; 3], fog_density: f32) -> Vec<String> {
+    physical_sky_notes_by_kind(sky, fog_color, fog_density).into_iter().map(|(_, note)| note).collect()
+}
+
+/// What a note of [`physical_sky_notes`] is about: one kind per stylised-only setting. The text of
+/// a note names the value it found, so a game that animates that value would get a new text every
+/// frame; a renderer prints one note per kind instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SkyNoteKind {
+    /// `sky.sun_intensity` changed while `sky.sun_illuminance_lux` keeps its default.
+    SunIntensity,
+    /// `sky.sun_color` under `SkyModel::Physical` or `SkyModel::Map`.
+    SunColor,
+    /// `sky.zenith_color` or `sky.horizon_color` under `SkyModel::Physical` or `SkyModel::Map`.
+    SkyColors,
+    /// `sky.clouds` under `SkyModel::Map`.
+    MapClouds,
+    /// `sky.moon` or `sky.night` under a model other than `SkyModel::Physical`.
+    MoonAndNight,
+    /// The stylised `fog_color` while `sky.height_fog.albedo` keeps its default.
+    FogColor,
+}
+
+/// [`physical_sky_notes`] with the [`SkyNoteKind`] of each note, in the same order.
+pub fn physical_sky_notes_by_kind(
+    sky: &SkySettings,
+    fog_color: [f32; 3],
+    fog_density: f32,
+) -> Vec<(SkyNoteKind, String)> {
     let mut out = Vec::new();
     if !sky.enabled {
         return out;
@@ -176,9 +212,11 @@ pub fn physical_sky_notes(sky: &SkySettings, fog_color: [f32; 3], fog_density: f
     let lux_is_default = sky.sun_illuminance_lux == def.sun_illuminance_lux;
     // `Map` takes its sun from the map file, so the lux setting is not what lights the scene.
     // A clear-noon sun (`NOON_SUN_INTENSITY`, the default before #102 and the value many shipped
-    // levels set) already matches the default lux, so it is not reported either.
-    let noon = sky.sun_intensity == SkySettings::NOON_SUN_INTENSITY;
-    if sky.sun_intensity != def.sun_intensity && !noon && lux_is_default && sky.model != SkyModel::Map {
+    // levels set) already matches the default lux, so it is not reported either, and neither is
+    // the sun of `SkySettings::soft_daylight`, a stylised preset that keeps the default lux.
+    let preset = sky.sun_intensity == SkySettings::NOON_SUN_INTENSITY
+        || sky.sun_intensity == SkySettings::SOFT_DAYLIGHT_SUN_INTENSITY;
+    if sky.sun_intensity != def.sun_intensity && !preset && lux_is_default && sky.model != SkyModel::Map {
         let lux = SkySettings::lux_from_stylised(sky.sun_intensity);
         let moon = if sky.sun_intensity.is_finite() && sky.sun_intensity < 0.5 {
             format!(
@@ -194,50 +232,66 @@ pub fn physical_sky_notes(sky: &SkySettings, fog_color: [f32; 3], fog_density: f
         } else {
             "is ignored by physical shading"
         };
-        out.push(format!(
-            "sky.sun_intensity = {} {use_text}: the sun's light stays at sun_illuminance_lux = {} \
+        out.push((
+            SkyNoteKind::SunIntensity,
+            format!(
+                "sky.sun_intensity = {} {use_text}: the sun's light stays at sun_illuminance_lux = {} \
              (clear noon). Set sun_illuminance_lux (SkySettings::lux_from_stylised({}) = {lux}){moon}",
-            sky.sun_intensity, sky.sun_illuminance_lux, sky.sun_intensity
+                sky.sun_intensity, sky.sun_illuminance_lux, sky.sun_intensity
+            ),
         ));
     }
     if sky.model != SkyModel::Gradient {
         let model = if sky.model == SkyModel::Physical { "SkyModel::Physical" } else { "SkyModel::Map" };
         if sky.sun_color != def.sun_color {
-            out.push(format!(
-                "sky.sun_color = {} is ignored by {model}: the sun's colour comes from the {}",
-                rgb_text(sky.sun_color),
-                if sky.model == SkyModel::Physical {
-                    "atmosphere (sun elevation and turbidity)"
-                } else {
-                    "environment map"
-                }
+            out.push((
+                SkyNoteKind::SunColor,
+                format!(
+                    "sky.sun_color = {} is ignored by {model}: the sun's colour comes from the {}",
+                    rgb_text(sky.sun_color),
+                    if sky.model == SkyModel::Physical {
+                        "atmosphere (sun elevation and turbidity)"
+                    } else {
+                        "environment map"
+                    }
+                ),
             ));
         }
         if sky.zenith_color != def.zenith_color || sky.horizon_color != def.horizon_color {
-            out.push(format!(
-                "sky.zenith_color and sky.horizon_color are ignored by {model}: the sky comes from the {}",
-                if sky.model == SkyModel::Physical {
-                    "atmosphere (sun_dir, sun_illuminance_lux, turbidity)"
-                } else {
-                    "environment map"
-                }
+            out.push((
+                SkyNoteKind::SkyColors,
+                format!(
+                    "sky.zenith_color and sky.horizon_color are ignored by {model}: the sky comes from the {}",
+                    if sky.model == SkyModel::Physical {
+                        "atmosphere (sun_dir, sun_illuminance_lux, turbidity)"
+                    } else {
+                        "environment map"
+                    }
+                ),
             ));
         }
     }
     if sky.model == SkyModel::Map && sky.clouds.coverage > 0.0 {
-        out.push("sky.clouds is ignored by SkyModel::Map: the clouds are those of the environment map".to_string());
+        out.push((
+            SkyNoteKind::MapClouds,
+            "sky.clouds is ignored by SkyModel::Map: the clouds are those of the environment map".to_string(),
+        ));
     }
     if sky.model != SkyModel::Physical && (sky.moon.enabled || sky.night.airglow_lux > 0.0 || sky.night.stars > 0.0) {
-        out.push(
+        out.push((
+            SkyNoteKind::MoonAndNight,
             "sky.moon and sky.night are only used by SkyModel::Physical (set sky.model = \"physical\")".to_string(),
-        );
+        ));
     }
     let fog_on = fog_density.is_finite() && fog_density > 0.0;
     if fog_on && fog_color != LevelMeta::default().fog_color && sky.height_fog.albedo == HeightFog::default().albedo {
-        out.push(format!(
-            "fog_color = {} is ignored by physical shading: fog scatters the sky's light, tinted by \
+        out.push((
+            SkyNoteKind::FogColor,
+            format!(
+                "fog_color = {} is ignored by physical shading: fog scatters the sky's light, tinted by \
              sky.height_fog.albedo (SkySettings::with_physical_from_stylised(fog_color) sets it from the hue)",
-            rgb_text(fog_color)
+                rgb_text(fog_color)
+            ),
         ));
     }
     out

@@ -54,7 +54,7 @@ pub use nav::{
 };
 pub use portal::{GlueHandle, RuntimePortal};
 pub use rng::Rng;
-pub use sky::physical_sky_notes;
+pub use sky::{SkyNoteKind, physical_sky_notes, physical_sky_notes_by_kind};
 pub use splat::{FloorLine, FloorSplat};
 pub use topo::{
     EDGE_A, EDGE_N, EDGE_T, EuclideanEmbedding, Unfolded, V2, Xf, edge_xf, find_relative_xf, locate, unfold,
