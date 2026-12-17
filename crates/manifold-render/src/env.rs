@@ -28,6 +28,14 @@ pub const STYLISED_PRIMARY_RANGE: f32 = 60.0;
 /// Shortest primary view range [`crate::RenderConfig::view_range`] can ask for (cells).
 pub const MIN_PRIMARY_RANGE: f32 = 8.0;
 
+/// Default and largest reach of a physical sun shadow ray (cells along the ray), written to
+/// `EnvUniforms.ranges.z`; the sun jobs' iteration caps (`CAP_SUN`, `CAP_SLOT_SUN`,
+/// `PROBE_CAP_SUN`) are sized for it. See [`crate::RenderConfig::sun_shadow_reach`].
+pub const SUN_SHADOW_REACH: f32 = 96.0;
+
+/// Shortest reach [`crate::RenderConfig::sun_shadow_reach`] can ask for (cells).
+pub const MIN_SUN_SHADOW_REACH: f32 = 4.0;
+
 /// Maximum portal crossings for a primary ray in physical shading mode (`GBUFFER_PHYS_MAX_RAY_STEPS`).
 pub const PHYSICAL_MAX_RAY_STEPS: u32 = 512;
 
@@ -434,7 +442,7 @@ fn fog_block(scene: &FrameScene<'_>, physical: bool, notes: &mut EnvNotes) -> ([
 
 fn range_block(physical: bool, config: &RenderConfig) -> [f32; 4] {
     let shading = if physical { crate::ShadingModel::Physical } else { crate::ShadingModel::Stylised };
-    [config.primary_range(shading), 32.0, 96.0, 0.0]
+    [config.primary_range(shading), 32.0, config.effective_sun_shadow_reach(), 0.0]
 }
 
 fn probe_block(physical: bool) -> ([f32; 4], [u32; 4]) {

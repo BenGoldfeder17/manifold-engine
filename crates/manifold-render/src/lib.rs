@@ -71,8 +71,8 @@ pub use device::{
 };
 pub use device::{GPU_TIMESTAMPS_ENV, OPTIONAL_FEATURES, features_to_request, required_features};
 pub use env::{
-    DEFAULT_PHYSICAL_EV100, EV100_UNITY, EnvUniforms, MIN_PRIMARY_RANGE, PHYSICAL_MAX_RAY_STEPS,
-    PHYSICAL_PRIMARY_RANGE, STYL_TO_NITS, STYLISED_PRIMARY_RANGE, ev100_to_exposure, gradient_sky_sh,
+    DEFAULT_PHYSICAL_EV100, EV100_UNITY, EnvUniforms, MIN_PRIMARY_RANGE, MIN_SUN_SHADOW_REACH, PHYSICAL_MAX_RAY_STEPS,
+    PHYSICAL_PRIMARY_RANGE, STYL_TO_NITS, STYLISED_PRIMARY_RANGE, SUN_SHADOW_REACH, ev100_to_exposure, gradient_sky_sh,
     sun_disc_radiance,
 };
 pub use env_map::{
@@ -294,6 +294,16 @@ pub struct RenderConfig {
     /// (the fog colour in stylised shading, the far field in physical).
     #[serde(default)]
     pub view_range: f32,
+    /// Physical shading only: how far a sun shadow ray is walked, in cells along the ray. `0`
+    /// (the default) means [`SUN_SHADOW_REACH`] (96), which is also the largest value; smaller
+    /// values (down to [`MIN_SUN_SHADOW_REACH`]) make a low sun cheaper, since the walk of a
+    /// shadow ray grows with its horizontal run. An unblocked ray that runs out of reach is lit
+    /// in an open-sky cell (sky ceiling or `flag::OPEN_BOUNDARY`) and shadowed elsewhere, so a
+    /// shorter reach only drops the shadows of occluders farther away than the reach. It applies
+    /// to the pixel, reflection and probe sun rays alike. Non-finite and negative values mean
+    /// the default; [`RenderConfig::effective_sun_shadow_reach`] gives the reach in use.
+    #[serde(default)]
+    pub sun_shadow_reach: f32,
 }
 
 impl Default for RenderConfig {
@@ -309,6 +319,7 @@ impl Default for RenderConfig {
             shading: ShadingModel::Stylised,
             denoise: Denoise::Filtered,
             view_range: 0.0,
+            sun_shadow_reach: 0.0,
         }
     }
 }
@@ -339,6 +350,17 @@ impl RenderConfig {
             self.view_range.clamp(MIN_PRIMARY_RANGE, default)
         } else {
             default
+        }
+    }
+
+    /// The reach in cells of physical sun shadow rays: [`RenderConfig::sun_shadow_reach`] clamped
+    /// to [`MIN_SUN_SHADOW_REACH`]..=[`SUN_SHADOW_REACH`], or [`SUN_SHADOW_REACH`] when it is 0,
+    /// negative or not finite. Written to `EnvUniforms.ranges.z`.
+    pub fn effective_sun_shadow_reach(&self) -> f32 {
+        if self.sun_shadow_reach.is_finite() && self.sun_shadow_reach > 0.0 {
+            self.sun_shadow_reach.clamp(MIN_SUN_SHADOW_REACH, SUN_SHADOW_REACH)
+        } else {
+            SUN_SHADOW_REACH
         }
     }
 }
