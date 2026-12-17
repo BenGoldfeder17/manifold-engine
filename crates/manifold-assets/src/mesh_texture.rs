@@ -123,6 +123,15 @@ pub enum MeshLayerKind {
     Data,
 }
 
+impl MeshLayerKind {
+    /// Base-colour maps are [`MeshLayerKind::Colour`] layers.
+    pub const BASE_COLOUR: Self = Self::Colour;
+    /// Emissive maps are sRGB colour, so they are [`MeshLayerKind::Colour`] layers too.
+    pub const EMISSIVE: Self = Self::Colour;
+    /// Occlusion / roughness / metallic maps are [`MeshLayerKind::Data`] layers.
+    pub const ORM: Self = Self::Data;
+}
+
 /// Number of mip levels of a square layer of side `size` (down to 1x1).
 pub fn mip_level_count(size: u32) -> u32 {
     32 - size.max(1).leading_zeros()

@@ -25,7 +25,7 @@ use crate::materials::{MaterialAssetDef, bake_pbr_texture_maps, builtin_material
 use crate::mesh_catalog::builtin_mesh_catalog;
 use crate::mesh_texture::{
     HUGE_MESH_TEX_BYTES, HUGE_MESH_TEX_SIZE, LARGE_MESH_TEX_BYTES, LARGE_MESH_TEX_SIZE, MeshTexClass, mesh_tex_class,
-    mesh_tex_index, reduce_layer_of_kind, resample_layer_of_kind, resample_rgba_box,
+    mesh_tex_index, reduce_layer_of_kind, resample_layer_of_kind,
 };
 use crate::starter_ext::{
     NpcTemplateManifestEntry, builtin_npc_templates, extended_audio_specs, extended_environment_presets,
@@ -1778,8 +1778,24 @@ impl AssetRegistry {
         }
     }
 
-    /// Append one `256x256` RGBA8 layer to the GPU mesh texture array and return its layer index.
+    /// Append one `256x256` RGBA8 colour layer to the GPU mesh texture array and return its layer
+    /// index ([`AssetRegistry::add_texture_layer_of_kind`] with [`crate::MeshLayerKind::Colour`]).
     pub fn add_texture_layer(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        self.add_texture_layer_of_kind(rgba, crate::MeshLayerKind::Colour)
+    }
+
+    /// Append one `256x256` RGBA8 layer holding `kind` to the GPU mesh texture array and return
+    /// its layer word (the plain layer index). The kind decides how the renderer filters the
+    /// layer into mips: [`crate::MeshLayerKind::Colour`] (base colour, emissive) in linear light,
+    /// [`crate::MeshLayerKind::Normal`] as vectors with the mean length in alpha (Toksvig), and
+    /// [`crate::MeshLayerKind::Data`] (ORM) byte by byte. The bytes are stored as given: a normal
+    /// layer holds unit vectors in `rgb` and `255` in alpha (alpha is the length of the mean, so a
+    /// smaller value reads as a rougher surface).
+    ///
+    /// The layer belongs to no mesh. Any number of meshes name it with
+    /// [`crate::shared_layer`]`(word)` in their triangles ([`crate::PartBuilder::set_shared_texture`])
+    /// and materials, next to layers of their own. Errors: wrong byte size, or the array is full.
+    pub fn add_texture_layer_of_kind(&mut self, rgba: Vec<u8>, kind: crate::MeshLayerKind) -> Result<u32, String> {
         if rgba.len() != crate::gltf_mesh::MESH_TEX_BYTES {
             return Err(format!(
                 "texture layers must be 256x256 RGBA8 ({} bytes), got {} bytes",
@@ -1790,18 +1806,34 @@ impl AssetRegistry {
         if self.mesh_textures.len() + self.custom_pbr_layers.len() >= MAX_MESH_TEXTURE_LAYERS {
             return Err(format!("all {MAX_MESH_TEXTURE_LAYERS} mesh texture layers are in use"));
         }
+        self.mesh_texture_kinds.resize(self.mesh_textures.len(), crate::MeshLayerKind::Colour);
+        self.mesh_texture_kinds.push(kind);
         self.mesh_textures.push(Arc::from(rgba));
         self.mesh_textures_revision += 1;
         Ok((self.mesh_textures.len() - 1) as u32)
     }
 
-    /// Append one `1024x1024` RGBA8 layer to the large mesh texture array and return the value
-    /// a triangle's `tex_layer` should hold: the layer index with
+    /// Append one `1024x1024` RGBA8 colour layer to the large mesh texture array
+    /// ([`AssetRegistry::add_large_texture_layer_of_kind`] with [`crate::MeshLayerKind::Colour`])
+    /// and return the value a triangle's `tex_layer` should hold: the layer index with
     /// [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] set. When the large array is at
     /// [`AssetRegistry::large_texture_capacity`], the picture is reduced to a `256x256` layer
     /// instead (area filter, with a warning in [`AssetRegistry::warnings`]) and that layer's
     /// plain index is returned. Errors: wrong byte size, or no room in either array.
     pub fn add_large_texture_layer(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        self.add_large_texture_layer_of_kind(rgba, crate::MeshLayerKind::Colour)
+    }
+
+    /// [`AssetRegistry::add_texture_layer_of_kind`] for one `1024x1024` RGBA8 layer of the large
+    /// array. Returns the layer word (class bits and index): use it as returned, because a layer
+    /// that did not fit the large array or the texture budget is reduced to a `256x256` layer with
+    /// the filter of its kind (a normal layer stays a normal layer, with the mean length in alpha)
+    /// and the word then names that layer.
+    pub fn add_large_texture_layer_of_kind(
+        &mut self,
+        rgba: Vec<u8>,
+        kind: crate::MeshLayerKind,
+    ) -> Result<u32, String> {
         if rgba.len() != LARGE_MESH_TEX_BYTES {
             return Err(format!(
                 "large texture layers must be 1024x1024 RGBA8 ({LARGE_MESH_TEX_BYTES} bytes), got {} bytes",
@@ -1812,7 +1844,7 @@ impl AssetRegistry {
             && self.texture_bytes() + MeshTexClass::Large.bytes_with_mips() <= self.texture_budget
         {
             self.large_mesh_texture_kinds.resize(self.large_mesh_textures.len(), crate::MeshLayerKind::Colour);
-            self.large_mesh_texture_kinds.push(crate::MeshLayerKind::Colour);
+            self.large_mesh_texture_kinds.push(kind);
             self.large_mesh_textures.push(Arc::from(rgba));
             self.large_mesh_textures_revision += 1;
             return Ok(MeshTexClass::Large.word((self.large_mesh_textures.len() - 1) as u32));
@@ -1823,16 +1855,26 @@ impl AssetRegistry {
             } else {
                 format!("the texture budget of {} MiB is used", self.texture_budget / (1 << 20))
             };
-        let small = resample_rgba_box(LARGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, &rgba, crate::bvh::MESH_TEX_SIZE);
-        let layer = self.add_texture_layer(small)?;
+        let small =
+            resample_layer_of_kind(LARGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, &rgba, crate::bvh::MESH_TEX_SIZE, kind);
+        let layer = self.add_texture_layer_of_kind(small, kind)?;
         self.warn(format!("large texture layer 1024x1024 stored at 256x256 (layer {layer}): {reason}"));
         Ok(layer)
     }
 
-    /// Append one `2048x2048` RGBA8 layer to the huge mesh texture array and return its class-`11`
-    /// layer word. Demotes to `1024x1024` (and `256x256` if needed) with warnings when the huge
-    /// array capacity or texture budget would be exceeded.
+    /// Append one `2048x2048` RGBA8 colour layer to the huge mesh texture array and return its
+    /// class-`11` layer word ([`AssetRegistry::add_huge_texture_layer_of_kind`] with
+    /// [`crate::MeshLayerKind::Colour`]). Demotes to `1024x1024` (and `256x256` if needed) with
+    /// warnings when the huge array capacity or texture budget would be exceeded.
     pub fn add_huge_texture_layer(&mut self, rgba: Vec<u8>) -> Result<u32, String> {
+        self.add_huge_texture_layer_of_kind(rgba, crate::MeshLayerKind::Colour)
+    }
+
+    /// [`AssetRegistry::add_texture_layer_of_kind`] for one `2048x2048` RGBA8 layer of the huge
+    /// array. A layer that does not fit is reduced to `1024x1024` (and `256x256` if needed) with
+    /// the filter of its kind and a warning; use the returned word. Huge layers cannot be used on
+    /// alpha-cut-out triangles.
+    pub fn add_huge_texture_layer_of_kind(&mut self, rgba: Vec<u8>, kind: crate::MeshLayerKind) -> Result<u32, String> {
         if rgba.len() != HUGE_MESH_TEX_BYTES {
             return Err(format!(
                 "huge texture layers must be 2048x2048 RGBA8 ({HUGE_MESH_TEX_BYTES} bytes), got {} bytes",
@@ -1843,7 +1885,7 @@ impl AssetRegistry {
             && self.texture_bytes() + MeshTexClass::Huge.bytes_with_mips() <= self.texture_budget
         {
             self.huge_mesh_texture_kinds.resize(self.huge_mesh_textures.len(), crate::MeshLayerKind::Colour);
-            self.huge_mesh_texture_kinds.push(crate::MeshLayerKind::Colour);
+            self.huge_mesh_texture_kinds.push(kind);
             self.huge_mesh_textures.push(Arc::from(rgba));
             self.huge_mesh_textures_revision += 1;
             return Ok(MeshTexClass::Huge.word((self.huge_mesh_textures.len() - 1) as u32));
@@ -1855,8 +1897,44 @@ impl AssetRegistry {
             format!("the texture budget of {} MiB is used", self.texture_budget / (1 << 20))
         };
         self.warn(format!("huge texture layer 2048x2048 stored at 1024x1024: {reason}"));
-        let large = resample_rgba_box(HUGE_MESH_TEX_SIZE, HUGE_MESH_TEX_SIZE, &rgba, LARGE_MESH_TEX_SIZE);
-        self.add_large_texture_layer(large)
+        let large = reduce_layer_of_kind(&rgba, HUGE_MESH_TEX_SIZE, LARGE_MESH_TEX_SIZE, kind);
+        self.add_large_texture_layer_of_kind(large, kind)
+    }
+
+    /// Set the kind of the registry layer `word` (a layer word as the `add_*_texture_layer`
+    /// functions return it), for a layer whose kind was not given when it was added. A layer the
+    /// renderer has already uploaded keeps its old mips until the next full upload (a level load,
+    /// or `Renderer::upload_mesh_assets`), because the per-frame upload only appends layers.
+    /// Errors: `word` names no layer of the registry.
+    pub fn set_mesh_layer_kind(&mut self, word: u32, kind: crate::MeshLayerKind) -> Result<(), String> {
+        let index = mesh_tex_index(word) as usize;
+        let (kinds, have, revision) = match mesh_tex_class(word) {
+            Some(MeshTexClass::Standard) => {
+                (&mut self.mesh_texture_kinds, self.mesh_textures.len(), &mut self.mesh_textures_revision)
+            }
+            Some(MeshTexClass::Large) => (
+                &mut self.large_mesh_texture_kinds,
+                self.large_mesh_textures.len(),
+                &mut self.large_mesh_textures_revision,
+            ),
+            Some(MeshTexClass::Huge) => (
+                &mut self.huge_mesh_texture_kinds,
+                self.huge_mesh_textures.len(),
+                &mut self.huge_mesh_textures_revision,
+            ),
+            None => return Err(format!("layer word {word:#010x} names no texture layer")),
+        };
+        if index >= have {
+            return Err(format!("texture layer {index} does not exist (the array holds {have} layers)"));
+        }
+        if kinds.len() < have {
+            kinds.resize(have, crate::MeshLayerKind::Colour);
+        }
+        if kinds[index] != kind {
+            kinds[index] = kind;
+            *revision += 1;
+        }
+        Ok(())
     }
 
     /// Override material `slot` (`0..=254`) with images, in this registry only (a built-in slot
