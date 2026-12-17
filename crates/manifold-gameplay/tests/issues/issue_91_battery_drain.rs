@@ -95,6 +95,14 @@ fn bad_rates_neither_drain_nor_charge() {
         assert_eq!(s.player.battery, 0.5, "rate {rate}");
         assert!(s.player.flashlight_on, "rate {rate}");
         assert_eq!(s.player.battery_seconds(), f32::INFINITY, "rate {rate}");
+
+        // A rate that uses nothing leaves an empty battery alone too: the light stays on, as
+        // `battery_seconds` (infinite) says.
+        s.player.battery = 0.0;
+        run(&mut s, 1.0);
+        assert!(s.player.flashlight_on, "rate {rate}: an empty battery switched the light off");
+        assert_eq!(s.player.battery, 0.0, "rate {rate}");
+        assert_eq!(s.player.battery_seconds(), f32::INFINITY, "rate {rate}");
     }
 }
 

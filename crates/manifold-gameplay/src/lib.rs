@@ -372,14 +372,16 @@ pub struct CharacterController {
     pub health: f32,
     pub max_health: f32,
     pub stamina: f32,
-    /// Flashlight charge, `0..=1`. While the flashlight is on and [`CharacterController::battery_drains`]
-    /// is `true` it falls by [`CharacterController::battery_drain`] per second, and the light
-    /// switches itself off when it reaches 0. The engine never recharges it; a game writes it.
+    /// Flashlight charge, `0..=1`. While the flashlight is on and uses the battery
+    /// ([`CharacterController::battery_drains`] is `true` and [`CharacterController::battery_drain`]
+    /// is finite and positive) it falls by `battery_drain` per second, and the light switches
+    /// itself off when it reaches 0. The engine never recharges it; a game writes it.
     pub battery: f32,
     /// Fraction of a full battery the flashlight uses per second while it is on (default
     /// [`DEFAULT_BATTERY_DRAIN`] = 0.010: a full battery lasts 100 s; 0.0025 makes it last 400 s).
     /// A rate that is not finite and positive (0, negative, NaN, infinite) uses nothing and never
-    /// charges. A new controller (level load) starts at the default: set it again in
+    /// charges, and the light is then never switched off by the engine, also at charge 0 (as
+    /// with `battery_drains = false`). A new controller (level load) starts at the default: set it again in
     /// `on_level_loaded`. A new guest copies player 0's.
     pub battery_drain: f32,
     /// Whether the flashlight uses the battery at all (default `true`). With `false` the battery
@@ -3708,8 +3710,10 @@ impl GameSession {
                 gain: 0.55,
             });
         }
-        if self.player.flashlight_on && self.player.battery_drains {
-            let rate = self.player.effective_battery_drain();
+        // Only a light that uses the battery (draining on, a finite positive rate) runs it down
+        // and is switched off by it.
+        let rate = self.player.effective_battery_drain();
+        if self.player.flashlight_on && rate > 0.0 {
             self.player.battery = (self.player.battery - dt * rate).max(0.0);
             if self.player.battery <= 0.0 {
                 self.player.flashlight_on = false;
