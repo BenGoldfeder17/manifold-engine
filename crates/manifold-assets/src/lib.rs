@@ -22,18 +22,23 @@
 
 pub mod atlas;
 pub mod bvh;
+pub mod bvh_clip;
+pub mod bvh_ordered;
 pub mod catalog_io;
 pub mod forge;
 mod frame_cache;
 pub mod gltf_export;
 pub mod gltf_import;
 pub mod gltf_mesh;
+pub mod inst_tint;
 pub mod materials;
 pub mod materials_ext;
 pub mod math;
 pub mod mesh_catalog;
 pub mod mesh_catalog_ext;
 pub mod mesh_catalog_mega;
+pub mod mesh_handle;
+pub mod mesh_lod;
 pub mod mesh_material;
 pub mod mesh_texture;
 pub mod opacity_micromap;
@@ -64,13 +69,14 @@ pub use bvh::{
 };
 pub use bvh::{
     EMISSIVE_MESH_THRESHOLD_NITS, EmissiveLightShape, EmissiveMeshLight, INST_CUTOUT_LEVEL_MASK,
-    INST_CUTOUT_LEVEL_SHIFT, INST_FLAG_NO_SECONDARY, INST_FLAG_NO_SHADOW, INST_FLAG_SAMPLED_EMITTER,
-    INST_FLAG_SHADOW_ONLY, INST_FLAG_VIEWMODEL, MESH_TILT_EPSILON, MeshTilt, TRI_FLAG_HASHED_ALPHA,
-    TRI_FLAG_TRANSMISSIVE, TRI_MATERIAL_MASK, TRI_MATERIAL_SHIFT, VIEW_MODEL_REACH, cpu_ray_view_model,
-    extract_emissive_lights_for_frame, footprint_radius_tilted, invert_c2l, make_gpu_mesh_inst_tilted, mesh_axes,
-    place_bvh_instance_in_world_tilted, place_view_model_instance,
+    INST_CUTOUT_LEVEL_SHIFT, INST_FLAG_CLIPPED_BVH, INST_FLAG_NO_PRIMARY, INST_FLAG_NO_SECONDARY, INST_FLAG_NO_SHADOW,
+    INST_FLAG_ORDERED_BVH, INST_FLAG_SAMPLED_EMITTER, INST_FLAG_SHADOW_ONLY, INST_FLAG_VIEWMODEL, MESH_TILT_EPSILON,
+    MeshTilt, TRI_FLAG_HASHED_ALPHA, TRI_FLAG_NO_SECONDARY, TRI_FLAG_NO_SHADOW, TRI_FLAG_TRANSMISSIVE,
+    TRI_MATERIAL_MASK, TRI_MATERIAL_SHIFT, VIEW_MODEL_REACH, cpu_ray_view_model, extract_emissive_lights_for_frame,
+    footprint_radius_tilted, invert_c2l, make_gpu_mesh_inst_tilted, mesh_axes, place_bvh_instance_in_world_tilted,
+    place_view_model_instance,
 };
-pub use bvh::{MAX_INSTANCE_COPY_STEPS, instance_unfold_limits};
+pub use bvh::{MAX_INSTANCE_COPY_STEPS, instance_unfold_limits, tri_passes_filter};
 pub use bvh::{cpu_ray_mesh_in_cell_layers, cpu_ray_view_model_layers, tri_alpha_layers, tri_alpha_layers_stored};
 pub use forge::{
     BuiltinKind, ForgeBuildSummary, ForgedPbrOutput, MaterialRecipe, MeshNodeRecipe, MeshPartRecipe, MeshRecipe,
@@ -100,10 +106,13 @@ pub use gltf_mesh::{
     load_gltf_path_with_report, split_mesh_asset,
 };
 pub use gltf_mesh::{MAX_SKIN_INFLUENCES, MeshSkin, PartSkin, PartSurface, Skin};
+pub use inst_tint::{pack_inst_tint, unpack_inst_tint};
 pub use materials::{
     MaterialAssetDef, PbrTextureMaps, bake_material_swatch_rgba, bake_pbr_texture_maps, builtin_material_defs,
     cell_proc_metallic_wgsl, materials_wgsl,
 };
+pub use mesh_handle::MeshHandle;
+pub use mesh_lod::{MAX_MESH_LODS, MeshLod};
 pub use mesh_material::{
     GpuMeshMaterial, MESH_MAT_ALPHA_CUTOFF_SHIFT, MESH_MAT_AUTHORED, MESH_MAT_DOUBLE_SIDED, MESH_MAT_GRAIN_OFF,
     MESH_MAT_GRAIN_ON, MESH_MAT_NORMAL_GREEN_DOWN, MESH_MAT_SAMPLED_EMITTER, MESH_MAT_SUBSURFACE_SHIFT, MESH_MAT_THIN,

@@ -226,6 +226,10 @@ pub struct KitMaterial {
     pub alpha: KitAlpha,
     pub double_sided: bool,
     pub transmission: Option<f32>,
+    /// Back-lit foliage translucency in `0..=1`, written as
+    /// `KHR_materials_diffuse_transmission.diffuseTransmissionFactor` (the importer reads it into
+    /// `MeshMaterial::translucency`).
+    pub diffuse_transmission: Option<f32>,
     pub ior: Option<f32>,
     pub volume: Option<KitVolume>,
 }
@@ -248,6 +252,7 @@ impl KitMaterial {
             alpha: KitAlpha::Opaque,
             double_sided: false,
             transmission: None,
+            diffuse_transmission: None,
             ior: None,
             volume: None,
         }
@@ -378,6 +383,11 @@ fn validate_scene(scene: &KitScene) -> Result<(), String> {
             && !t.is_finite()
         {
             return Err(format!("material[{i}] '{}' has non-finite transmission", mat.name));
+        }
+        if let Some(t) = mat.diffuse_transmission
+            && !(t.is_finite() && (0.0..=1.0).contains(&t))
+        {
+            return Err(format!("material[{i}] '{}' has diffuse transmission {t} outside 0..=1", mat.name));
         }
         if let Some(ior) = mat.ior
             && (!ior.is_finite() || ior <= 0.0)
@@ -861,6 +871,10 @@ pub fn write_glb(scene: &KitScene) -> Result<Vec<u8>, String> {
         if let Some(tr) = mat.transmission {
             extensions_used.insert("KHR_materials_transmission");
             exts.insert("KHR_materials_transmission".to_string(), json!({ "transmissionFactor": tr }));
+        }
+        if let Some(dt) = mat.diffuse_transmission {
+            extensions_used.insert("KHR_materials_diffuse_transmission");
+            exts.insert("KHR_materials_diffuse_transmission".to_string(), json!({ "diffuseTransmissionFactor": dt }));
         }
         if let Some(ior) = mat.ior {
             extensions_used.insert("KHR_materials_ior");

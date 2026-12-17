@@ -741,7 +741,8 @@ fn parse_json_vec3(val: &serde_json::Value) -> Option<[f32; 3]> {
 }
 
 /// Extract each glTF material's raw `"extensions"` JSON object directly from `.glb` or `.gltf`
-/// bytes so `KHR_materials_transmission`, `KHR_materials_ior`, and `KHR_materials_volume` are
+/// bytes so `KHR_materials_transmission`, `KHR_materials_diffuse_transmission`, `KHR_materials_ior`,
+/// and `KHR_materials_volume` are
 /// read without enabling extra `gltf-json` crate features.
 fn raw_material_extensions(bytes: &[u8]) -> Vec<Option<serde_json::Value>> {
     let json_slice = if bytes.len() >= 20 && &bytes[0..4] == b"glTF" && &bytes[16..20] == b"JSON" {
@@ -813,6 +814,8 @@ struct ImportedMaterial {
     emissive_rgb: [f32; 3],
     double_sided: bool,
     transmission: f32,
+    /// `KHR_materials_diffuse_transmission.diffuseTransmissionFactor` in `0..=1` (0 when absent).
+    translucency: f32,
     ior: f32,
     thickness: f32,
     attenuation_distance: f32,
@@ -828,6 +831,13 @@ impl ImportedMaterial {
         let ext_val = |name: &str| raw_exts.and_then(|e| e.get(name)).or_else(|| material.extension_value(name));
         let transmission = ext_val("KHR_materials_transmission")
             .and_then(|v| v.get("transmissionFactor"))
+            .and_then(serde_json::Value::as_f64)
+            .map(|f| f as f32)
+            .filter(|f| f.is_finite())
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        let translucency = ext_val("KHR_materials_diffuse_transmission")
+            .and_then(|v| v.get("diffuseTransmissionFactor"))
             .and_then(serde_json::Value::as_f64)
             .map(|f| f as f32)
             .filter(|f| f.is_finite())
@@ -924,6 +934,7 @@ impl ImportedMaterial {
             emissive_rgb,
             double_sided: material.double_sided(),
             transmission,
+            translucency,
             ior,
             thickness,
             attenuation_distance,
@@ -954,6 +965,7 @@ impl ImportedMaterial {
             emissive_rgb: [0.0; 3],
             double_sided: false,
             transmission: 0.0,
+            translucency: 0.0,
             ior: 1.5,
             thickness: 0.0,
             attenuation_distance: f32::INFINITY,
@@ -1177,6 +1189,7 @@ fn read_materials(cx: &mut ImportCx<'_>, raw_mat_exts: &[Option<serde_json::Valu
             "KHR_materials_emissive_strength"
                 | "KHR_texture_transform"
                 | "KHR_materials_transmission"
+                | "KHR_materials_diffuse_transmission"
                 | "KHR_materials_ior"
                 | "KHR_materials_volume"
         ) {
@@ -1616,6 +1629,7 @@ fn read_material_maps(
             alpha_cutoff: mat.alpha_cutoff,
             double_sided: mat.double_sided,
             transmission: mat.transmission,
+            translucency: mat.translucency,
             ior: mat.ior,
             thickness: mat.thickness,
             attenuation_distance: mat.attenuation_distance,

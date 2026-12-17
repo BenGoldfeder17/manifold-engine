@@ -367,6 +367,9 @@ impl Renderer {
     ) -> (u32, bool) {
         let has_view_model =
             sort_instances_by_cell_with_order(&frame.instances, &mut self.mesh_insts_sorted, &mut self.mesh_inst_order);
+        // Per-cell instance BVHs: reorders the instances of crowded cells into leaf order, so it
+        // runs before anything below records positions in the sorted list.
+        self.cell_runs.build_tlas(&mut self.mesh_insts_sorted, &mut self.mesh_inst_order);
         let targets = self.targets.as_ref().expect("targets allocated before upload_frame_instances");
         let inst_ctx = InstanceCtx {
             camera: scene.camera,

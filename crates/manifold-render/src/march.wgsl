@@ -40,15 +40,27 @@ const INST_FLAG_SHADOW_ONLY: u32 = 32u;
 const INST_FLAG_NO_SECONDARY: u32 = 64u;
 // `manifold_assets::INST_FLAG_SAMPLED_EMITTER`: carries a sampled emitter material.
 const INST_FLAG_SAMPLED_EMITTER: u32 = 128u;
-// `manifold_assets::INST_CUTOUT_LEVEL_SHIFT` / `_MASK`: 4-bit cutout mip level in meta.z (bits 8..11; 12..31 free).
+// `manifold_assets::INST_FLAG_NO_PRIMARY`: skipped by camera rays only.
+const INST_FLAG_NO_PRIMARY: u32 = 4096u;
+// `manifold_assets::INST_FLAG_ORDERED_BVH`: the instance's nodes are 8 direction-ordered copies of
+// its BVH (`mesh_bvh_entry`).
+const INST_FLAG_ORDERED_BVH: u32 = 8192u;
+// `manifold_assets::INST_FLAG_CLIPPED_BVH`: with INST_FLAG_ORDERED_BVH, 16 copies (8 with boxes
+// clipped to where alpha-cut triangles can stop a ray, then 8 with full boxes; `mesh_bvh_entry`).
+const INST_FLAG_CLIPPED_BVH: u32 = 16384u;
+// `manifold_assets::INST_CUTOUT_LEVEL_SHIFT` / `_MASK`: 4-bit cutout mip level in meta.z (bits 8..11).
 const INST_CUTOUT_LEVEL_SHIFT: u32 = 8u;
 const INST_CUTOUT_LEVEL_MASK: u32 = 15u;
 // `manifold_assets::TRI_MATERIAL_SHIFT` / `_MASK`: 12-bit mesh material index in tri.material (bits 16..27).
 const TRI_MATERIAL_SHIFT: u32 = 16u;
 const TRI_MATERIAL_MASK: u32 = 4095u;
-// `manifold_assets::TRI_FLAG_TRANSMISSIVE` / `TRI_FLAG_HASHED_ALPHA` (bits 28..29; 30..31 reserved).
+// `manifold_assets::TRI_FLAG_TRANSMISSIVE` / `TRI_FLAG_HASHED_ALPHA` (bits 28..29).
 const TRI_FLAG_TRANSMISSIVE: u32 = 268435456u;
 const TRI_FLAG_HASHED_ALPHA: u32 = 536870912u;
+// `manifold_assets::TRI_FLAG_NO_SHADOW` / `TRI_FLAG_NO_SECONDARY` (bits 30..31): per-material ray
+// masks, the triangle twins of `INST_FLAG_NO_SHADOW` / `INST_FLAG_NO_SECONDARY`.
+const TRI_FLAG_NO_SHADOW: u32 = 1073741824u;
+const TRI_FLAG_NO_SECONDARY: u32 = 2147483648u;
 // `manifold_assets::VIEW_MODEL_REACH`: view-model hits this close to the eye win over walls.
 const VIEW_MODEL_REACH: f32 = 1.5;
 // `mode_flags.w` bit: the frame has view-model instances.
@@ -91,7 +103,54 @@ struct GpuMeshInst {
   c2l_row1: vec4<f32>,
   c2l_row2: vec4<f32>,
   inst_info: vec4<u32>, // mesh id, BVH node count, INST_FLAG_* bits, first triangle in the frame
+  // `GpuMeshInst::extra`: x = packed tint and opacity (`manifold_assets::inst_tint`; 0 = none),
+  // yzw reserved (zero).
+  inst_extra: vec4<u32>,
 }
+
+// Node at which a walk of `inst`'s mesh BVH starts for a ray whose direction in mesh space is
+// `local_d` (`manifold_assets::bvh_ordered::ordered_bvh_entry`). A direction-ordered BVH is eight
+// copies of one tree, `inst_info.y / 8` nodes each, in which every inner node is followed by the
+// child lying first along a direction of that copy's octant (bit a of the octant: `local_d[a] < 0`),
+// so the fixed-order skip-pointer walk goes front to back and prunes boxes behind the first hit.
+// With INST_FLAG_CLIPPED_BVH there are sixteen copies (`manifold_assets::bvh_clip`): the first
+// eight have their boxes clipped to the sub-triangles the opacity micro-map does not mark
+// transparent, exact for cut-out levels up to OMM_MAX_LEVEL; an instance drawn at a coarser level
+// enters the same copy among the last eight, which have full boxes.
+fn mesh_bvh_entry(inst: GpuMeshInst, local_d: vec3<f32>) -> u32 {
+  let flags = inst.inst_info.z;
+  if ((flags & INST_FLAG_ORDERED_BVH) == 0u) {
+    return inst.bvh_root;
+  }
+  let octant = u32(local_d.x < 0.0) | (u32(local_d.y < 0.0) << 1u) | (u32(local_d.z < 0.0) << 2u);
+  if ((flags & INST_FLAG_CLIPPED_BVH) == 0u) {
+    return inst.bvh_root + octant * (inst.inst_info.y >> 3u);
+  }
+  let full_boxes = select(0u, 8u, inst_cutout_level(inst) > OMM_MAX_LEVEL);
+  return inst.bvh_root + (octant + full_boxes) * (inst.inst_info.y >> 4u);
+}
+
+// Tint of an instance: the multiplier for a triangle's sRGB-encoded base colour (1 = unchanged;
+// bytes 0..2 of `inst_extra.x` over 127). `manifold_assets::inst_tint::inst_tint`.
+fn mesh_inst_tint(inst: GpuMeshInst) -> vec3<f32> {
+  let w = inst.inst_extra.x;
+  if (w == 0u) {
+    return vec3<f32>(1.0);
+  }
+  return vec3<f32>(f32(w & 0xFFu), f32((w >> 8u) & 0xFFu), f32((w >> 16u) & 0xFFu)) * (1.0 / 127.0);
+}
+
+// Opacity of an instance in 0..1 (byte 3 of `inst_extra.x`; a zero word is opaque).
+fn mesh_inst_opacity(inst: GpuMeshInst) -> f32 {
+  let w = inst.inst_extra.x;
+  return select(f32(w >> 24u) / 255.0, 1.0, w == 0u);
+}
+
+// An instance is tested only when its opacity is above this. Shadow, secondary and probe walks
+// keep the fixed 0.5 (`manifold_assets::inst_tint::INST_OPACITY_SOLID`: no noise in lighting);
+// the G-buffer sets a per-pixel, per-frame value in 0..1 so a primary ray passes a translucent
+// instance with probability 1 - opacity, which TSR blends over the frames.
+var<private> walk_opacity_threshold: f32 = 0.5;
 
 struct CellStepOut {
   hit_inside: bool,
@@ -129,8 +188,9 @@ const CELL_RUN_NO_TOP: u32 = 0xFF800000u;
 const CELL_RUN_TOP_EPS: f32 = 1.0e-3;
 
 // Cell-run table texel of `cell` (light binding 29, G-buffer binding 10): x = first instance in the
-// sorted list, y = count, z = bitcast of the highest instance top (cell chart), w = dynamic-light
-// run (reserved). A cell past the table's rows falls back to the binary search with no height skip.
+// sorted list, y = count, z = bitcast of the highest instance top (cell chart), w = texel index of
+// the root of the cell's instance BVH (`cell_tlas_step`; 0 = none, scan the run linearly). A cell
+// past the table's rows falls back to the binary search with no height skip.
 fn cell_inst_run(cell: u32) -> vec4<u32> {
   let row = cell >> 8u;
   let dims = textureDimensions(t_cell_runs);
@@ -139,6 +199,34 @@ fn cell_inst_run(cell: u32) -> vec4<u32> {
     return vec4<u32>(first, u.counts.w - first, 0x7F800000u, 0u);
   }
   return textureLoad(t_cell_runs, vec2<i32>(i32(cell & 255u), i32(row)), 0);
+}
+
+// One step of a walk through a cell's instance BVH (`manifold_render::cell_tlas`: built per frame
+// for cells with many instances, stored after the cell rows of `t_cell_runs`, two texels per node
+// laid out like `GpuBvhNode`). `cursor..end` is the range of instances to test next (empty when
+// the step entered no leaf) and `next` the node to visit after it (0 = the tree is done).
+struct CellTlasStep {
+  cursor: u32,
+  end: u32,
+  next: u32,
+}
+
+// Visit node `node` (a texel index, never 0) for the ray `o + d * t`, t < `t_max`, in the cell
+// chart: a missed node continues at its skip pointer, an inner node at its first child (the next
+// node), and a leaf hands out its instances and continues at its skip pointer. Stackless, like
+// the mesh BVH walk; call it whenever the current range is used up, until `next` is 0.
+fn cell_tlas_step(node: u32, o: vec3<f32>, d: vec3<f32>, t_max: f32) -> CellTlasStep {
+  let a = textureLoad(t_cell_runs, vec2<i32>(i32(node & 255u), i32(node >> 8u)), 0);
+  let b = textureLoad(t_cell_runs, vec2<i32>(i32((node + 1u) & 255u), i32((node + 1u) >> 8u)), 0);
+  if (!ray_aabb_overlap(o, d, bitcast<vec3<f32>>(a.xyz), bitcast<vec3<f32>>(b.xyz), t_max)) {
+    return CellTlasStep(0u, 0u, b.w);
+  }
+  let count = a.w >> 24u;
+  if (count == 0u) {
+    return CellTlasStep(0u, 0u, node + 2u);
+  }
+  let first = a.w & 0x00FFFFFFu;
+  return CellTlasStep(first, first + count, b.w);
 }
 
 // True when the ray `o + d * t`, t in [0, seg_t], stays above `top` (plus a margin) in this cell,
@@ -429,26 +517,36 @@ fn mesh_tri_cut_out(tri: GpuMeshTri, u: f32, v: f32) -> bool {
 }
 
 // Instance flags each ray kind rejects (`manifold_assets::bvh::inst_passes_filter`).
-const INST_REJECT_PRIMARY: u32 = INST_FLAG_SHADOW_ONLY;
+const INST_REJECT_PRIMARY: u32 = INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_PRIMARY;
 const INST_REJECT_SHADOW: u32 = INST_FLAG_VIEWMODEL | INST_FLAG_NO_SHADOW;
 const INST_REJECT_SECONDARY: u32 = INST_FLAG_VIEWMODEL | INST_FLAG_NO_SECONDARY | INST_FLAG_SHADOW_ONLY;
 
 // Whether a ray of `job_kind` tests instance `inst` at all (checked before its bounds, so a skipped
-// instance's BVH is never entered). Primary rays skip shadow-only proxies (the G-buffer decides the
-// view-model phase itself); shadow rays skip view models and NO_SHADOW; secondary rays skip view
-// models, NO_SECONDARY and SHADOW_ONLY.
+// instance's BVH is never entered). Primary rays skip shadow-only proxies and NO_PRIMARY (the G-buffer
+// decides the view-model phase itself); shadow rays skip view models and NO_SHADOW; secondary rays skip view
+// models, NO_SECONDARY and SHADOW_ONLY. Every kind also skips an instance whose opacity is not
+// above `walk_opacity_threshold`.
 fn inst_passes_filter(inst: GpuMeshInst, job_kind: u32) -> bool {
   let reject = select(
     select(INST_REJECT_SECONDARY, INST_REJECT_SHADOW, job_kind == JOB_KIND_SHADOW),
     INST_REJECT_PRIMARY,
     job_kind == JOB_KIND_PRIMARY,
   );
-  return (inst.inst_info.z & reject) == 0u;
+  return (inst.inst_info.z & reject) == 0u && mesh_inst_opacity(inst) > walk_opacity_threshold;
 }
 
 // Whether a ray of `job_kind` that reaches triangle `tri` at barycentrics `bary` (weights of
-// vertices 1 and 2) stops there. Every job kind treats alpha cut-outs alike.
+// vertices 1 and 2) stops there. Every job kind treats alpha cut-outs alike; shadow and secondary
+// rays also pass through a material masked from them (`manifold_assets::bvh::tri_passes_filter`).
 fn leaf_accept(tri: GpuMeshTri, bary: vec2<f32>, job_kind: u32) -> bool {
+  let reject = select(
+    select(TRI_FLAG_NO_SECONDARY, TRI_FLAG_NO_SHADOW, job_kind == JOB_KIND_SHADOW),
+    0u,
+    job_kind == JOB_KIND_PRIMARY,
+  );
+  if ((tri.material & reject) != 0u) {
+    return false;
+  }
   return !mesh_tri_cut_out(tri, bary.x, bary.y);
 }
 

@@ -30,17 +30,33 @@ pub const INST_FLAG_SHADOW_ONLY: u32 = 1 << 5;
 pub const INST_FLAG_NO_SECONDARY: u32 = 1 << 6;
 /// The instance carries a sampled emitter material (`INST_FLAG_SAMPLED_EMITTER` in `march.wgsl`).
 pub const INST_FLAG_SAMPLED_EMITTER: u32 = 1 << 7;
-/// Shift of the 4-bit cutout mip level inside `GpuMeshInst::meta[2]` (bits 8-11; bits 12-31 free).
+/// The instance is skipped by camera (G-buffer) rays (`INST_FLAG_NO_PRIMARY` in `march.wgsl`) and
+/// by nothing else: shadow, reflection and GI rays still test it unless their own bit says otherwise.
+pub const INST_FLAG_NO_PRIMARY: u32 = 1 << 12;
+/// The instance's BVH is direction-ordered (`INST_FLAG_ORDERED_BVH` in `march.wgsl`): its
+/// `meta[1]` nodes are [`crate::bvh_ordered::BVH_ORDER_VARIANTS`] copies of one tree, and a walk
+/// enters the copy for the ray's octant ([`crate::bvh_ordered::ordered_bvh_entry`]).
+pub const INST_FLAG_ORDERED_BVH: u32 = 1 << 13;
+/// With [`INST_FLAG_ORDERED_BVH`]: the instance's BVH is [`crate::bvh_clip::CLIPPED_BVH_COPIES`]
+/// copies, eight whose boxes are clipped to where its alpha-cut triangles can stop a ray, then
+/// eight with full boxes for walks at coarse cut-out levels (`INST_FLAG_CLIPPED_BVH` in
+/// `march.wgsl`; see [`crate::bvh_clip`]).
+pub const INST_FLAG_CLIPPED_BVH: u32 = 1 << 14;
+/// Shift of the 4-bit cutout mip level inside `GpuMeshInst::meta[2]` (bits 8-11; bit 12 is
+/// [`INST_FLAG_NO_PRIMARY`], bit 13 [`INST_FLAG_ORDERED_BVH`], bit 14 [`INST_FLAG_CLIPPED_BVH`];
+/// bits 15-31 free).
 pub const INST_CUTOUT_LEVEL_SHIFT: u32 = 8;
-/// Mask of the 4-bit cutout mip level after shifting (`GpuMeshInst::meta[2]`; bits 12-31 free).
+/// Mask of the 4-bit cutout mip level after shifting (`GpuMeshInst::meta[2]`; bits 15-31 free).
 pub const INST_CUTOUT_LEVEL_MASK: u32 = 0xF;
-/// Instance-flag bits a placement's ray mask and `casts_shadow` own (4-6). The frame builder
-/// assigns exactly these bits on every instance of a world placement.
-pub const INST_RAY_MASK_BITS: u32 = INST_FLAG_NO_SHADOW | INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY;
+/// Instance-flag bits a placement's ray mask and `casts_shadow` own (4-6 and 12). The frame
+/// builder assigns exactly these bits on every instance of a world placement.
+pub const INST_RAY_MASK_BITS: u32 =
+    INST_FLAG_NO_SHADOW | INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY | INST_FLAG_NO_PRIMARY;
 
 /// Which rays see a mesh placement ([`crate::starter::MeshPlacement::ray_mask`]). Default: all.
-/// `primary: false` hides the mesh from reflection and GI rays too (it becomes a shadow-only
-/// proxy, [`INST_FLAG_SHADOW_ONLY`]); a mask with no ray at all places nothing.
+/// The three ray kinds are independent, so every combination is a distinct mask: e.g.
+/// [`RayMask::SECONDARY_ONLY`] is a stand-in only reflections and GI see, and
+/// [`RayMask::PRIMARY_ONLY`] a camera-only mesh. A mask with no ray at all places nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RayMask {
     /// Camera (G-buffer) rays.
@@ -62,11 +78,23 @@ impl RayMask {
     pub const SHADOW_ONLY: Self = Self { primary: false, shadow: true, secondary: false };
     pub const NO_SHADOW: Self = Self { primary: true, shadow: false, secondary: true };
     pub const NO_SECONDARY: Self = Self { primary: true, shadow: true, secondary: false };
+    /// Hidden from the camera, seen by shadow, reflection and GI rays: a cheap stand-in for a
+    /// mesh placed [`RayMask::PRIMARY_ONLY`].
+    pub const NO_PRIMARY: Self = Self { primary: false, shadow: true, secondary: true };
+    /// Seen by reflection, GI, near-field, transmission and probe rays only: a cheap stand-in
+    /// for a mesh placed [`RayMask::NO_SECONDARY`].
+    pub const SECONDARY_ONLY: Self = Self { primary: false, shadow: false, secondary: true };
+    /// Seen by the camera only (no shadow, absent from reflections and bounce light).
+    pub const PRIMARY_ONLY: Self = Self { primary: true, shadow: false, secondary: false };
 
     /// `INST_FLAG_*` bits for this mask: `!shadow` -> [`INST_FLAG_NO_SHADOW`]; `!secondary` ->
-    /// [`INST_FLAG_NO_SECONDARY`]; `!primary` -> [`INST_FLAG_SHADOW_ONLY`] |
-    /// [`INST_FLAG_NO_SECONDARY`].
+    /// [`INST_FLAG_NO_SECONDARY`]; `!primary` -> [`INST_FLAG_NO_PRIMARY`]. The one exception is
+    /// exactly [`RayMask::SHADOW_ONLY`], which keeps its older encoding [`INST_FLAG_SHADOW_ONLY`] |
+    /// [`INST_FLAG_NO_SECONDARY`] (the same rays, and the flag the renderer keys shadow proxies on).
     pub fn inst_flags(self) -> u32 {
+        if self == Self::SHADOW_ONLY {
+            return INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY;
+        }
         let mut flags = 0u32;
         if !self.shadow {
             flags |= INST_FLAG_NO_SHADOW;
@@ -75,14 +103,14 @@ impl RayMask {
             flags |= INST_FLAG_NO_SECONDARY;
         }
         if !self.primary {
-            flags |= INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY;
+            flags |= INST_FLAG_NO_PRIMARY;
         }
         flags
     }
 
     /// `false` when no ray sees it (the frame builder skips the placement).
     pub fn any(self) -> bool {
-        self.primary || self.shadow
+        self.primary || self.shadow || self.secondary
     }
 }
 
@@ -105,13 +133,13 @@ impl RayKind {
 }
 
 /// CPU twin of `inst_passes_filter` in `march.wgsl` for instance flags `flags` (`meta[2]`):
-/// primary rays skip [`INST_FLAG_SHADOW_ONLY`]; shadow rays skip [`INST_FLAG_VIEWMODEL`] and
+/// primary rays skip [`INST_FLAG_SHADOW_ONLY`] and [`INST_FLAG_NO_PRIMARY`]; shadow rays skip [`INST_FLAG_VIEWMODEL`] and
 /// [`INST_FLAG_NO_SHADOW`]; secondary rays skip [`INST_FLAG_VIEWMODEL`],
 /// [`INST_FLAG_NO_SECONDARY`] and [`INST_FLAG_SHADOW_ONLY`]. (View models for primary rays are
 /// the G-buffer's separate phase, [`cpu_ray_view_model`].)
 pub fn inst_passes_filter(flags: u32, kind: RayKind) -> bool {
     let reject = match kind {
-        RayKind::Primary => INST_FLAG_SHADOW_ONLY,
+        RayKind::Primary => INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_PRIMARY,
         RayKind::Shadow => INST_FLAG_VIEWMODEL | INST_FLAG_NO_SHADOW,
         RayKind::Secondary => INST_FLAG_VIEWMODEL | INST_FLAG_NO_SECONDARY | INST_FLAG_SHADOW_ONLY,
     };
@@ -123,8 +151,27 @@ pub const TRI_MATERIAL_SHIFT: u32 = 16;
 pub const TRI_MATERIAL_MASK: u32 = 0xFFF;
 /// Triangle belongs to a transmissive material (`GpuMeshTri::material` bit 28).
 pub const TRI_FLAG_TRANSMISSIVE: u32 = 1 << 28;
-/// Triangle uses hashed alpha cutout (`GpuMeshTri::material` bit 29; bits 30-31 reserved).
+/// Triangle uses hashed alpha cutout (`GpuMeshTri::material` bit 29).
 pub const TRI_FLAG_HASHED_ALPHA: u32 = 1 << 29;
+/// Shadow rays pass through the triangle (`GpuMeshTri::material` bit 30), set from
+/// [`crate::MeshMaterial::casts_shadow`]`: false`. The per-material twin of [`INST_FLAG_NO_SHADOW`].
+pub const TRI_FLAG_NO_SHADOW: u32 = 1 << 30;
+/// Reflection, GI and probe rays pass through the triangle (`GpuMeshTri::material` bit 31), set
+/// from [`crate::MeshMaterial::visible_to_secondary`]`: false`. The per-material twin of
+/// [`INST_FLAG_NO_SECONDARY`].
+pub const TRI_FLAG_NO_SECONDARY: u32 = 1 << 31;
+
+/// CPU twin of the ray-kind part of `leaf_accept` in `march.wgsl`: whether a ray of `kind` can
+/// stop at a triangle whose `GpuMeshTri::material` word is `material` ([`TRI_FLAG_NO_SHADOW`],
+/// [`TRI_FLAG_NO_SECONDARY`]). Camera rays see every triangle.
+pub fn tri_passes_filter(material: u32, kind: RayKind) -> bool {
+    let reject = match kind {
+        RayKind::Primary => 0,
+        RayKind::Shadow => TRI_FLAG_NO_SHADOW,
+        RayKind::Secondary => TRI_FLAG_NO_SECONDARY,
+    };
+    (material & reject) == 0
+}
 /// How far (cells, along the primary ray from the eye) a view-model instance is drawn
 /// (`VIEW_MODEL_REACH` in `march.wgsl`). Its hits within this distance win over any wall.
 pub const VIEW_MODEL_REACH: f32 = 1.5;
@@ -297,7 +344,7 @@ impl GpuMeshTri {
     }
 }
 
-/// 96-byte cell-local 3D mesh instance referencing a posed BVH in [`MeshGpuFrame`].
+/// 112-byte cell-local 3D mesh instance referencing a posed BVH in [`MeshGpuFrame`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct GpuMeshInst {
@@ -311,6 +358,10 @@ pub struct GpuMeshInst {
     /// `[mesh_id, bvh node count, INST_FLAG_* bits, index of the instance's first triangle in
     /// the frame]` (`inst_info` in WGSL).
     pub meta: [u32; 4],
+    /// Per-instance words (`inst_extra` in WGSL); all zero is the neutral value. `[0]` is the
+    /// packed tint and opacity ([`crate::inst_tint::pack_inst_tint`]; `0` = untinted, opaque);
+    /// `[1..4]` are reserved and must be zero.
+    pub extra: [u32; 4],
 }
 
 /// Triangle count and BVH-to-mesh permutation for one dynamic-tail posed BVH referenced by a
@@ -639,6 +690,8 @@ impl MeshGpuFrame {
                             leaf_tris += leaf;
                         }
                     }
+                    // Every direction-ordered (or clipped) copy of the tree names each leaf once.
+                    leaf_tris /= crate::bvh_clip::bvh_copies(inst.meta[2]) as usize;
                     leaf_end.max(inst.meta[3] as usize + leaf_tris) <= max_tris
                 });
                 if has_keys && keep {
@@ -730,14 +783,25 @@ pub fn build_bvh(tris: &[GpuMeshTri]) -> BuiltBvh {
         return BuiltBvh::empty();
     }
     let boxes: Vec<([f32; 3], [f32; 3])> = tris.iter().map(|t| t.aabb()).collect();
+    let cents: Vec<[f32; 3]> = tris.iter().map(|t| t.centroid()).collect();
+    build_bvh_over_boxes(tris, &boxes, cents)
+}
+
+/// [`build_bvh`] with `boxes[i]` and `cents[i]` standing for triangle `i`'s box and centroid
+/// (`crate::bvh_clip` passes the part of each triangle a ray can stop on). An empty box (`min >
+/// max`) adds nothing to its leaf's box.
+pub(crate) fn build_bvh_over_boxes(
+    tris: &[GpuMeshTri],
+    boxes: &[([f32; 3], [f32; 3])],
+    mut cents: Vec<[f32; 3]>,
+) -> BuiltBvh {
+    if tris.is_empty() {
+        return BuiltBvh::empty();
+    }
     // Non-finite centroids (degenerate input) are pinned to 0 so they cannot poison the bins.
-    let cents: Vec<[f32; 3]> = tris
-        .iter()
-        .map(|t| {
-            let c = t.centroid();
-            [0, 1, 2].map(|a| if c[a].is_finite() { c[a] } else { 0.0 })
-        })
-        .collect();
+    for c in &mut cents {
+        *c = c.map(|v| if v.is_finite() { v } else { 0.0 });
+    }
     let mut indices: Vec<u32> = (0..tris.len() as u32).collect();
     let mut arena: Vec<BuildNode> = Vec::with_capacity(tris.len() * 2);
     arena.push(BuildNode { lo: EMPTY_LO, hi: EMPTY_HI, first: 0, count: 0, left: 0, right: 0 });
@@ -1625,6 +1689,7 @@ pub fn make_gpu_mesh_inst(
         c2l_row1: [r1[0], r1[1], r1[2], t1],
         c2l_row2: [r2[0], r2[1], r2[2], t2],
         meta: [mesh_id as u32, node_count, flags, first_tri],
+        extra: [0; 4],
     }
 }
 
@@ -1694,6 +1759,7 @@ pub fn make_gpu_mesh_inst_tilted(
         c2l_row1: [rows[1][0], rows[1][1], rows[1][2], t[1]],
         c2l_row2: [rows[2][0], rows[2][1], rows[2][2], t[2]],
         meta: [mesh_id as u32, node_count, flags, first_tri],
+        extra: [0; 4],
     }
 }
 
@@ -1748,6 +1814,7 @@ pub struct CpuMeshHit {
     pub t: f32,
     /// Shading normal in the cell chart, facing the ray.
     pub normal: [f32; 3],
+    /// sRGB-encoded base colour factor of the triangle, times the instance's tint.
     pub albedo: [f32; 3],
     pub rough: f32,
     pub emissive: f32,
@@ -1906,7 +1973,9 @@ fn tri_cut_out_at_level(
 }
 
 /// CPU ray-BVH intersection inside `cell` (mathematical twin of GPU BVH traversal), without
-/// textures: alpha cutouts use the base-colour alpha only. See [`cpu_ray_mesh_in_cell_textured`].
+/// textures: alpha cutouts use the base-colour alpha only (but the clipped boxes of a pooled
+/// alpha-card mesh, [`crate::bvh_clip`], still leave out the parts its texture makes transparent).
+/// See [`cpu_ray_mesh_in_cell_textured`].
 pub fn cpu_ray_mesh_in_cell(
     frame: &MeshGpuFrame,
     cell: CellId,
@@ -1980,7 +2049,7 @@ pub fn cpu_ray_mesh_in_cell_kind<L: AsRef<[u8]>>(
         ray_d,
         t_max,
         |inst| inst.cell == cell && inst.meta[2] & INST_FLAG_VIEWMODEL == 0 && inst_passes_filter(inst.meta[2], kind),
-        |tri, _inst, u, v| tri_cut_out_layers(tri, textures, large, u, v),
+        |tri, _inst, u, v| !tri_passes_filter(tri.material, kind) || tri_cut_out_layers(tri, textures, large, u, v),
     )
 }
 
@@ -2002,7 +2071,10 @@ pub fn cpu_ray_mesh_in_cell_cutout(
         ray_d,
         t_max,
         |inst| inst.cell == cell && inst.meta[2] & INST_FLAG_VIEWMODEL == 0 && inst_passes_filter(inst.meta[2], kind),
-        |tri, inst, u, v| tri_cut_out_at_level(tri, alpha, u, v, inst_cutout_level(inst.meta[2])),
+        |tri, inst, u, v| {
+            !tri_passes_filter(tri.material, kind)
+                || tri_cut_out_at_level(tri, alpha, u, v, inst_cutout_level(inst.meta[2]))
+        },
     )
 }
 
@@ -2052,7 +2124,7 @@ fn cpu_ray_instances(
     let mut best: Option<CpuMeshHit> = None;
 
     for (inst_i, inst) in frame.instances.iter().enumerate() {
-        if !keep(inst) {
+        if !keep(inst) || !crate::inst_tint::inst_is_solid(inst) {
             continue;
         }
         if !ray_aabb_intersects(ray_o, ray_d, inst.cell_aabb_min, inst.cell_aabb_max, best_t) {
@@ -2078,7 +2150,7 @@ fn cpu_ray_instances(
             ])
         };
 
-        let mut node_idx = inst.bvh_root;
+        let mut node_idx = crate::bvh_ordered::ordered_bvh_entry(inst, ld);
         while node_idx != BVH_SENTINEL && (node_idx as usize) < frame.node_count() {
             let Some(node) = frame.node(node_idx) else {
                 break;
@@ -2111,7 +2183,7 @@ fn cpu_ray_instances(
                 best = Some(CpuMeshHit {
                     t: t_hit,
                     normal,
-                    albedo: [rgba[0], rgba[1], rgba[2]],
+                    albedo: crate::inst_tint::tinted_rgb(inst, [rgba[0], rgba[1], rgba[2]]),
                     rough,
                     emissive,
                     inst_idx: inst_i as u32,
@@ -2652,6 +2724,9 @@ pub(crate) fn transform_emissive_local(
 /// [`INST_FLAG_SAMPLED_EMITTER`] on matching instances. Frames built by
 /// [`crate::AssetRegistry::build_gpu_frame_with_clips`] populate `emissive_lights` automatically.
 pub fn extract_emissive_lights_for_frame(frame: &mut MeshGpuFrame, materials: &[GpuMeshMaterial]) {
+    // As the frame builder: only a placement seen by camera and secondary rays is a sampled light.
+    const EMITTER_SKIP_FLAGS: u32 =
+        INST_FLAG_VIEWMODEL | INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY | INST_FLAG_NO_PRIMARY;
     frame.emissive_lights.clear();
     let total_tris = frame.tri_count();
     let mut no_tex = |_: u32| [1.0f32; 3];
@@ -2659,7 +2734,7 @@ pub fn extract_emissive_lights_for_frame(frame: &mut MeshGpuFrame, materials: &[
     let mut by_bvh: std::collections::HashMap<(u32, u32), Vec<EmissiveMeshLocal>> = std::collections::HashMap::new();
     for inst in &frame.instances {
         let flags = inst.meta[2];
-        if (flags & (INST_FLAG_VIEWMODEL | INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY)) != 0 {
+        if (flags & EMITTER_SKIP_FLAGS) != 0 {
             continue;
         }
         let bvh_root = inst.bvh_root;
@@ -2692,7 +2767,7 @@ pub fn extract_emissive_lights_for_frame(frame: &mut MeshGpuFrame, materials: &[
     for inst in &mut frame.instances {
         inst.meta[2] &= !INST_FLAG_SAMPLED_EMITTER;
         let flags = inst.meta[2];
-        if (flags & (INST_FLAG_VIEWMODEL | INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY)) != 0 {
+        if (flags & EMITTER_SKIP_FLAGS) != 0 {
             continue;
         }
         let Some(locals) = by_bvh.get(&(inst.bvh_root, inst.meta[3])) else {
@@ -3465,6 +3540,7 @@ mod tests {
             c2l_row1: [0.0; 4],
             c2l_row2: [0.0; 4],
             meta: [0; 4],
+            extra: [0; 4],
         };
         assert!(invert_c2l(&singular).is_none());
     }

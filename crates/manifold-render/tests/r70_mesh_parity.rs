@@ -276,6 +276,7 @@ fn inst_with(cell: u32, mesh_id: u32, first_tri: u32) -> GpuMeshInst {
         c2l_row1: [0.0, 1.0, 0.0, 0.0],
         c2l_row2: [0.0, 0.0, 1.0, 0.0],
         meta: [mesh_id, 1, 0, first_tri],
+        extra: [0; 4],
     }
 }
 

@@ -495,6 +495,7 @@ pub(crate) fn build_surface_point(p: &Prepared<'_>, hit: &TraceHit, view_dir: [f
             if mat_id == 0 || mat_id >= scene.mesh_materials.len() {
                 let material_fallback = mat_id != 0;
                 let rgba = unpack_rgba8(tri.rgba);
+                let rgba = manifold_assets::inst_tint::tinted_rgb(inst, [rgba[0], rgba[1], rgba[2]]);
                 let mut base = [srgb_to_linear(rgba[0]), srgb_to_linear(rgba[1]), srgb_to_linear(rgba[2])];
                 if let Some(tex) = sample_mesh_layer(scene, tri.tex_layer, uv, Encoding::Srgb, &mut missing_layers) {
                     base = [base[0] * tex[0], base[1] * tex[1], base[2] * tex[2]];
@@ -519,6 +520,7 @@ pub(crate) fn build_surface_point(p: &Prepared<'_>, hit: &TraceHit, view_dir: [f
             } else {
                 let m = &scene.mesh_materials[mat_id];
                 let rgba = unpack_rgba8(tri.rgba);
+                let rgba = manifold_assets::inst_tint::tinted_rgb(inst, [rgba[0], rgba[1], rgba[2]]);
                 let mut base = [srgb_to_linear(rgba[0]), srgb_to_linear(rgba[1]), srgb_to_linear(rgba[2])];
                 let base_word = if m.layers[0] != NO_MESH_TEX { m.layers[0] } else { tri.tex_layer };
                 if let Some(tex) = sample_mesh_layer(scene, base_word, uv, Encoding::Srgb, &mut missing_layers) {
@@ -720,6 +722,10 @@ fn trace_shadow_transmittance(
 
                 // Evaluate base colour (factor x optional base texture) at the hit UV.
                 let rgba = unpack_rgba8(tri.rgba);
+                let rgba = manifold_assets::inst_tint::tinted_rgb(
+                    &meshes.instances[inst_idx as usize],
+                    [rgba[0], rgba[1], rgba[2]],
+                );
                 let mut base = [srgb_to_linear(rgba[0]), srgb_to_linear(rgba[1]), srgb_to_linear(rgba[2])];
                 let base_word = if m.layers[0] != NO_MESH_TEX { m.layers[0] } else { tri.tex_layer };
                 if base_word != NO_MESH_TEX

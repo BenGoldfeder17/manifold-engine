@@ -184,7 +184,7 @@ fn secondary_mesh_surface(hit: PendingHit) -> SecondarySurface {
     dot(inst.c2l_row2.xyz, hit.pos) + inst.c2l_row2.w,
   );
   let bary = mesh_tri_bary(tri, p_local);
-  var col = unpack_rgba8_wgsl(tri.rgba).rgb;
+  var col = unpack_rgba8_wgsl(tri.rgba).rgb * mesh_inst_tint(inst);
   if (tri.tex_layer != NO_MESH_TEX) {
     let uv = mesh_tri_uv(tri, bary.x, bary.y);
     col = col * secondary_mesh_texel(inst, tri, uv, pending_cone(hit)).rgb;
@@ -254,7 +254,7 @@ fn glass_shadow_step(
   let f0 = ior_to_f0(ior);
   let inst = mesh_insts[inst_idx];
 
-  var col = unpack_rgba8_wgsl(tri.rgba).rgb;
+  var col = unpack_rgba8_wgsl(tri.rgba).rgb * mesh_inst_tint(inst);
   let base_word = select(tri.tex_layer, m.layers.x, m.layers.x != NO_MESH_TEX);
   if (base_word != NO_MESH_TEX) {
     let p_local = vec3<f32>(

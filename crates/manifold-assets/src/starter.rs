@@ -75,8 +75,11 @@ use std::sync::Arc;
 /// authored = true
 /// grain = "off"                 # "auto" | "on" | "off"
 /// transmission = 0.0            # 0..1
+/// translucency = 0.35           # 0..1, back-lit foliage (physical shading)
 /// subsurface = "none"           # "none" | "skin" | "wax" | "marble"
 /// normal_convention = "opengl"  # "gl" | "opengl" | "dx" | "directx"
+/// casts_shadow = true           # false: shadow rays pass through this material
+/// secondary = true              # false: reflection / GI / probe rays pass through it
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MeshMaterialKeys {
@@ -87,12 +90,24 @@ pub struct MeshMaterialKeys {
     pub grain: Option<crate::mesh_material::GrainMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transmission: Option<f32>,
+    /// Back-lit foliage translucency in `0..=1` ([`crate::MeshMaterial::translucency`]): the share
+    /// of light a thin leaf or petal lets through to its far side. Shaded by the physical model
+    /// only; ignored on a transmissive (glass) material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translucency: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subsurface: Option<crate::mesh_material::SubsurfaceClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normal_convention: Option<crate::mesh_material::MeshNormalConvention>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampled_emitter: Option<bool>,
+    /// `false`: shadow rays pass through this material ([`crate::MeshMaterial::casts_shadow`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub casts_shadow: Option<bool>,
+    /// `false`: reflection, GI and probe rays pass through this material
+    /// ([`crate::MeshMaterial::visible_to_secondary`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary: Option<bool>,
     /// Keys this engine does not know (kept on round-trip, warned about).
     #[serde(flatten)]
     pub unknown: std::collections::BTreeMap<String, toml::Value>,
@@ -113,6 +128,9 @@ pub fn apply_material_keys(mesh: &mut MeshAsset, keys: &[MeshMaterialKeys]) -> V
         if let Some(v) = mk.transmission {
             m.transmission = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
         }
+        if let Some(v) = mk.translucency {
+            m.translucency = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        }
         if let Some(v) = mk.subsurface {
             m.subsurface = v;
         }
@@ -121,6 +139,12 @@ pub fn apply_material_keys(mesh: &mut MeshAsset, keys: &[MeshMaterialKeys]) -> V
         }
         if let Some(v) = mk.sampled_emitter {
             m.sampled_emitter = v;
+        }
+        if let Some(v) = mk.casts_shadow {
+            m.casts_shadow = v;
+        }
+        if let Some(v) = mk.secondary {
+            m.visible_to_secondary = v;
         }
     };
     for mk in keys {
@@ -187,6 +211,23 @@ pub struct MeshManifestEntry {
     /// (`assets/source/<slug>/..`); kept for re-imports, never loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// LOD chain: meshes drawn instead of this one from a distance on, nearest level first
+    /// (`lods = [{ mesh = "pine_far", distance = 14.0 }, { mesh = "pine_card", distance = 40.0 }]`).
+    /// See [`AssetRegistry::set_mesh_lods`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lods: Vec<crate::MeshLod>,
+    /// Mesh that casts this mesh's shadow instead of it ([`AssetRegistry::set_shadow_proxy`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_proxy: Option<String>,
+    /// Mesh that reflection, GI and probe rays see instead of this one
+    /// ([`AssetRegistry::set_secondary_proxy`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_proxy: Option<String>,
+    /// Force the direction-ordered BVH on or off for this mesh
+    /// ([`AssetRegistry::set_ordered_bvh`]); without the key, meshes with alpha cut-out
+    /// triangles get one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordered_bvh: Option<bool>,
 }
 
 impl Default for MeshManifestEntry {
@@ -206,6 +247,10 @@ impl Default for MeshManifestEntry {
             group: None,
             materials: Vec::new(),
             source: None,
+            lods: Vec::new(),
+            shadow_proxy: None,
+            secondary_proxy: None,
+            ordered_bvh: None,
         }
     }
 }
@@ -623,10 +668,18 @@ pub struct AssetRegistry {
     pub root_dir: Option<PathBuf>,
     meshes: Vec<MeshAsset>,
     mesh_lookup: HashMap<String, usize>,
+    /// Identity the [`crate::MeshHandle`]s of this registry carry (shared by its clones).
+    handle_uid: u64,
     /// Split mesh groups (`<slug>` -> `["<slug>__0", "<slug>__1", ...]`), expanded transparently in
     /// [`AssetRegistry::build_gpu_frame`] / [`AssetRegistry::build_gpu_frame_with_clips`].
     mesh_groups: HashMap<String, Vec<String>>,
     shadow_proxies: HashMap<usize, usize>,
+    /// Mesh index -> the mesh reflection, GI and probe rays see in its place.
+    secondary_proxies: HashMap<usize, usize>,
+    /// Mesh index -> its LOD chain as `(distance, mesh index)`, distances ascending.
+    mesh_lods: HashMap<usize, Vec<(f32, usize)>>,
+    /// Mesh index -> direction-ordered BVH forced on or off ([`AssetRegistry::set_ordered_bvh`]).
+    ordered_bvh: HashMap<usize, bool>,
     /// GPU mesh texture array layers (each mesh's own layers start at its `tex_base`, shared with
     /// [`MeshAsset::textures`] via `Arc`).
     pub mesh_textures: Vec<Arc<[u8]>>,
@@ -749,6 +802,20 @@ pub struct MeshPlacement<'a> {
     /// Non-zero keys track the instance's previous local-to-cell transform per cell across frames
     /// so primary hits carry exact object-space motion vectors. Ignored for view models.
     pub motion_key: u64,
+    /// Colour multiplied into the mesh's base colour (default `[1.0; 3]`, no change). Each
+    /// component is `0.0..=2.0` and multiplies the sRGB-encoded base colour, as a glTF base
+    /// colour factor does here; the result is clamped to a valid albedo, so values above 1
+    /// brighten dark colours but cannot exceed white. Emission is not tinted. A non-finite or
+    /// negative component counts as 1. Per placement, so many placements of one mesh still
+    /// share its geometry.
+    pub tint: [f32; 3],
+    /// Opacity in `0.0..=1.0` (default `1.0`). Below 1 the camera sees the mesh as a stochastic
+    /// cut-out: each pixel either hits it or passes through, with a pattern that changes every
+    /// frame, which TSR blends over the frames into a steady translucency with a fine fixed
+    /// grain left (without a temporal upscaler the mesh looks dithered). Shadow, reflection, GI and probe rays, and the CPU tracers, do not dither:
+    /// they treat the mesh as solid at `0.5` and above and pass through it below. `0.0` places
+    /// nothing. A non-finite value counts as 1.
+    pub opacity: f32,
 }
 
 impl Default for MeshPlacement<'_> {
@@ -766,6 +833,8 @@ impl Default for MeshPlacement<'_> {
             ray_mask: crate::bvh::RayMask::ALL,
             view_model: false,
             motion_key: 0,
+            tint: [1.0; 3],
+            opacity: 1.0,
         }
     }
 }
@@ -822,8 +891,12 @@ impl AssetRegistry {
             root_dir: None,
             meshes: builtins,
             mesh_lookup,
+            handle_uid: crate::mesh_handle::next_registry_uid(),
             mesh_groups: HashMap::new(),
             shadow_proxies: HashMap::new(),
+            secondary_proxies: HashMap::new(),
+            mesh_lods: HashMap::new(),
+            ordered_bvh: HashMap::new(),
             mesh_textures: Vec::new(),
             materials: builtin_material_defs(),
             custom_pbr_layers: Vec::new(),
@@ -867,8 +940,12 @@ impl AssetRegistry {
             root_dir: None,
             meshes: Vec::new(),
             mesh_lookup: HashMap::new(),
+            handle_uid: crate::mesh_handle::next_registry_uid(),
             mesh_groups: HashMap::new(),
             shadow_proxies: HashMap::new(),
+            secondary_proxies: HashMap::new(),
+            mesh_lods: HashMap::new(),
+            ordered_bvh: HashMap::new(),
             mesh_textures: Vec::new(),
             materials: Vec::new(),
             custom_pbr_layers: Vec::new(),
@@ -1191,6 +1268,34 @@ impl AssetRegistry {
             }
         }
         reg.load_custom_vfx(assets_dir);
+
+        // LOD chains and ray proxies of `assets.toml`, once every mesh they may name is loaded
+        // (in id order, so the warnings come out the same every run).
+        let mut linked: Vec<&MeshManifestEntry> = manifest_mesh_meta
+            .values()
+            .filter(|e| {
+                !e.lods.is_empty() || e.shadow_proxy.is_some() || e.secondary_proxy.is_some() || e.ordered_bvh.is_some()
+            })
+            .collect();
+        linked.sort_by(|a, b| a.id.cmp(&b.id));
+        for entry in linked {
+            let mut problems = Vec::new();
+            if !entry.lods.is_empty() {
+                problems.extend(reg.set_mesh_lods(&entry.id, &entry.lods).err());
+            }
+            if let Some(proxy) = entry.shadow_proxy.as_deref() {
+                problems.extend(reg.set_shadow_proxy(&entry.id, Some(proxy)).err());
+            }
+            if let Some(proxy) = entry.secondary_proxy.as_deref() {
+                problems.extend(reg.set_secondary_proxy(&entry.id, Some(proxy)).err());
+            }
+            if entry.ordered_bvh.is_some() {
+                problems.extend(reg.set_ordered_bvh(&entry.id, entry.ordered_bvh).err());
+            }
+            for problem in problems {
+                reg.warn(format!("assets.toml: mesh '{}': {problem} (key ignored)", entry.id));
+            }
+        }
         reg
     }
 
@@ -1201,6 +1306,19 @@ impl AssetRegistry {
 
     pub fn mesh_index(&self, id: &str) -> Option<u16> {
         self.mesh_lookup.get(id).map(|&i| i as u16)
+    }
+
+    /// A `Copy` handle to mesh `id` of this registry (`None` for an unknown id), for code that
+    /// names the same mesh every frame without building a `String` (`ExtraMesh::mesh`).
+    pub fn mesh_handle(&self, id: &str) -> Option<crate::MeshHandle> {
+        let &idx = self.mesh_lookup.get(id)?;
+        Some(crate::MeshHandle { registry: self.handle_uid, index: idx as u32 })
+    }
+
+    /// The mesh `handle` names; `None` when the handle came from another registry (see
+    /// [`crate::MeshHandle`]).
+    pub fn mesh_by_handle(&self, handle: crate::MeshHandle) -> Option<&MeshAsset> {
+        (handle.registry == self.handle_uid).then(|| self.meshes.get(handle.index())).flatten()
     }
 
     /// Chunk mesh ids registered under split group `id` (`<id>__0`, `<id>__1`, ...), or an empty
@@ -1709,8 +1827,10 @@ impl AssetRegistry {
         if pushed_materials {
             self.mesh_materials_revision += 1;
         }
-        if has_own_layers || assigned_ids {
-            // The cached rest pose holds absolute layers and material ids: rebuild it.
+        let masked_material = mesh.materials.iter().any(|m| !m.casts_shadow || !m.visible_to_secondary);
+        if has_own_layers || assigned_ids || masked_material {
+            // The cached rest pose holds absolute layers, material ids and per-material ray-mask
+            // bits: rebuild it.
             mesh.rest_bvh = mesh.compute_rest_bvh();
         }
         if replace {
@@ -1763,6 +1883,163 @@ impl AssetRegistry {
         let &idx = self.mesh_lookup.get(mesh_id)?;
         let &pidx = self.shadow_proxies.get(&idx)?;
         self.meshes.get(pidx).map(|m| m.id.as_str())
+    }
+
+    /// Secondary-ray proxy for `mesh_id`: with `Some(proxy_id)`, every placement of the mesh that
+    /// secondary rays see is hidden from them ([`crate::bvh::RayMask::secondary`] off) and
+    /// `proxy_id` is placed at the same pose, seen only by reflection, GI, near-field,
+    /// transmission and probe rays ([`crate::bvh::RayMask::SECONDARY_ONLY`]), with the placement's
+    /// tint and opacity. A cheap stand-in (a few opaque boxes, one alpha card) keeps an expensive
+    /// mesh in water reflections and bounce light without those rays walking its full detail.
+    /// When the mesh's shadow proxy is the same mesh, one proxy placement serves both
+    /// ([`crate::bvh::RayMask::NO_PRIMARY`]). `None` removes it. Errors: either id unknown, or
+    /// `proxy_id == mesh_id`. A proxy's own proxy is not followed. A proxied placement is not
+    /// extracted as an emissive area light.
+    pub fn set_secondary_proxy(&mut self, mesh_id: &str, proxy_id: Option<&str>) -> Result<(), String> {
+        let Some(&idx) = self.mesh_lookup.get(mesh_id) else {
+            return Err(format!("unknown mesh '{mesh_id}'"));
+        };
+        match proxy_id {
+            None => {
+                self.secondary_proxies.remove(&idx);
+                Ok(())
+            }
+            Some(pid) => {
+                if pid == mesh_id {
+                    return Err(format!("mesh '{mesh_id}' cannot be its own secondary proxy"));
+                }
+                let Some(&pidx) = self.mesh_lookup.get(pid) else {
+                    return Err(format!("unknown secondary proxy mesh '{pid}'"));
+                };
+                self.secondary_proxies.insert(idx, pidx);
+                Ok(())
+            }
+        }
+    }
+
+    /// Secondary-ray proxy mesh id registered for `mesh_id`, if any.
+    pub fn secondary_proxy(&self, mesh_id: &str) -> Option<&str> {
+        let &idx = self.mesh_lookup.get(mesh_id)?;
+        let &pidx = self.secondary_proxies.get(&idx)?;
+        self.meshes.get(pidx).map(|m| m.id.as_str())
+    }
+
+    /// LOD chain of `mesh_id`: from each level's `distance` (cells from the view's camera) on,
+    /// that level's mesh is drawn instead of `mesh_id`, until the next level's distance. An
+    /// impostor is simply the last level (a mesh of a few alpha cards). An empty list removes the
+    /// chain. `GameSession` applies the chain to NPCs, actors and `extra_meshes`
+    /// ([`AssetRegistry::lod_mesh`] does the lookup for other callers); the frame builder itself
+    /// places exactly the mesh a [`MeshPlacement`] names.
+    ///
+    /// Errors (nothing is changed): an unknown id, a level naming `mesh_id` itself, a distance
+    /// that is not a positive finite number, distances not strictly ascending, or more than
+    /// [`crate::MAX_MESH_LODS`] levels. A level's own chain is not followed.
+    pub fn set_mesh_lods(&mut self, mesh_id: &str, lods: &[crate::MeshLod]) -> Result<(), String> {
+        let Some(&idx) = self.mesh_lookup.get(mesh_id) else {
+            return Err(format!("unknown mesh '{mesh_id}'"));
+        };
+        if lods.len() > crate::MAX_MESH_LODS {
+            return Err(format!(
+                "mesh '{mesh_id}': {} LOD levels, at most {} are allowed",
+                lods.len(),
+                crate::MAX_MESH_LODS
+            ));
+        }
+        let mut chain = Vec::with_capacity(lods.len());
+        let mut prev = 0.0f32;
+        for lod in lods {
+            if lod.mesh == mesh_id {
+                return Err(format!("mesh '{mesh_id}' cannot be its own LOD"));
+            }
+            let Some(&lidx) = self.mesh_lookup.get(lod.mesh.as_str()) else {
+                return Err(format!("mesh '{mesh_id}': unknown LOD mesh '{}'", lod.mesh));
+            };
+            if !(lod.distance.is_finite() && lod.distance > 0.0) {
+                return Err(format!(
+                    "mesh '{mesh_id}': LOD '{}' distance {} is not a positive number",
+                    lod.mesh, lod.distance
+                ));
+            }
+            if lod.distance <= prev {
+                return Err(format!(
+                    "mesh '{mesh_id}': LOD '{}' distance {} is not above the previous level's {prev}",
+                    lod.mesh, lod.distance
+                ));
+            }
+            prev = lod.distance;
+            chain.push((lod.distance, lidx));
+        }
+        if chain.is_empty() {
+            self.mesh_lods.remove(&idx);
+        } else {
+            self.mesh_lods.insert(idx, chain);
+        }
+        Ok(())
+    }
+
+    /// The LOD chain registered for `mesh_id` (empty when it has none or is unknown).
+    pub fn mesh_lods(&self, mesh_id: &str) -> Vec<crate::MeshLod> {
+        let chain = self.mesh_lookup.get(mesh_id).and_then(|idx| self.mesh_lods.get(idx));
+        chain
+            .into_iter()
+            .flatten()
+            .filter_map(|&(distance, i)| Some(crate::MeshLod { mesh: self.meshes.get(i)?.id.clone(), distance }))
+            .collect()
+    }
+
+    /// The mesh to draw for `mesh` seen from `distance` cells away: `mesh` itself without a chain
+    /// or nearer than its first level, else the level that applies. `distance: None` means
+    /// "farther than anything measured" and gives the last level.
+    pub fn lod_mesh<'a>(&'a self, mesh: &'a MeshAsset, distance: Option<f32>) -> &'a MeshAsset {
+        let chain = self.mesh_lookup.get(mesh.id.as_str()).and_then(|idx| self.mesh_lods.get(idx));
+        let Some(chain) = chain else {
+            return mesh;
+        };
+        crate::mesh_lod::lod_level(chain.iter().map(|&(d, _)| d), distance)
+            .and_then(|level| self.meshes.get(chain[level].1))
+            .unwrap_or(mesh)
+    }
+
+    /// Direction-ordered BVH of `mesh_id` ([`crate::bvh_ordered`]): `Some(true)` / `Some(false)`
+    /// force it on or off, `None` restores the default, which orders the BVH of a static mesh
+    /// that has alpha cut-out triangles (foliage cards), where rays cross many overlapping boxes.
+    /// An ordered BVH lets a ray reach the near side of the mesh first whatever its direction,
+    /// for eight times the mesh's BVH nodes in memory (32 bytes each); animated meshes and trees
+    /// with more than [`crate::bvh_ordered::ORDERED_BVH_MAX_NODES`] nodes are never ordered.
+    /// Takes effect in the next frame built. Error: an unknown id.
+    pub fn set_ordered_bvh(&mut self, mesh_id: &str, ordered: Option<bool>) -> Result<(), String> {
+        let Some(&idx) = self.mesh_lookup.get(mesh_id) else {
+            return Err(format!("unknown mesh '{mesh_id}'"));
+        };
+        let before = self.ordered_bvh.get(&idx).copied();
+        match ordered {
+            Some(on) => self.ordered_bvh.insert(idx, on),
+            None => self.ordered_bvh.remove(&idx),
+        };
+        if before != ordered {
+            // The pooled copy of the mesh's nodes has the old layout.
+            self.invalidate_mesh_geometry(idx);
+        }
+        Ok(())
+    }
+
+    /// Whether the rest BVH `bvh` of mesh `idx` goes into the pool direction-ordered.
+    fn wants_ordered_bvh(&self, idx: usize, bvh: &crate::bvh::BuiltBvh) -> bool {
+        match self.ordered_bvh.get(&idx) {
+            Some(&forced) => forced,
+            None => bvh.tris.iter().any(|t| t.alpha_cutoff() > 0.0),
+        }
+    }
+
+    /// Whether `mesh` has a LOD chain.
+    pub fn has_mesh_lods(&self, mesh: &MeshAsset) -> bool {
+        self.mesh_lookup.get(mesh.id.as_str()).is_some_and(|idx| self.mesh_lods.contains_key(idx))
+    }
+
+    /// The largest distance of any registered LOD level (`0.0` without chains): how far a caller
+    /// has to measure to pick every level.
+    pub fn max_lod_distance(&self) -> f32 {
+        self.mesh_lods.values().filter_map(|c| c.last()).map(|&(d, _)| d).fold(0.0, f32::max)
     }
 
     /// Error when a triangle of `mesh` names a layer of `class` (relative to the mesh's base for
@@ -2502,26 +2779,39 @@ impl AssetRegistry {
     }
 
     /// `None` when no placement needs a proxy (no allocation). Otherwise the placements with every
-    /// proxied, shadow-casting, non-view-model placement given `casts_shadow: false`, followed by
-    /// one proxy placement per such placement in the same order (same pose, z_offset, absolute_z,
-    /// scale, tilt, anim_time; mesh = proxy; ray_mask = SHADOW_ONLY; highlighted false), and the
-    /// clips list extended with each original's clip for its proxy.
-    fn with_shadow_proxies<'p>(
+    /// proxied, non-view-model placement adjusted (`casts_shadow: false` when its mesh has a shadow
+    /// proxy and it casts shadows; `ray_mask.secondary: false` when it has a secondary proxy and
+    /// secondary rays see it), followed by the proxy placements of each such placement in the same
+    /// order (same pose, z_offset, absolute_z, scale, tilt, anim_time, opacity; highlighted false;
+    /// no motion key): the shadow proxy with `RayMask::SHADOW_ONLY` and no tint, then the
+    /// secondary proxy with `RayMask::SECONDARY_ONLY` and the placement's tint, or, when both are
+    /// the same mesh, one placement with `RayMask::NO_PRIMARY` and the tint. The clips list is
+    /// extended with each original's clip for its proxies.
+    fn with_ray_proxies<'p>(
         &'p self,
         placements: &[MeshPlacement<'p>],
         clips: &[usize],
     ) -> Option<(Vec<MeshPlacement<'p>>, Vec<usize>)> {
-        if self.shadow_proxies.is_empty() {
+        if self.shadow_proxies.is_empty() && self.secondary_proxies.is_empty() {
             return None;
         }
-        let proxy_of = |p: &MeshPlacement<'_>| -> Option<usize> {
-            if p.view_model || !p.casts_shadow || !p.ray_mask.shadow {
-                return None;
+        // (shadow proxy, secondary proxy) mesh indices of a placement.
+        let proxies_of = |p: &MeshPlacement<'_>| -> (Option<usize>, Option<usize>) {
+            if p.view_model {
+                return (None, None);
             }
-            let &idx = self.mesh_lookup.get(p.mesh_id)?;
-            self.shadow_proxies.get(&idx).copied()
+            let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
+                return (None, None);
+            };
+            let shadow = (p.casts_shadow && p.ray_mask.shadow).then(|| self.shadow_proxies.get(&idx).copied());
+            let secondary = p.ray_mask.secondary.then(|| self.secondary_proxies.get(&idx).copied());
+            (shadow.flatten(), secondary.flatten())
         };
-        let extra_count = placements.iter().filter(|p| proxy_of(p).is_some()).count();
+        let proxy_count = |(shadow, secondary): (Option<usize>, Option<usize>)| match (shadow, secondary) {
+            (Some(a), Some(b)) if a == b => 1,
+            (a, b) => usize::from(a.is_some()) + usize::from(b.is_some()),
+        };
+        let extra_count: usize = placements.iter().map(|p| proxy_count(proxies_of(p))).sum();
         if extra_count == 0 {
             return None;
         }
@@ -2535,10 +2825,20 @@ impl AssetRegistry {
             if has_clips {
                 out_c.push(clip);
             }
-            if let Some(pidx) = proxy_of(p) {
-                let mut orig = p.clone();
+            let (shadow, secondary) = proxies_of(p);
+            if shadow.is_none() && secondary.is_none() {
+                out_p.push(p.clone());
+                continue;
+            }
+            let mut orig = p.clone();
+            if shadow.is_some() {
                 orig.casts_shadow = false;
-                out_p.push(orig);
+            }
+            if secondary.is_some() {
+                orig.ray_mask.secondary = false;
+            }
+            out_p.push(orig);
+            let mut push_proxy = |pidx: usize, ray_mask: crate::bvh::RayMask, tinted: bool| {
                 proxies.push(MeshPlacement {
                     mesh_id: self.meshes[pidx].id.as_str(),
                     pose: p.pose,
@@ -2549,15 +2849,26 @@ impl AssetRegistry {
                     tilt: p.tilt,
                     absolute_z: p.absolute_z,
                     casts_shadow: true,
-                    ray_mask: crate::bvh::RayMask::SHADOW_ONLY,
+                    ray_mask,
                     view_model: false,
                     motion_key: 0,
+                    tint: if tinted { p.tint } else { [1.0; 3] },
+                    opacity: p.opacity,
                 });
                 if has_clips {
                     proxy_clips.push(clip);
                 }
-            } else {
-                out_p.push(p.clone());
+            };
+            match (shadow, secondary) {
+                (Some(a), Some(b)) if a == b => push_proxy(a, crate::bvh::RayMask::NO_PRIMARY, true),
+                (shadow, secondary) => {
+                    if let Some(a) = shadow {
+                        push_proxy(a, crate::bvh::RayMask::SHADOW_ONLY, false);
+                    }
+                    if let Some(b) = secondary {
+                        push_proxy(b, crate::bvh::RayMask::SECONDARY_ONLY, true);
+                    }
+                }
             }
         }
         out_p.extend(proxies);
@@ -2654,7 +2965,7 @@ impl AssetRegistry {
             Some((p, c)) => (p.as_slice(), c.as_slice()),
             None => (placements, clips),
         };
-        let expanded = self.with_shadow_proxies(placements, clips);
+        let expanded = self.with_ray_proxies(placements, clips);
         let (placements, clips) = match &expanded {
             Some((p, c)) => (p.as_slice(), c.as_slice()),
             None => (placements, clips),
@@ -2671,7 +2982,7 @@ impl AssetRegistry {
         let mut insert_seen: Vec<bool> = Vec::new();
         let mut used_static: Vec<usize> = Vec::new();
         for p in placements {
-            if !p.view_model && !p.ray_mask.any() {
+            if (!p.view_model && !p.ray_mask.any()) || crate::inst_tint::sanitize_opacity(p.opacity) <= 0.0 {
                 continue;
             }
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
@@ -2735,11 +3046,23 @@ impl AssetRegistry {
                 }
                 stats.pool_compactions += 1;
             }
+            let node_budget = crate::bvh_clip::pool_node_budget(st.pool_budget_tris);
             for idx in to_insert {
-                if let Some(bvh) = self.meshes[idx].rest_bvh_ref()
-                    && pool.insert(idx, bvh).is_some()
-                {
-                    stats.pool_appends += 1;
+                if let Some(bvh) = self.meshes[idx].rest_bvh_ref() {
+                    // Foliage-like meshes enter the pool with their nodes in direction-ordered
+                    // copies (same triangles), clipped where their cards are transparent.
+                    let (layout, flags) = if self.wants_ordered_bvh(idx, bvh) {
+                        crate::bvh_clip::pooled_bvh_layout(bvh, node_budget.saturating_sub(pool.nodes().len()))
+                    } else {
+                        (None, 0)
+                    };
+                    if pool.insert(idx, layout.as_ref().unwrap_or(bvh)).is_some() {
+                        stats.pool_appends += 1;
+                        if st.pool_layout.len() <= idx {
+                            st.pool_layout.resize(idx + 1, 0);
+                        }
+                        st.pool_layout[idx] = flags;
+                    }
                 }
             }
         }
@@ -2781,7 +3104,7 @@ impl AssetRegistry {
         let mut planned: std::collections::HashSet<(usize, u32, u32)> = std::collections::HashSet::new();
         let mut tracked_pose_keys: std::collections::HashSet<(usize, u32, u32)> = std::collections::HashSet::new();
         for (i, p) in placements.iter().enumerate() {
-            if !p.view_model && !p.ray_mask.any() {
+            if (!p.view_model && !p.ray_mask.any()) || crate::inst_tint::sanitize_opacity(p.opacity) <= 0.0 {
                 continue;
             }
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
@@ -3018,7 +3341,7 @@ impl AssetRegistry {
         let any_motion_key = placements.iter().any(|p| p.motion_key != 0 && !p.view_model);
         let mut visited: Vec<manifold_core::world::CellId> = Vec::new();
         for (i, p) in placements.iter().enumerate() {
-            if !p.view_model && !p.ray_mask.any() {
+            if (!p.view_model && !p.ray_mask.any()) || crate::inst_tint::sanitize_opacity(p.opacity) <= 0.0 {
                 continue;
             }
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
@@ -3029,6 +3352,8 @@ impl AssetRegistry {
             }
             let asset = &self.meshes[idx];
             let pool_entry = if asset.rest_bvh_ref().is_some() { state.pool.entry(idx) } else { None };
+            // How the pool entry's nodes are laid out (direction-ordered, clipped).
+            let ordered_flag = if pool_entry.is_some() { state.pool_layout.get(idx).copied().unwrap_or(0) } else { 0 };
             let (from_pool, root, count, first_tri, tri_count, aabb_min, aabb_max) = match pool_entry {
                 Some(entry) => (
                     true,
@@ -3068,7 +3393,13 @@ impl AssetRegistry {
                 if any_motion_key {
                     frame.instance_motion_keys.resize(frame.instances.len(), 0);
                 }
-                let _ = first_inst;
+                let tint_word = crate::inst_tint::pack_inst_tint(p.tint, p.opacity);
+                if tint_word != 0 || ordered_flag != 0 {
+                    for inst in &mut frame.instances[first_inst..] {
+                        inst.extra[0] = tint_word;
+                        inst.meta[2] |= ordered_flag;
+                    }
+                }
                 continue;
             }
             let floor_z = world.cell(p.pose.cell).floor.at(p.pose.x, p.pose.y);
@@ -3150,6 +3481,15 @@ impl AssetRegistry {
             } else {
                 for inst in &mut frame.instances[first_inst..] {
                     inst.meta[2] &= !(crate::bvh::INST_RAY_MASK_BITS | crate::bvh::INST_FLAG_SAMPLED_EMITTER);
+                }
+            }
+            // Stamped after the instance cache, like the mask bits, so a changing tint does not
+            // miss the cache (cached instances always hold `extra[0] == 0`).
+            let tint_word = crate::inst_tint::pack_inst_tint(p.tint, p.opacity);
+            if tint_word != 0 || ordered_flag != 0 {
+                for inst in &mut frame.instances[first_inst..] {
+                    inst.extra[0] = tint_word;
+                    inst.meta[2] |= ordered_flag;
                 }
             }
             if p.ray_mask.primary && p.ray_mask.secondary && first_inst < frame.instances.len() {

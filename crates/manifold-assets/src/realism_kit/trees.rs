@@ -732,6 +732,7 @@ pub fn tree_scene(tree: &Tree) -> Result<KitScene, String> {
     leaf_mat.double_sided = true;
     leaf_mat.roughness_factor = 0.55;
     leaf_mat.metallic_factor = 0.0;
+    leaf_mat.diffuse_transmission = Some(LEAF_TRANSLUCENCY);
 
     scene.materials = vec![bark_mat, leaf_mat];
     scene.meshes.push(KitMesh { name: tree.params.name.clone(), primitives: vec![bark_prim, leaf_prim] });
@@ -894,6 +895,9 @@ pub fn proxy_scene(tree: &Tree) -> Result<KitScene, String> {
     Ok(scene)
 }
 
+/// Back-lit translucency of the kit's leaf material (`KitMaterial::diffuse_transmission`).
+const LEAF_TRANSLUCENCY: f32 = 0.35;
+
 /// Generate the `trees` kit group (card trees + opaque crown proxies).
 pub(crate) fn generate_trees(opts: &KitOptions, sink: &mut dyn KitSink) -> Result<Vec<KitMeshEntry>, String> {
     let count = tree_variant_count(opts.profile);
@@ -920,7 +924,7 @@ pub(crate) fn generate_trees(opts: &KitOptions, sink: &mut dyn KitSink) -> Resul
         facts.insert("height_m".to_string(), round_1e6(params.height_m));
         facts.insert("leaf_cards".to_string(), tree.cards.len() as f64);
         facts.insert("alpha_cutoff".to_string(), 0.5);
-        facts.insert("translucency".to_string(), 0.35);
+        facts.insert("translucency".to_string(), f64::from(LEAF_TRANSLUCENCY));
         facts.insert("branches".to_string(), tree.branches.len() as f64);
 
         entries.push(KitMeshEntry {
