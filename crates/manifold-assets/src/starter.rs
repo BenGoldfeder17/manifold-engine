@@ -1313,6 +1313,17 @@ impl AssetRegistry {
                 chunk.tex_base = shared_bases.0;
                 chunk.large_tex_base = shared_bases.1;
                 chunk.huge_tex_base = shared_bases.2;
+                // The layer checks `add_mesh` runs, for this chunk's own triangles.
+                self.check_flagged_shared_layers(&chunk)?;
+                if chunk.textures.is_empty() {
+                    self.check_shared_layers(&chunk, MeshTexClass::Standard)?;
+                }
+                if chunk.large_textures.is_empty() {
+                    self.check_shared_layers(&chunk, MeshTexClass::Large)?;
+                }
+                if chunk.huge_textures.is_empty() {
+                    self.check_shared_layers(&chunk, MeshTexClass::Huge)?;
+                }
                 chunk.material_ids = shared_mat_ids.clone();
                 // Each chunk counts as a user of the entries it shares with chunk 0.
                 for &id in &shared_mat_ids {
