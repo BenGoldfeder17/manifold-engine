@@ -162,7 +162,7 @@ fn body_lookup_by_id_survives_removals_and_reordering() {
 }
 
 /// Measurement for the issue, not a pass/fail test:
-/// `cargo test --release -p manifold-physics --test issue_85_broadphase -- --ignored --nocapture`.
+/// `cargo test --release -p manifold-physics --test issues issue_85_broadphase -- --ignored --nocapture`.
 #[test]
 #[ignore = "timing measurement; run by hand in release"]
 fn measure_forest_step_time() {

@@ -112,7 +112,7 @@ fn a_goal_on_a_body_is_approached_with_a_partial_path() {
 }
 
 /// Measurement, not a pass/fail test:
-/// `cargo test --release -p manifold-physics --test issue_87_nav_blocker -- --ignored --nocapture`.
+/// `cargo test --release -p manifold-physics --test issues issue_87_nav_blocker -- --ignored --nocapture`.
 #[test]
 #[ignore = "timing measurement; run by hand in release"]
 fn measure_find_path_in_a_forest() {

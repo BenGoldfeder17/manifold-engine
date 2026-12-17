@@ -95,6 +95,7 @@ fn green(c: [f32; 3]) -> bool {
 
 #[test]
 fn session_backdrop_is_drawn_past_the_worlds_edge() {
+    let _gpu = crate::gpu_lock();
     let mut opts = AppOptions { initial_size: (320, 180), ..AppOptions::default() };
     match create_headless_context(opts.backend) {
         Ok(ctx) => {

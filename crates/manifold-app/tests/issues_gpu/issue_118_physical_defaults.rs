@@ -20,6 +20,7 @@ fn args(list: &[&str]) -> Vec<String> {
 
 #[test]
 fn shading_flag_writes_that_models_sharpening_default() {
+    let _gpu = crate::gpu_lock();
     let stylised = AppOptions::from_args(&[]);
     assert_eq!(stylised.render_config.rcas_sharpness, STYLISED_RCAS_SHARPNESS);
     let physical = AppOptions::from_args(&args(&["--shading", "physical"]));
@@ -42,6 +43,7 @@ fn shading_flag_writes_that_models_sharpening_default() {
 
 #[test]
 fn quality_medium_is_high_without_near_field_gi() {
+    let _gpu = crate::gpu_lock();
     let o = AppOptions::from_args(&args(&["--quality", "medium"]));
     assert_eq!(o.render_config.quality, RayQuality::High);
     assert_eq!(o.render_config.physical.near_field_gi, Some(false));
@@ -93,6 +95,7 @@ fn shot_stats(game: &mut StandardGame, opts: &AppOptions, name: &str) -> (f32, f
 
 #[test]
 fn an_untouched_session_is_not_blown_out_in_physical_daylight() {
+    let _gpu = crate::gpu_lock();
     let mut opts = AppOptions::from_args(&args(&["--shading", "physical", "--quality", "low", "--size", "320x180"]));
     opts.render_config.upscale_mode = manifold_render::UpscaleMode::Bilinear;
     let ctx = match create_headless_context(opts.backend) {

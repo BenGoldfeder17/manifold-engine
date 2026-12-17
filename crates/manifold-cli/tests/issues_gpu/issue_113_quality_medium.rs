@@ -23,6 +23,7 @@ fn manifold(dir: &PathBuf, args: &[&str]) -> std::process::Output {
 
 #[test]
 fn settings_saved_before_the_physical_options_still_load() {
+    let _gpu = crate::gpu_lock();
     let old = r#"{
         "quality": "low", "upscale_mode": "auto", "quality_preset": "quality", "rcas_sharpness": 0.45,
         "output_size": [1280, 720], "debug_view": "none"
@@ -51,6 +52,7 @@ fn settings_saved_before_the_physical_options_still_load() {
 
 #[test]
 fn quality_names_resolve_to_tier_and_features() {
+    let _gpu = crate::gpu_lock();
     let mut cfg = RenderConfig { shading: ShadingModel::Physical, ..RenderConfig::default() };
     assert!(cfg.set_quality_name("Medium"));
     assert_eq!(cfg.quality, RayQuality::High);
@@ -63,6 +65,7 @@ fn quality_names_resolve_to_tier_and_features() {
 
 #[test]
 fn shot_and_bench_accept_medium_and_name_it_in_errors() {
+    let _gpu = crate::gpu_lock();
     let dir = scratch_dir("medium");
     for cmd in ["shot", "bench"] {
         let out = manifold(&dir, &[cmd, "--quality", "epic"]);

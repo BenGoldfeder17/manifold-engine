@@ -21,6 +21,7 @@ fn parse(a: &[&str]) -> AppOptions {
 
 #[test]
 fn the_shot_flags_are_parsed() {
+    let _gpu = crate::gpu_lock();
     let d = AppOptions::default();
     assert_eq!(d.shot_frames, DEFAULT_SHOT_FRAMES);
     assert_eq!(DEFAULT_SHOT_FRAMES, 4, "the default shot is unchanged");
@@ -58,6 +59,7 @@ fn the_shot_flags_are_parsed() {
 
 #[test]
 fn bad_values_are_ignored_and_the_flags_are_known() {
+    let _gpu = crate::gpu_lock();
     let d = AppOptions::default();
     for bad in ["sharp", "nan", "-0.1", "1.5", "inf"] {
         let o = parse(&["--sharpness", bad]);
@@ -88,6 +90,7 @@ fn bad_values_are_ignored_and_the_flags_are_known() {
 
 #[test]
 fn pixel_footprint_matches_the_shader_expression() {
+    let _gpu = crate::gpu_lock();
     let fov = 60.0f32.to_radians();
     // 5 m = 2.5 cells away, 720 traced rows: 2.5 * 2 * tan(30 deg) / 720 cells.
     let f = pixel_footprint(2.5, fov, 720);
@@ -110,6 +113,7 @@ fn pixel_footprint_matches_the_shader_expression() {
 
 #[test]
 fn the_supersample_factor_is_limited_by_the_picture_size() {
+    let _gpu = crate::gpu_lock();
     let opts = |w, h, n| AppOptions { initial_size: (w, h), shot_supersample: n, ..AppOptions::default() };
     assert_eq!(shot_supersample_factor(&opts(1280, 720, 1)), 1);
     assert_eq!(shot_supersample_factor(&opts(1280, 720, 0)), 1, "0 counts as off");
@@ -122,6 +126,7 @@ fn the_supersample_factor_is_limited_by_the_picture_size() {
 
 #[test]
 fn downsampling_averages_in_linear_light() {
+    let _gpu = crate::gpu_lock();
     // A 4x2 picture: the left 2x2 block is half black, half white; the right one is mid grey.
     let px = |v: u8| [v, v, v, 255];
     let rows = [[px(0), px(255), px(128), px(128)], [px(255), px(0), px(128), px(128)]];
@@ -153,6 +158,7 @@ fn png_size(path: &std::path::Path) -> (u32, u32) {
 
 #[test]
 fn a_supersampled_shot_is_traced_larger_and_saved_at_the_requested_size() {
+    let _gpu = crate::gpu_lock();
     let mut o = AppOptions { initial_size: (160, 90), shot_supersample: 2, ..AppOptions::default() };
     o.render_config.quality_preset = QualityPreset::NativeAA;
     o.render_config.upscale_mode = UpscaleMode::TsrRcas;
