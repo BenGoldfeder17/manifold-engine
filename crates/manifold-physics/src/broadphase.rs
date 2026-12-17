@@ -86,7 +86,8 @@ struct PairBroadphase {
     reach: Vec<u32>,
     /// `(target, source)`: `source` holds a body and has a see-through edge into `target`, and
     /// `target` has no edge back to `source` (one-way and overwritten links). Every other source
-    /// is found from the target's own edges.
+    /// is found from the target's own edges. Kept sorted, so the sources of a target are one
+    /// run found by binary search.
     one_way_in: Vec<(CellId, CellId)>,
 }
 
@@ -137,8 +138,8 @@ impl PairBroadphase {
     fn note_one_way(&mut self, world: &World, source: CellId) {
         for t in seen_from(world, source) {
             let leads_back = world.cell(t).edges.iter().any(|e| e.linked() && e.to == source);
-            if !leads_back && !self.one_way_in.contains(&(t, source)) {
-                self.one_way_in.push((t, source));
+            if !leads_back && let Err(at) = self.one_way_in.binary_search(&(t, source)) {
+                self.one_way_in.insert(at, (t, source));
             }
         }
     }
@@ -172,7 +173,10 @@ impl PairBroadphase {
                 count += 1;
             }
         }
-        let extra = self.one_way_in.iter().filter(|(t, s)| *t == cell && !sources[..count].contains(s)).map(|p| p.1);
+        let lo = self.one_way_in.partition_point(|&(t, _)| t < cell);
+        let into_cell = &self.one_way_in[lo..];
+        let into_cell = &into_cell[..into_cell.partition_point(|&(t, _)| t == cell)];
+        let extra = into_cell.iter().map(|p| p.1).filter(|s| !sources[..count].contains(s));
         for s in sources[..count].iter().copied().chain(extra) {
             out.extend(self.buckets.run(s, after + 1).iter().map(|&k| (k & 0xffff_ffff) as u32));
         }
