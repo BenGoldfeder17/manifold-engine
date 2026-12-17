@@ -37,6 +37,11 @@ impl NpcBlockers {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+
+    /// Whether a blocking body has its centre in `cell`.
+    fn in_cell(&self, cell: CellId) -> bool {
+        self.entries.binary_search_by_key(&cell, |e| e.0).is_ok()
+    }
 }
 
 /// Longest sub-step of [`PhysicsWorld::sweep_npc_against_bodies`] for an NPC of `radius`: half
@@ -50,6 +55,11 @@ fn sweep_sub_step(radius: f32) -> Option<f32> {
 /// Longest step (cells) [`PhysicsWorld::sweep_npc_against_bodies`] retraces; a longer one is a
 /// teleport, not a walk.
 const MAX_SWEEP: f32 = 1.5;
+
+/// Most cells [`PhysicsWorld::sweep_npc_against_bodies`] unfolds round an NPC to find where its
+/// step went and whether a blocking body stands near the way; when the flood is cut short the
+/// step is retraced anyway.
+const SWEEP_CELLS: usize = 128;
 
 /// What [`PhysicsWorld::separate_npc_from_bodies`] did.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -278,11 +288,20 @@ impl PhysicsWorld {
             // The common case, a short step inside one cell: nothing to retrace.
             return at_end(self);
         }
+        // Every place within a walk of `from` where the centre of a blocking body that the walk
+        // can touch may stand: the widest body's footprint plus the NPC's radius beyond it.
+        let reach = blockers.widest.map_or(f32::INFINITY, |shape| player_body_reach(&shape, radius));
+        let around = unfold_within(world, from.cell, [from.x, from.y], MAX_SWEEP + reach, SWEEP_CELLS, pass_link);
+        let near = around.len() >= SWEEP_CELLS || around.iter().any(|u| blockers.in_cell(u.cell));
+        if !near {
+            // No body that stops NPCs stands near the way.
+            return at_end(self);
+        }
         // `to` in `from`'s chart: of the places `to`'s cell appears within reach of `from`
         // (through any portals, a cell glued to itself or a loop of cells included), the one
         // that makes the shortest step.
         let mut best: Option<(Xf, [f32; 2], f32)> = None;
-        for u in unfold_within(world, from.cell, [from.x, from.y], MAX_SWEEP, 64, pass_link) {
+        for u in around {
             if u.cell != to.cell {
                 continue;
             }
