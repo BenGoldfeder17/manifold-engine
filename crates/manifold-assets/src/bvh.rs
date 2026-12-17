@@ -2700,6 +2700,9 @@ pub(crate) fn transform_emissive_local(
 /// [`INST_FLAG_SAMPLED_EMITTER`] on matching instances. Frames built by
 /// [`crate::AssetRegistry::build_gpu_frame_with_clips`] populate `emissive_lights` automatically.
 pub fn extract_emissive_lights_for_frame(frame: &mut MeshGpuFrame, materials: &[GpuMeshMaterial]) {
+    // As the frame builder: only a placement seen by camera and secondary rays is a sampled light.
+    const EMITTER_SKIP_FLAGS: u32 =
+        INST_FLAG_VIEWMODEL | INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY | INST_FLAG_NO_PRIMARY;
     frame.emissive_lights.clear();
     let total_tris = frame.tri_count();
     let mut no_tex = |_: u32| [1.0f32; 3];
@@ -2707,7 +2710,7 @@ pub fn extract_emissive_lights_for_frame(frame: &mut MeshGpuFrame, materials: &[
     let mut by_bvh: std::collections::HashMap<(u32, u32), Vec<EmissiveMeshLocal>> = std::collections::HashMap::new();
     for inst in &frame.instances {
         let flags = inst.meta[2];
-        if (flags & (INST_FLAG_VIEWMODEL | INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY)) != 0 {
+        if (flags & EMITTER_SKIP_FLAGS) != 0 {
             continue;
         }
         let bvh_root = inst.bvh_root;
@@ -2740,7 +2743,7 @@ pub fn extract_emissive_lights_for_frame(frame: &mut MeshGpuFrame, materials: &[
     for inst in &mut frame.instances {
         inst.meta[2] &= !INST_FLAG_SAMPLED_EMITTER;
         let flags = inst.meta[2];
-        if (flags & (INST_FLAG_VIEWMODEL | INST_FLAG_SHADOW_ONLY | INST_FLAG_NO_SECONDARY)) != 0 {
+        if (flags & EMITTER_SKIP_FLAGS) != 0 {
             continue;
         }
         let Some(locals) = by_bvh.get(&(inst.bvh_root, inst.meta[3])) else {
