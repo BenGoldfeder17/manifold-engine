@@ -190,12 +190,17 @@ fn secondary_mesh_surface(hit: PendingHit) -> SecondarySurface {
     col = col * secondary_mesh_texel(inst, tri, uv, pending_cone(hit)).rgb;
   }
   let base = srgb_eotf(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)));
-  let rough = clamp(f32(tri.rough_emit & 0xFFFFu) / 65535.0, ROUGH_MIN, 1.0);
-  let metallic = mesh_tri_metallic(tri);
+  var rough = clamp(f32(tri.rough_emit & 0xFFFFu) / 65535.0, ROUGH_MIN, 1.0);
+  var metallic = mesh_tri_metallic(tri);
   let mat_id = (tri.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK;
   var emission: vec3<f32>;
   if (mat_id != 0u && mat_id < MESH_MATERIAL_COUNT) {
-    emission = max(mesh_materials.m[mat_id].emissive.rgb, vec3<f32>(0.0)) * STYL_TO_NITS;
+    // A table material replaces the triangle's roughness, metallic and emission, as on primary
+    // hits (`shade_mesh_pbr`); its maps are not sampled here.
+    let m = mesh_materials.m[mat_id];
+    rough = clamp(m.params.x, ROUGH_MIN, 1.0);
+    metallic = clamp(m.params.y, 0.0, 1.0);
+    emission = max(m.emissive.rgb, vec3<f32>(0.0)) * STYL_TO_NITS;
   } else {
     let emit_s = (f32((tri.rough_emit >> 16u) & 0xFFFFu) / 65535.0) * 4.0;
     emission = base * (emit_s * 1.35 * STYL_TO_NITS);
