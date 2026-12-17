@@ -29,6 +29,20 @@ impl CellBuckets {
         Self { keys }
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// The body index a key stands for.
+    pub(crate) fn index_of(key: u64) -> usize {
+        (key & 0xffff_ffff) as usize
+    }
+
+    /// The keys of the bodies in `cell`, in ascending body order.
+    pub(crate) fn keys_in(&self, cell: CellId) -> &[u64] {
+        self.run(cell, 0)
+    }
+
     /// The keys of the bodies in `cell` whose index is at least `from`, ascending.
     fn run(&self, cell: CellId, from: usize) -> &[u64] {
         let lo = self.keys.partition_point(|&k| k < key(cell, from));
@@ -38,9 +52,8 @@ impl CellBuckets {
 
     /// Indices (into the body list the buckets were built from) of the bodies in `cell`,
     /// ascending.
-    #[cfg(test)]
     pub(crate) fn in_cell(&self, cell: CellId) -> impl ExactSizeIterator<Item = usize> + '_ {
-        self.run(cell, 0).iter().map(|&k| (k & 0xffff_ffff) as usize)
+        self.run(cell, 0).iter().map(|&k| Self::index_of(k))
     }
 
     /// The distinct cells that hold a body, ascending.
@@ -551,6 +564,7 @@ mod tests {
         };
         let bodies: Vec<RigidBody> = [4, 1, 4, 9, 1, 4].into_iter().map(body).collect();
         let mut buckets = CellBuckets::build(&bodies);
+        assert_eq!(buckets.len(), 6);
         assert_eq!(buckets.in_cell(4).collect::<Vec<_>>(), [0, 2, 5]);
         assert_eq!(buckets.in_cell(1).collect::<Vec<_>>(), [1, 4]);
         assert_eq!(buckets.in_cell(2).len(), 0);

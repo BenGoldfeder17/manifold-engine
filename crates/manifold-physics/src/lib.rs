@@ -14,6 +14,9 @@
 //! - [`PhysicsConstraint`]: Portal-aware joints (`DistanceRope` with tension breaking, `SpringDamper`, `SliderRail`, `MotorSpinner`).
 //! - [`PhysicsMaterial`] & [`surface_physics`]: Material-driven surface physics across all 128 Manifold PBR materials.
 //! - [`Projectile`], [`PhysicsWorld::cast_ray`], [`PhysicsWorld::apply_radial_impulse`], & [`TriggerVolume`].
+//! - [`query`]: spatial queries over the bodies for game code ([`PhysicsWorld::overlap_circle`],
+//!   [`PhysicsWorld::overlap_box`], [`PhysicsWorld::any_overlap_circle`], [`PhysicsWorld::push_out_circle`],
+//!   [`PhysicsWorld::cast_ray_with`]) with a per-cell [`BodyIndex`] for many queries a frame.
 
 #![forbid(unsafe_code)]
 
@@ -22,6 +25,7 @@ pub mod character;
 pub mod constraints;
 pub mod fields;
 pub mod materials;
+pub mod query;
 pub mod rigid;
 
 pub use character::{
@@ -31,6 +35,7 @@ pub use character::{
 pub use constraints::{ConstraintId, PhysicsConstraint, solve_constraints};
 pub use fields::{FieldSample, ForceField, sample_fields_at};
 pub use materials::{PhysicsMaterial, surface_physics};
+pub use query::{BodyIndex, BodyOverlap, OverlapQuery, box_box_contact_xy};
 pub use rigid::DEFAULT_SPLASH_DAMAGE;
 pub use rigid::{
     BodyId, ColliderShape, DEFAULT_EXPLOSION_DAMAGE, ExplosionHit, MAX_PLAYER_BODY_REACH, MAX_PLAYER_BODY_STEPS,

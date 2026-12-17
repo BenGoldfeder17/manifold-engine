@@ -126,7 +126,7 @@ pub fn player_body_fully_seen(shape: &ColliderShape, radius: f32) -> bool {
 
 /// How far from a body's centre a player of `radius` can touch it: the half diagonal of a box or
 /// the radius of a sphere or cylinder, plus `radius` (a non-finite `radius` counts as 0).
-fn player_body_reach(shape: &ColliderShape, radius: f32) -> f32 {
+pub(crate) fn player_body_reach(shape: &ColliderShape, radius: f32) -> f32 {
     let radius = if radius.is_finite() { radius.abs() } else { 0.0 };
     let footprint = match *shape {
         ColliderShape::Box { half_extents } => half_extents[0].hypot(half_extents[1]),
@@ -142,8 +142,12 @@ fn player_body_reach(shape: &ColliderShape, radius: f32) -> f32 {
 /// `|dx| + |dy| <= reach * sqrt(2)` away, which is at most `min(2 * ceil(reach), floor(reach *
 /// sqrt(2)) + 2)` cell steps; capped at [`MAX_PLAYER_BODY_STEPS`]. NaN sizes never touch (the
 /// contact tests fail) and keep two steps; infinite ones hit the cap.
-fn player_body_steps(shape: &ColliderShape, radius: f32) -> u32 {
-    let reach = player_body_reach(shape, radius);
+pub(crate) fn player_body_steps(shape: &ColliderShape, radius: f32) -> u32 {
+    reach_steps(player_body_reach(shape, radius))
+}
+
+/// [`player_body_steps`] for a given `reach` (footprint plus the radius of what it may touch).
+pub(crate) fn reach_steps(reach: f32) -> u32 {
     if reach.is_nan() || reach <= 1.0 {
         return 2;
     }
@@ -160,6 +164,11 @@ fn player_body_steps(shape: &ColliderShape, radius: f32) -> u32 {
 /// depth.
 fn unfold_player_bodies(world: &World, root: CellId, bodies: &[RigidBody], radius: f32) -> Vec<Unfolded> {
     let depth = bodies.iter().filter(|b| !b.is_debris).map(|b| player_body_steps(&b.shape, radius)).max().unwrap_or(2);
+    unfold_steps(world, root, depth)
+}
+
+/// The cells within `depth` see-through portal steps of `root` (at least two steps), each once.
+pub(crate) fn unfold_steps(world: &World, root: CellId, depth: u32) -> Vec<Unfolded> {
     if depth > 2 {
         let d = depth as usize;
         unfold(world, root, depth, 2 * d * (d + 1) + 1, pass_sight)
@@ -1123,8 +1132,27 @@ impl PhysicsWorld {
     }
 
     /// Cast a 3D ray through portals against both world geometry (`march`) AND all rigid body hitboxes!
+    ///
+    /// Every body is looked at for each cell the ray walks; for many rays a frame over many
+    /// bodies, build a [`crate::BodyIndex`] once and call [`PhysicsWorld::cast_ray_with`].
     pub fn cast_ray(
         &self,
+        world: &World,
+        start_cell: CellId,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        ignore_actor: Option<&str>,
+    ) -> Option<PhysicsRayHit> {
+        self.cast_ray_indexed(None, world, start_cell, origin, dir, max_dist, ignore_actor)
+    }
+
+    /// The walk behind [`PhysicsWorld::cast_ray`] and [`PhysicsWorld::cast_ray_with`]: with an
+    /// index only the bodies it lists for each cell are tested, in the same (ascending) order.
+    #[allow(clippy::too_many_arguments, reason = "cast_ray's positional arguments plus the index")]
+    pub(crate) fn cast_ray_indexed(
+        &self,
+        index: Option<&crate::query::BodyIndex>,
         world: &World,
         start_cell: CellId,
         origin: [f32; 3],
@@ -1187,7 +1215,12 @@ impl PhysicsWorld {
             };
             let seg_limit = t_exit.min(best_t - t_total);
 
-            for b in &self.bodies {
+            let listed = index.map(|ix| ix.keys_in(cell));
+            for k in 0..listed.map_or(self.bodies.len(), <[u64]>::len) {
+                let Some(b) = self.bodies.get(listed.map_or(k, |keys| crate::query::BodyIndex::body_of(keys[k])))
+                else {
+                    continue;
+                };
                 if b.pose.cell != cell || b.is_debris {
                     continue;
                 }
@@ -1418,7 +1451,9 @@ impl PhysicsWorld {
             }
         }
 
-        // 6. Step swept portal-crossing projectiles
+        // 6. Step swept portal-crossing projectiles (bodies do not change cell in this loop, so
+        // one index serves every shot)
+        let shot_index = (!self.projectiles.is_empty()).then(|| crate::query::BodyIndex::build(&self.bodies));
         let mut keep = Vec::with_capacity(self.projectiles.len());
         let projectiles = std::mem::take(&mut self.projectiles);
         for mut proj in projectiles {
@@ -1454,7 +1489,8 @@ impl PhysicsWorld {
                 }
             }
 
-            let ray_hit = self.cast_ray(
+            let ray_hit = self.cast_ray_indexed(
+                shot_index.as_ref(),
                 world,
                 proj.pose.cell,
                 [proj.pose.x, proj.pose.y, proj.z],
