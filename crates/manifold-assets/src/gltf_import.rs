@@ -2085,28 +2085,37 @@ fn finish_materials(cx: &mut ImportCx<'_>, materials: &ImportedMaterials, asset:
     let asset_id = asset.id.clone();
 
     for (part_idx, part) in asset.parts.iter_mut().enumerate() {
-        let varies = part.tris.iter().any(|st| {
-            let [i0, i1, i2] = st.indices.map(|i| i as usize);
-            let (Some(v0), Some(v1), Some(v2)) = (part.vertices.get(i0), part.vertices.get(i1), part.vertices.get(i2))
-            else {
-                return false;
-            };
-            (0..4).any(|c| {
-                (v0.color[c] - v1.color[c]).abs() > VARY_EPS
-                    || (v0.color[c] - v2.color[c]).abs() > VARY_EPS
-                    || (v1.color[c] - v2.color[c]).abs() > VARY_EPS
+        let varies_in = |channels: std::ops::Range<usize>| {
+            part.tris.iter().any(|st| {
+                let [i0, i1, i2] = st.indices.map(|i| i as usize);
+                let (Some(v0), Some(v1), Some(v2)) =
+                    (part.vertices.get(i0), part.vertices.get(i1), part.vertices.get(i2))
+                else {
+                    return false;
+                };
+                channels.clone().any(|c| {
+                    (v0.color[c] - v1.color[c]).abs() > VARY_EPS
+                        || (v0.color[c] - v2.color[c]).abs() > VARY_EPS
+                        || (v1.color[c] - v2.color[c]).abs() > VARY_EPS
+                })
             })
-        });
-        if !varies {
+        };
+        let (rgb_varies, alpha_varies) = (varies_in(0..3), varies_in(3..4));
+        if !rgb_varies && !alpha_varies {
             continue;
         }
         let node_name = asset.nodes.get(part.node_idx).map(|n| n.name.as_str()).unwrap_or("?");
         // A part that cannot be baked keeps its colours per vertex on the GPU where its triangles
-        // have room for them, and only otherwise falls back to one colour per triangle.
+        // have room for them, and only otherwise falls back to one colour per triangle. Per-vertex
+        // drawing carries the colour only: alpha stays per triangle (averaged), and a part whose
+        // colours vary in alpha alone gains nothing from it.
         let mut not_baked = |part: &mut MeshPart, reason: String| {
             let head = format!("mesh '{asset_id}' part {part_idx} (node '{node_name}')");
-            if use_gpu_vertex_colours(part) {
-                cx.report.kept.push(format!("{head}: vertex colours drawn per vertex, not baked ({reason})"));
+            if !rgb_varies {
+                cx.report.dropped.push(format!("{head}: vertex alpha averaged per triangle ({reason})"));
+            } else if use_gpu_vertex_colours(part) {
+                let alpha = if alpha_varies { "; vertex alpha averaged per triangle" } else { "" };
+                cx.report.kept.push(format!("{head}: vertex colours drawn per vertex, not baked ({reason}){alpha}"));
             } else {
                 cx.report.dropped.push(format!("{head}: vertex colours averaged per triangle ({reason})"));
             }

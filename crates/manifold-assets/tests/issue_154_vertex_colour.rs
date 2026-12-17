@@ -210,9 +210,12 @@ fn export_writes_the_gradient_and_an_import_shows_it_again() {
 
 /// A glTF triangle strip quad with `COLOR_0` and no `TEXCOORD_0`: it cannot be baked.
 fn glb_without_uvs() -> Vec<u8> {
-    let positions: [[f32; 3]; 4] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
     // Linear glTF colours: red, green, blue, mid grey.
-    let colours: [[f32; 4]; 4] = [RED, GREEN, BLUE, [0.2140, 0.2140, 0.2140, 1.0]];
+    glb_without_uvs_coloured([RED, GREEN, BLUE, [0.2140, 0.2140, 0.2140, 1.0]])
+}
+
+fn glb_without_uvs_coloured(colours: [[f32; 4]; 4]) -> Vec<u8> {
+    let positions: [[f32; 3]; 4] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
     let indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
     let mut bin: Vec<u8> = Vec::new();
     for p in positions {
@@ -283,4 +286,36 @@ fn an_import_that_cannot_bake_draws_the_colours_per_vertex_instead_of_averaging(
         assert!(corners.iter().any(|c| close(*c, want, 0.006)), "missing {want:?} in {corners:?}");
     }
     assert_eq!(load_gltf_bytes("no_uv", &glb, 1.0).unwrap().rest_bvh.tris, mesh.rest_bvh.tris, "deterministic");
+}
+
+/// Per-vertex drawing carries colour only, so a primitive whose `COLOR_0` varies in alpha alone is
+/// reported as averaged, not as drawn per vertex (review of #154).
+#[test]
+fn colours_that_vary_in_alpha_alone_are_reported_as_averaged() {
+    let grey = |a: f32| [0.2140, 0.2140, 0.2140, a];
+    let glb = glb_without_uvs_coloured([grey(1.0), grey(0.2), grey(1.0), grey(0.2)]);
+    let (mesh, report) =
+        load_gltf_bytes_with_report("alpha_only", &glb, &MeshImportOptions::target_height(1.0)).unwrap();
+    assert!(report.kept.iter().all(|l| !l.contains("drawn per vertex")), "{report:?}");
+    assert!(
+        report
+            .dropped
+            .iter()
+            .any(|l| l.contains("vertex alpha averaged per triangle") && l.contains("no texture coordinates")),
+        "{report:?}"
+    );
+    assert!(!mesh.parts[0].surface.vertex_colors, "nothing to draw per vertex");
+
+    // Colour and alpha both varying: the colours are drawn per vertex and the report says the
+    // alpha is averaged.
+    let glb = glb_without_uvs_coloured([[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.3], [0.0, 0.0, 1.0, 1.0], grey(0.3)]);
+    let (mesh, report) = load_gltf_bytes_with_report("both", &glb, &MeshImportOptions::target_height(1.0)).unwrap();
+    assert!(mesh.parts[0].surface.vertex_colors);
+    assert!(
+        report
+            .kept
+            .iter()
+            .any(|l| l.contains("vertex colours drawn per vertex") && l.contains("vertex alpha averaged per triangle")),
+        "{report:?}"
+    );
 }
