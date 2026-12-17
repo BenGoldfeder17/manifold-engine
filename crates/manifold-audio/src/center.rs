@@ -1,7 +1,8 @@
 //! Built-in procedural multi-bar soundtrack synthesizer & Audio Center catalog definitions.
 //!
-//! Provides 16 seamless looping music tracks ([`builtin_music_track_specs`]) plus declarative
-//! metadata for all 49 built-in SFX & ambience clips ([`builtin_audio_catalog_entries`]).
+//! Provides 16 seamless looping music tracks ([`builtin_music_track_specs`]) plus the built-in
+//! catalog ([`builtin_audio_catalog_entries`]): 65 entries, the 49 SFX & ambience clips and
+//! those 16 music tracks.
 
 use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
@@ -198,8 +199,8 @@ pub fn builtin_music_track_specs() -> [MusicTrackSpec; 16] {
     ]
 }
 
-/// Complete default catalog covering all 49 SFX/ambience clips (`0..47` and `116`, the grass
-/// footstep added after the music ids) and 16 music tracks (`100..115`).
+/// Complete default catalog: 65 entries, the 49 SFX/ambience clips (`0..47` and `116`, the
+/// grass footstep added after the music ids) and the 16 music tracks (`100..115`).
 pub fn builtin_audio_catalog_entries() -> Vec<AudioAssetEntry> {
     let mk_sfx = |clip_id: u16,
                   id: &str,

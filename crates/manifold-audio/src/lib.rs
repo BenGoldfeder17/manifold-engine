@@ -374,7 +374,10 @@ pub struct AudioCenter {
 pub type AudioMixer = AudioCenter;
 
 impl AudioCenter {
-    /// Create a fresh Audio Center initialized with the default 5-bus submix and 28-entry catalog metadata.
+    /// Create a fresh Audio Center initialized with the default 5-bus submix and the built-in
+    /// 65-entry catalog metadata (49 SFX / ambience entries and 16 music tracks; no decoded
+    /// audio yet). The synthesized luminaire hum is off (`ambient_hum_gain` is 0), so a center
+    /// that plays nothing renders silence.
     pub fn new(sample_rate: u32) -> Self {
         let catalog = AudioCenterCatalog::default();
         let mut center = Self {
