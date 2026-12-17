@@ -3027,6 +3027,11 @@ impl AssetRegistry {
     /// `anti_tiling` or `macro_hue` outside `[0, 1]`; a `scroll` component that is not finite or
     /// beyond `+-MAX_OVERRIDE_SCROLL`. On an error the registry is unchanged.
     ///
+    /// `macro_strength`, `anti_tiling` and `macro_hue` act on world-UV slots only: set above `0` on
+    /// a slot without `world_uv` they do nothing, and the call adds a warning for each to
+    /// [`AssetRegistry::warnings`] (of the form `material slot N: macro_strength needs world_uv and
+    /// is ignored`) and still succeeds, as a side-car file does.
+    ///
     /// Game ids (`GAME_MATERIAL_FIRST..=254`) can be any cell's `floor_mat`, `wall_mat` or
     /// `ceil_mat` (not a per-edge `EdgeVisuals::wall_mat`, which takes built-in ids only);
     /// without an override they render with built-in material 127's look and metallic 0 (a game id

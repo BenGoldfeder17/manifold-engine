@@ -62,8 +62,12 @@ pub fn inst_is_solid(inst: &GpuMeshInst) -> bool {
     inst_opacity(inst) > INST_OPACITY_SOLID
 }
 
-/// A triangle's sRGB-encoded base colour `rgb` with `inst`'s tint multiplied in, clamped to `0..=1`
-/// (the shaders multiply the encoded colour the same way, as they do for the base-colour texture).
+/// A triangle's sRGB-encoded base colour `rgb` with `inst`'s tint multiplied in, clamped to `0..=1`.
+/// This is what the shaders draw for a triangle without a base-colour texture. For a triangle with
+/// one, the shaders multiply the colour, the tint and the texel first and clamp the product (so
+/// colour 0.8, tint 2 and texel 0.5 give 0.8, where clamping before the texel gives 0.5). A reader
+/// with a base-colour texture must therefore not multiply the texel by this function's clamped
+/// result; the reference integrator clamps after the texture.
 pub fn tinted_rgb(inst: &GpuMeshInst, rgb: [f32; 3]) -> [f32; 3] {
     if inst.extra[0] == 0 {
         return rgb;
