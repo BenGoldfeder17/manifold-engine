@@ -591,8 +591,11 @@ pub(crate) struct EnvState {
     pub(crate) sky: crate::environment::SkyCache,
     warned_fixed_physical: bool,
     warned_bad_input: bool,
-    /// Stylised-only sky and fog values physical shading ignored (issue #104), each printed once.
+    /// Stylised-only sky and fog values physical shading ignored (issue #104): the first note of
+    /// each kind, printed once.
     sky_notes: Vec<String>,
+    /// The kind of each entry of `sky_notes`.
+    sky_note_kinds: Vec<manifold_core::SkyNoteKind>,
     /// The settings `sky_notes` was last checked for.
     sky_notes_key: Option<(SkySettings, [u32; 4])>,
     pub(crate) post_tracker: crate::exposure::PostTracker,
@@ -617,6 +620,7 @@ impl EnvState {
             warned_fixed_physical: false,
             warned_bad_input: false,
             sky_notes: Vec::new(),
+            sky_note_kinds: Vec::new(),
             sky_notes_key: None,
             post_tracker: crate::exposure::PostTracker::default(),
         }
@@ -636,9 +640,11 @@ impl EnvState {
         &self.sky_notes
     }
 
-    /// Print (once each) and remember the stylised-only sky and fog values this physical frame
-    /// ignores. The check runs only when the settings it reads change, not when a game animates
-    /// the sun, the moon, the clouds' drift, the stars or the lux.
+    /// Print and remember the stylised-only sky and fog values this physical frame ignores, one
+    /// note per [`manifold_core::SkyNoteKind`] (the first value met), so a game that animates
+    /// `sun_intensity` or `fog_color` gets one note, not one per value. The check runs only when the
+    /// settings it reads change, not when a game animates the sun, the moon, the clouds' drift,
+    /// the stars or the lux.
     fn note_ignored_stylised(&mut self, scene: &FrameScene<'_>) {
         let read = sky_notes_inputs(&scene.sky);
         let fog = [
@@ -651,9 +657,10 @@ impl EnvState {
             return;
         }
         self.sky_notes_key = Some((read, fog));
-        for note in manifold_core::physical_sky_notes(&scene.sky, scene.fog_color, scene.fog_density) {
-            if !self.sky_notes.contains(&note) && self.sky_notes.len() < 32 {
+        for (kind, note) in manifold_core::physical_sky_notes_by_kind(&scene.sky, scene.fog_color, scene.fog_density) {
+            if !self.sky_note_kinds.contains(&kind) {
                 eprintln!("manifold-render: note: {note} (noted once)");
+                self.sky_note_kinds.push(kind);
                 self.sky_notes.push(note);
             }
         }

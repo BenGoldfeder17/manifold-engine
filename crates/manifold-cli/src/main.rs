@@ -362,7 +362,7 @@ fn cmd_audio(args: &[String]) -> Result<(), String> {
         _ => {}
     }
 
-    let mut center = audio_cmd::load_center(&dirs, 22_050);
+    let center = audio_cmd::load_center(&dirs, 22_050);
 
     match sub {
         "list" | "status" => {
@@ -376,7 +376,7 @@ fn cmd_audio(args: &[String]) -> Result<(), String> {
                 .ok_or("usage: manifold audio preview <slug> [--out out/preview.wav] [--secs 2.5]")?;
             let entry =
                 center.entry(slug).cloned().ok_or_else(|| format!("unknown audio asset '{slug}' in Audio Center"))?;
-            let wav = center.render_preview_wav(slug, secs)?;
+            let wav = center.preview_wav(slug, secs)?;
             if let Some(parent) = out_path.parent()
                 && !parent.as_os_str().is_empty()
             {

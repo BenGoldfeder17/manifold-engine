@@ -305,6 +305,8 @@ max_distance = 10.0
 ## 4. Drive it from Rust and from blueprints
 
 ```rust
+use manifold_gameplay::AudioEmitterDef;
+
 // In ManifoldGame::on_tick or before_step; nothing here touches the audio thread.
 let s = game.session_mut();
 s.set_audio_param("intensity", hunters_close as f32 / 3.0);
@@ -682,9 +684,12 @@ fn on_level_loaded(&mut self) {
 
 The window app reads `session.ambient_hum_gain()` every frame, paused or not, and passes it to
 `AudioEngine::set_ambient_hum`; a game with its own loop does the same, or leaves the hum off.
-The switch is kept by checkpoints and by `GameSession::replace_world`. A level loaded by a
-`LevelManager` is a new session with the hum off, so a managed game sets it in `on_level_loaded`,
-as above. The hum is a plain tone under the mix, not a clip: for a hum that belongs to a place,
+`GameSession::replace_world` keeps the switch, and a checkpoint saves it: a restore puts it back
+as it was when the checkpoint was taken. A level loaded by a `LevelManager` is a new session with
+the hum off, and its entry checkpoint is taken as it loads, before `on_level_loaded` runs, so a
+respawn or restore to that checkpoint turns the hum off again. `on_level_loaded` runs after every
+load, respawn and restore, so a managed game that sets the hum there, as above, keeps it. The
+hum is a plain tone under the mix, not a clip: for a hum that belongs to a place,
 play the `ambient_fluorescent_hum` ambience (a level's `ambience_track`) or put it on an emitter.
 An `AudioCenter` you make yourself (`AudioCenter::new`, `builtin_starter`, `load_from_dirs`) has
 `ambient_hum_gain` 0, so its offline renders hold only what you play.

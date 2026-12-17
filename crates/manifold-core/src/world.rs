@@ -688,13 +688,14 @@ impl SkySettings {
     /// keep their colour and shaded ones stay readable (about two thirds of the default's
     /// contrast between sun and shade, half of the old 2.6 default's). Physical shading takes its
     /// sun from `sun_illuminance_lux` and is changed only through the sky colours (and sun glow)
-    /// of the `Gradient` model.
+    /// of the `Gradient` model; since that is the intent, [`crate::physical_sky_notes`] does not
+    /// report the preset's sun ([`SkySettings::SOFT_DAYLIGHT_SUN_INTENSITY`]).
     pub fn soft_daylight() -> Self {
         Self {
             enabled: true,
             zenith_color: [0.20, 0.36, 0.66],
             horizon_color: [0.66, 0.78, 0.92],
-            sun_intensity: 1.8,
+            sun_intensity: Self::SOFT_DAYLIGHT_SUN_INTENSITY,
             ..Self::default()
         }
     }

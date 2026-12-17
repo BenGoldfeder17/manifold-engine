@@ -186,9 +186,11 @@ pub struct SessionAudio {
     /// Requests waiting for the next `sync_audio`.
     pub commands: Vec<AudioCommand>,
     /// The synthesized luminaire hum under the mix: off unless the game asks for it. The window
-    /// app reads it every frame ([`GameSession::ambient_hum_gain`]). It is kept by checkpoints
-    /// and by `GameSession::replace_world`; a level loaded by a `LevelManager` starts a new
-    /// session with it off again, so a managed game sets it in `on_level_loaded`.
+    /// app reads it every frame ([`GameSession::ambient_hum_gain`]). `GameSession::replace_world`
+    /// keeps it, and a checkpoint restore puts back the value the checkpoint was taken with; a
+    /// level loaded by a `LevelManager` starts a new session with it off again (its entry
+    /// checkpoint too), so a managed game sets it in `on_level_loaded`, which also runs after
+    /// every respawn and restore.
     pub ambient_hum: AmbientHum,
     /// Values of parameters as last set from this session (built-ins included).
     params: BTreeMap<String, f32>,
@@ -607,11 +609,12 @@ impl GameSession {
     /// [`GameSession::register_sound`] with options (`manifold_audio::SoundOptions`): the
     /// entry's gain (multiplied with the gain of every play), a random pitch variation per
     /// one-shot play, and the distance rolloff of positional plays, which
-    /// [`GameSession::play_sfx_at`] and [`GameSession::play_sound_event_at`] given this slug, and
-    /// emitters of this sound, then use for their hearing range and attenuation
-    /// ([`GameSession::sound_hearing_range`]; a palette event of another name that picks this
-    /// sound is attenuated with its rolloff but heard within the default range unless played
-    /// with [`GameSession::play_sound_event_at_range`]).
+    /// [`GameSession::play_sfx_at`] and [`GameSession::play_sound_event_at`] given this slug then
+    /// use for their hearing range and attenuation ([`GameSession::sound_hearing_range`]), and
+    /// emitters of this sound for their attenuation only (an emitter is heard within its own
+    /// radius). A palette event of another name that picks this sound is attenuated with its
+    /// rolloff but heard within the default range unless played with
+    /// [`GameSession::play_sound_event_at_range`].
     ///
     /// Returns `Err` with the reason when the sound is refused (what `register_sound` refuses,
     /// or an option out of range); the same text goes to `setup_warnings`. On `Ok` the sound is

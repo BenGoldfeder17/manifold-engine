@@ -1443,7 +1443,9 @@ impl Renderer {
     /// Notes about the frames rendered so far with physical shading: one for each stylised-only
     /// sky or fog value (`sun_intensity`, `sun_color`, the sky colours, `fog_color`) that the
     /// level changed while leaving its physical counterpart at the default, so physical shading
-    /// ignored it (see `manifold_core::physical_sky_notes`). Each is also printed once to stderr.
+    /// ignored it (see `manifold_core::physical_sky_notes`). There is one note per kind of value
+    /// (`manifold_core::SkyNoteKind`), naming the first value met, so a value a game animates
+    /// gives one note; each is also printed once to stderr.
     pub fn sky_notes(&self) -> &[String] {
         self.env.sky_notes()
     }

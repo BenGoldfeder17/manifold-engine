@@ -348,7 +348,8 @@ pub struct RenderConfig {
     /// shadow ray grows with its horizontal run. An unblocked ray that runs out of reach is lit
     /// in an open-sky cell (sky ceiling or `flag::OPEN_BOUNDARY`) and shadowed elsewhere, so a
     /// shorter reach only drops the shadows of occluders farther away than the reach. It applies
-    /// to the pixel, reflection and probe sun rays alike. Non-finite and negative values mean
+    /// to the pixel, reflection and probe sun rays alike, and to the sun rays of the fog
+    /// light-shaft pass ([`RenderConfig::fog_shafts`]). Non-finite and negative values mean
     /// the default; [`RenderConfig::effective_sun_shadow_reach`] gives the reach in use.
     #[serde(default)]
     pub sun_shadow_reach: f32,

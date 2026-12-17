@@ -1,4 +1,5 @@
-//! GPU and CPU tests for R80: probe parameter tuning, mesh-wall leak room (ROADMAP §7 Check 15),
+//! GPU and CPU tests for R80: probe parameter tuning, mesh-wall leak room (check 15 of the realism
+//! demo, see `docs/ARCHITECTURE.md`, *Realism demo checks*),
 //! multi-bounce furnace accuracy & convergence stability, and probe atlas / schedule sanity.
 
 use manifold_assets::{
@@ -96,7 +97,7 @@ fn build_partition_wall(id: &str, half_x: f32, half_y: f32, z_min: f32, z_max: f
     .with_materials(vec![mat_def])
 }
 
-/// Test 1: ROADMAP §7 Check 15 — mesh-wall leak room.
+/// Test 1: mesh-wall leak room (realism demo check 15).
 ///
 /// Part A: A single enclosed 1x1x1.5 cell split completely across `x = 0.50` by a thin opaque
 /// mesh wall, with a bright shadowed spotlight on the lit side (`x < 0.485`) and zero lights on

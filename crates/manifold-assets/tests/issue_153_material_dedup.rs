@@ -3,7 +3,7 @@
 
 use manifold_assets::{
     AssetRegistry, CoordSpace, GpuMeshMaterial, MESH_MATERIAL_COUNT, MESH_TEX_BYTES, MeshAsset, MeshImportOptions,
-    MeshMaterial, MeshNode, PartBuilder, shared_layer,
+    MeshMaterial, MeshNode, PartBuilder, TRI_MATERIAL_MASK, TRI_MATERIAL_SHIFT, shared_layer,
 };
 
 fn emissive(name: &str, e: f32) -> MeshMaterial {
@@ -39,9 +39,17 @@ fn ids(reg: &AssetRegistry, id: &str) -> Vec<u16> {
     reg.mesh(id).unwrap().material_ids.clone()
 }
 
-/// Material id packed into the rest-pose triangles (bits 16-27 of `material`).
+/// Material id packed into the rest-pose triangles (bits 16-25 of `material`; bits 26 and 27 are
+/// the material's shadow and secondary ray flags).
 fn packed_ids(reg: &AssetRegistry, id: &str) -> Vec<u32> {
-    let mut v: Vec<u32> = reg.mesh(id).unwrap().rest_bvh.tris.iter().map(|t| (t.material >> 16) & 0xFFF).collect();
+    let mut v: Vec<u32> = reg
+        .mesh(id)
+        .unwrap()
+        .rest_bvh
+        .tris
+        .iter()
+        .map(|t| (t.material >> TRI_MATERIAL_SHIFT) & TRI_MATERIAL_MASK)
+        .collect();
     v.sort_unstable();
     v.dedup();
     v

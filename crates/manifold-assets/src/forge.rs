@@ -642,9 +642,10 @@ pub struct MeshPartRecipe {
     /// Height. When given it must be a positive number, else an error.
     #[serde(default)]
     pub height: Option<f32>,
-    /// Segments around the shape (cylinder/cone/frustum/sphere/torus ring 12, crystal 6, capsule 12;
-    /// a pyramid with 4 sides, the default, is rectangular `size[0] x size[1]`). At least 3 (a
-    /// torus ring at least 6); at most 256 (crystal and capsule 64).
+    /// Segments around the shape (cylinder/cone/frustum/sphere/torus ring 12, crystal 6, capsule 12,
+    /// wire 4; a pyramid with 4 sides, the default, is rectangular `size[0] x size[1]`). At least 3
+    /// (a torus ring at least 6); at most 256 (crystal and capsule 64, wire 32); values outside the
+    /// range are clamped into it. A line ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sides: Option<usize>,
     /// Sphere: bands from pole to pole (default `sides / 2`, at least 2). Capsule: bands of each
