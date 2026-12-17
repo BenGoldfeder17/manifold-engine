@@ -1,24 +1,43 @@
 //! Offline audio editing tools (`manifold audio cut` and `manifold audio loop`): split field
 //! recordings into individual clips by loudness and carve clean, crossfaded seamless loops.
 
-use crate::{AudioClip, decode_ogg, decode_wav, encode_wav_pcm16};
+use crate::{AudioClip, decode_ogg_report, decode_wav, encode_wav_pcm16};
+
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::fs;
 use std::path::Path;
 
-/// Decode a `.wav` or `.ogg` file from disk into an [`AudioClip`].
+/// Decode a `.wav` or `.ogg` file from disk into an [`AudioClip`]. An Ogg Vorbis file with
+/// damaged packets still decodes ([`crate::decode_ogg_report`]); what was skipped is printed on
+/// stderr. Use [`decode_audio_file_report`] to get those lines instead.
 pub fn decode_audio_file(path: &Path) -> Result<AudioClip, String> {
+    let (clip, warnings) = decode_audio_file_report(path)?;
+    for w in warnings {
+        eprintln!("manifold-audio: '{}': {w}", path.display());
+    }
+    Ok(clip)
+}
+
+/// [`decode_audio_file`] that returns the decoder's warnings (skipped Vorbis packets, decoding
+/// that stopped early) instead of printing them; empty for a clean file and for every WAV.
+pub fn decode_audio_file_report(path: &Path) -> Result<(AudioClip, Vec<String>), String> {
     let bytes = fs::read(path).map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
+    let ogg = |bytes: &[u8]| {
+        decode_ogg_report(bytes).map(|d| {
+            let warnings = d.warnings();
+            (d.clip, warnings)
+        })
+    };
     if bytes.len() >= 4 && &bytes[..4] == b"RIFF" {
-        return decode_wav(&bytes);
+        return decode_wav(&bytes).map(|c| (c, Vec::new()));
     }
     if bytes.len() >= 4 && &bytes[..4] == b"OggS" {
-        return decode_ogg(&bytes);
+        return ogg(&bytes);
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
-        "wav" => decode_wav(&bytes),
-        "ogg" => decode_ogg(&bytes),
+        "wav" => decode_wav(&bytes).map(|c| (c, Vec::new())),
+        "ogg" => ogg(&bytes),
         _ => Err(format!("unsupported audio format for '{}' (expected .wav or .ogg)", path.display())),
     }
 }

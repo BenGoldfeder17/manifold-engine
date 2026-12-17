@@ -23,8 +23,9 @@ catalog entry is needed. Folder defaults:
 | `music/**` | music (gain 0.8) | yes |
 
 `.ogg` means Ogg **Vorbis**. Ogg Opus, FLAC and Speex files are not decoded: loading one fails
-with an error that names the codec it holds and suggests converting it (e.g.
-`ffmpeg -i in.ogg -c:a libvorbis out.ogg`); the codec is read from the file's first Ogg page,
+with an error that names the codec it holds and suggests re-encoding it with any audio tool
+(for example Audacity, or `ffmpeg -i in.ogg -c:a libvorbis out.ogg`; neither is bundled); the
+codec is read from the file's first Ogg page,
 so a file that does not begin with one (junk before the first page) gets the decoder's own
 error instead. Ogg Vorbis files that carry other streams next to the audio (a Skeleton index,
 metadata or a video stream) are read: the first Vorbis stream is decoded and the rest is
@@ -33,6 +34,22 @@ every link has the same channel count and sample rate; one whose links differ in
 refused, with both formats in the error. When the decoder itself rejects a file, the error names
 its error kind (for example `BadHeader(HeaderBadFormat)`) and the stream's channels and sample
 rate when they could be read.
+
+An Ogg Vorbis clip is exactly as long as the file's final granule position: the frames a Vorbis
+decoder produces past the end of the stream (up to one block, a few hundred frames) are
+dropped, so a loop exported at an exact length wraps without a click. A stream whose first page
+holds more frames than its granule position loses those frames from its start, as in libvorbis.
+
+A damaged file loads when enough of it is readable. A Vorbis packet the decoder cannot read (an
+empty or cut-off packet, `BadAudio(EndOfPacket)`) is skipped, as libvorbis does, which shortens
+the clip by about one block. When the Ogg pages themselves break (a bad checksum, a file cut
+short), the audio before the break is kept. Both are reported as warnings, on stderr when the
+file loads and by `manifold audio list` / `manifold audio validate` (`AudioCenter::load_warnings`
+in code; `decode_ogg_report` returns the counts for one file). It stays an error when nothing
+could be decoded, or when more than 8 packets and more than a quarter of all audio packets are
+unreadable. Stems cut by a skipped packet can end up with unequal lengths, which `validate`
+reports as usual.
+
 
 An entry in `audio/audio_center.toml` still overrides bus, gain and id (note that an
 `audio_center.toml` replaces the whole built-in catalog, as before; across several assets
@@ -426,6 +443,7 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
   whole length (a 30 s stereo bed at 44.1 kHz is about 10.6 MB); there are no compressed or
   streamed clips. `AudioCenter::inspect().loaded_pcm_bytes` is the total.
 - **The entry.** Gain 1 (scale it with the gain you play it at), no pitch variation, category
+
   `"game"`, `ref_distance` 2.5, an empty `path`, the clip's duration.
 - **How long it lasts.** The Audio Center outlives sessions: a registered sound stays across level
   loads, checkpoints, respawns and `GameSession::replace_world` (registrations are not part of

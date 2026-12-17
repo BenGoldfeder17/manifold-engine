@@ -21,6 +21,7 @@ pub mod authoring;
 pub mod center;
 mod director;
 mod emitters;
+mod ogg_stream;
 pub mod palette;
 pub mod score;
 pub mod tools;
@@ -32,6 +33,7 @@ pub use center::{
 };
 pub use director::{BindingCondition, BindingSignal, MAX_CURVE_POINTS, MAX_FADE_SECS, MAX_PENDING_STINGERS, MAX_STEMS};
 pub use emitters::{EmitterFrame, MAX_EMITTERS};
+pub use ogg_stream::OggDecode;
 pub use palette::{ChooseMode, GAME_EVENT_SOUND_NAMES, PaletteFile, SOUND_CUE_NAMES, SoundDef};
 pub use score::{
     AutoRuleDef, BUILTIN_PARAMETERS, BindingDef, EntryPoint, LayerDef, LevelScoreDef, MixRouteDef, MixTarget, ParamDef,
@@ -39,15 +41,14 @@ pub use score::{
     stock_score,
 };
 pub use tools::{
-    AudioCutOptions, AudioCutSegment, AudioLoopOptions, cut_audio_by_loudness, decode_audio_file, encode_clip_wav,
-    make_seamless_loop,
+    AudioCutOptions, AudioCutSegment, AudioLoopOptions, cut_audio_by_loudness, decode_audio_file,
+    decode_audio_file_report, encode_clip_wav, make_seamless_loop,
 };
 
 use director::{Director, StemDeck};
 use palette::Palette;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use lewton::inside_ogg::OggStreamReader;
 use manifold_core::consts::mat;
 use manifold_core::view::{SoundAt, SoundCue, SoundKind, hear};
 use manifold_core::world::{Pose, World};
@@ -55,7 +56,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -413,6 +413,8 @@ pub struct AudioCenter {
     id_to_entry: HashMap<u16, usize>,
     clips: HashMap<u16, Arc<AudioClip>>,
     load_errors: Vec<String>,
+    /// Files that loaded with a decoder warning (see [`AudioCenter::load_warnings`]).
+    load_warnings: Vec<String>,
     /// Score runtime: states, transitions, parameters, stingers, bindings, mix routes.
     director: Director,
     /// Output frames rendered so far (the clock quantized transitions are scheduled on).
@@ -459,6 +461,7 @@ impl AudioCenter {
             id_to_entry: HashMap::new(),
             clips: HashMap::new(),
             load_errors: Vec::new(),
+            load_warnings: Vec::new(),
             director: Director::empty(sample_rate.max(8_000) as f32),
             clock: 0,
             palette: None,
@@ -818,6 +821,13 @@ impl AudioCenter {
         &self.load_errors
     }
 
+    /// Clip files that loaded but needed a work-around ([`AudioCenter::load_clip_file`]): an Ogg
+    /// Vorbis file with damaged packets that were skipped, or one whose decoding stopped early.
+    /// Each line names the file. These are warnings: the clip plays.
+    pub fn load_warnings(&self) -> &[String] {
+        &self.load_warnings
+    }
+
     pub fn apply_catalog(&mut self, catalog: &AudioCenterCatalog) {
         let vol = |v: f32, cur: f32| if v.is_finite() { v.clamp(0.0, 1.5) } else { cur };
         self.bus_volumes = [
@@ -971,11 +981,27 @@ impl AudioCenter {
         }
     }
 
+    /// Decode the `.wav` / `.ogg` file at `path` and store it under clip id `id`. An Ogg Vorbis
+    /// file with damaged packets still loads ([`decode_ogg_report`]); what was skipped is
+    /// printed on stderr and kept in [`AudioCenter::load_warnings`].
     pub fn load_clip_file(&mut self, id: u16, path: &Path) -> Result<(), String> {
         let bytes = fs::read(path).map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-        let clip = if ext == "ogg" { decode_ogg(&bytes) } else { decode_wav(&bytes) }
-            .map_err(|e| format!("'{}': {e}", path.display()))?;
+        let clip = if ext == "ogg" {
+            decode_ogg_report(&bytes).map(|d| {
+                for w in d.warnings() {
+                    let msg = format!("'{}': {w}", path.display());
+                    eprintln!("manifold-audio: {msg}");
+                    if !self.load_warnings.contains(&msg) {
+                        self.load_warnings.push(msg);
+                    }
+                }
+                d.clip
+            })
+        } else {
+            decode_wav(&bytes)
+        }
+        .map_err(|e| format!("'{}': {e}", path.display()))?;
         self.register_clip(id, clip);
         Ok(())
     }
@@ -1896,7 +1922,25 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip, String> {
 /// stream of each link is decoded and the others are dropped. A chained file whose links differ
 /// in channel count or sample rate is refused (one clip has one format). When the pages cannot
 /// be walked (junk before or between them), the bytes go to the decoder unchanged.
+///
+/// The clip is exactly as long as the stream's final granule position (the frames a decoder
+/// produces past it are dropped, so a loop wraps cleanly), a mono file gives a mono clip, and a
+/// damaged audio packet is skipped instead of failing the file: [`decode_ogg_report`] returns
+/// the same clip together with what was skipped.
 pub fn decode_ogg(bytes: &[u8]) -> Result<AudioClip, String> {
+    decode_ogg_report(bytes).map(|d| d.clip)
+}
+
+/// [`decode_ogg`] with a report ([`OggDecode`]): how many damaged Vorbis packets were skipped,
+/// whether decoding stopped before the end of the file, and how many frames past the final
+/// granule position were dropped.
+///
+/// A packet the decoder cannot read is skipped and the next one is decoded (as libvorbis does).
+/// When the Ogg framing itself breaks (a bad page checksum, a file cut short) or a later chain
+/// link has a bad header, the audio decoded so far is returned with
+/// [`OggDecode::stopped_early`] set. It is an error when nothing could be decoded, or when more
+/// than 8 packets and more than a quarter of all audio packets had to be skipped.
+pub fn decode_ogg_report(bytes: &[u8]) -> Result<OggDecode, String> {
     // The page walk is advisory: when it fails, the original bytes are decoded as they are.
     let walk = ogg_pages(bytes).ok();
     let mut first_vorbis_ident = None;
@@ -1935,7 +1979,8 @@ pub fn decode_ogg(bytes: &[u8]) -> Result<AudioClip, String> {
             return Err(format!(
                 "chained Ogg file has Vorbis links in different formats ({ch0} ch {rate0} Hz \
                  in link {}, {ch} ch {rate} Hz in link {}); one clip plays one format: \
-                 convert it to a single stream, e.g. `ffmpeg -i in.ogg -c:a libvorbis out.ogg`",
+                 re-encode it as a single stream with any audio tool, e.g. \
+                 `ffmpeg -i in.ogg -c:a libvorbis out.ogg`",
                 i0 + 1,
                 i + 1
             ));
@@ -1968,23 +2013,17 @@ pub fn decode_ogg(bytes: &[u8]) -> Result<AudioClip, String> {
         };
         format!("Ogg Vorbis {stage} decode error: {e:?}{format}; if the file plays elsewhere, {OGG_CONVERT_HINT}")
     };
-    let mut reader = OggStreamReader::new(Cursor::new(input)).map_err(|e| fail("header", e))?;
-    let channels = reader.ident_hdr.audio_channels.max(1) as usize;
-    let sample_rate = reader.ident_hdr.audio_sample_rate;
-    let mut samples_left = Vec::new();
-    let mut samples_right = Vec::new();
-    while let Some(pkt) = reader.read_dec_packet_itl().map_err(|e| fail("packet", e))? {
-        for frame in pkt.chunks_exact(channels) {
-            let l = frame[0] as f32 / 32768.0;
-            let r = if channels >= 2 { frame[1] as f32 / 32768.0 } else { l };
-            samples_left.push(l);
-            samples_right.push(r);
-        }
-    }
-    Ok(AudioClip { samples_left, samples_right, sample_rate })
+    ogg_stream::decode_stream(input).map_err(|e| match e {
+        ogg_stream::StreamError::Header(e) => fail("header", e),
+        ogg_stream::StreamError::Packet(e) => fail("packet", e),
+        ogg_stream::StreamError::Damaged(skipped, packets) => format!(
+            "Ogg Vorbis packet decode error: {skipped} of {packets} audio packets are damaged and \
+             were skipped, which leaves too little audio to use; {OGG_CONVERT_HINT}"
+        ),
+    })
 }
 
-const OGG_CONVERT_HINT: &str = "convert it, e.g. `ffmpeg -i in.ogg -c:a libvorbis out.ogg`";
+const OGG_CONVERT_HINT: &str = "re-encode it as Ogg Vorbis or WAV with any audio tool (for example Audacity, or `ffmpeg -i in.ogg -c:a libvorbis out.ogg`)";
 
 /// One Ogg page as found by [`ogg_pages`]: byte ranges into the file and the header fields
 /// the stream filter needs.

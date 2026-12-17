@@ -1,0 +1,391 @@
+//! The Vorbis packet loop behind [`crate::decode_ogg`]: decodes packet by packet, skips damaged
+//! audio packets instead of failing the file, keeps what was decoded when the Ogg framing breaks
+//! late in the file, and ends every stream exactly at its final granule position.
+
+use crate::AudioClip;
+use lewton::VorbisError;
+use lewton::audio::{PreviousWindowRight, get_decoded_sample_count, read_audio_packet_generic};
+use lewton::header::{IdentHeader, SetupHeader, read_header_comment, read_header_ident, read_header_setup};
+use lewton::inside_ogg::read_headers;
+use lewton::samples::InterleavedSamples;
+use ogg::{Packet, PacketReader};
+use std::io::Cursor;
+
+/// More skipped packets than this, when they are also more than a quarter of the audio packets,
+/// make the file an error: a stream that is mostly damaged must not load as a near-empty clip.
+const MAX_SKIPPED_PACKETS: u32 = 8;
+
+/// The result of [`crate::decode_ogg_report`]: the clip and what the decoder had to do to get it.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct OggDecode {
+    pub clip: AudioClip,
+    /// Damaged Vorbis audio packets that were skipped (each shortens the clip by about one
+    /// block, a few milliseconds, and may click).
+    pub skipped_packets: u32,
+    /// Set when decoding stopped before the end of the file (a broken Ogg page or a bad header
+    /// of a later chain link): what went wrong and after how many seconds. The clip holds the
+    /// audio up to that point.
+    pub stopped_early: Option<String>,
+    /// Frames the decoder produced that the stream's granule positions exclude, and that were
+    /// dropped so the clip is exactly as long as the file says: frames past the final granule
+    /// position (the ordinary end trim of every Vorbis file is counted too) and frames before
+    /// the stream's start (a first page that holds more frames than its granule position).
+    pub trimmed_frames: usize,
+}
+
+impl OggDecode {
+    /// One line per problem the decode worked around (skipped packets, an early stop); empty for
+    /// a clean file.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.skipped_packets > 0 {
+            out.push(format!(
+                "skipped {} damaged Vorbis packet(s); the clip is slightly shorter than the file says",
+                self.skipped_packets
+            ));
+        }
+        if let Some(why) = &self.stopped_early {
+            out.push(format!("decoding stopped early: {why}; the clip holds only the audio before that"));
+        }
+        out
+    }
+}
+
+/// Why a stream gave no clip.
+pub(crate) enum StreamError {
+    /// The first link's headers could not be read.
+    Header(VorbisError),
+    /// The stream broke before any audio was decoded.
+    Packet(VorbisError),
+    /// Damaged audio packets and no (or too little) audio: `(skipped, audio packets)`.
+    Damaged(u32, u32),
+}
+
+/// Granule bookkeeping of one link (chain element): where it starts, how many frames it has
+/// given, and where its last finished page says it ends.
+///
+/// The decoder does not hand out frames in step with the granule positions: after a long block
+/// that is followed by a short one it is ahead by a quarter of the difference of the two block
+/// sizes, until the next packet. A page that ends there holds more frames than its granule
+/// position says, all of them real, so the position at a page end is the frames given minus
+/// that lead ([`LinkEnd::ahead`]); only the link's total is compared with its final granule.
+struct LinkEnd {
+    /// Frames kept for the link so far.
+    frames: u64,
+    /// Frames given since the last finished page.
+    since: u64,
+    /// Finished pages.
+    pages: u32,
+    /// Granule position of the link's first kept frame. Negative after the first page when that
+    /// page holds more frames than its granule position: if more pages follow, those frames are
+    /// the stream's lead-in and are dropped from its start (as libvorbis does); if the first
+    /// page is also the last, the end is cut instead.
+    start: i64,
+    /// Granule position at the end of the last finished page.
+    end: Option<u64>,
+    /// Frames the decoder is ahead of the granule position after the last packet.
+    ahead: u64,
+    /// The last readable packet was a long block.
+    prev_long: bool,
+    /// Audio packets on the page being read, and whether one of them was skipped.
+    page_packets: u32,
+    page_damaged: bool,
+    /// Short and long block sizes of the link's stream, in frames.
+    blocks: (u64, u64),
+}
+
+impl LinkEnd {
+    fn new(ident: &IdentHeader) -> Self {
+        Self::with_blocks(1u64 << ident.blocksize_0.min(16), 1u64 << ident.blocksize_1.min(16))
+    }
+
+    fn with_blocks(short: u64, long: u64) -> Self {
+        Self {
+            frames: 0,
+            since: 0,
+            pages: 0,
+            start: 0,
+            end: None,
+            ahead: 0,
+            prev_long: false,
+            page_packets: 0,
+            page_damaged: false,
+            blocks: (short, long.max(short)),
+        }
+    }
+
+    /// Account for one audio packet that gave `n` frames. `nominal` is the frame count the
+    /// packet's block gives in mid-stream (`lewton::audio::get_decoded_sample_count`), `None`
+    /// for a packet that was skipped; `page_end` is the granule position of the packet's page
+    /// when it is the last packet on it. Returns the frames to drop from the start of the link
+    /// (not 0 at most once, at the end of the link's second page).
+    fn packet(&mut self, n: u64, nominal: Option<u64>, page_end: Option<u64>) -> usize {
+        let (short, long) = self.blocks;
+        self.since += n;
+        self.frames += n;
+        self.page_packets += 1;
+        match nominal {
+            // A short block (or a stream with one block size) is never ahead.
+            Some(e) if e <= short / 2 || short == long => (self.ahead, self.prev_long) = (0, false),
+            // A long block starts at 0 after a long block and later after a short one; it is
+            // ahead by what it gives past its centre.
+            Some(e) => {
+                let left = if self.prev_long { 0 } else { (long - short) / 4 };
+                (self.ahead, self.prev_long) = ((left + e).saturating_sub(long / 2), true);
+            }
+            None => (self.ahead, self.page_damaged) = (0, true),
+        }
+        let Some(granule) = page_end else {
+            return 0;
+        };
+        let mut head = 0;
+        if self.pages == 0 {
+            // Trust the first page's count only when it is whole (the first packet of a stream
+            // gives no frames, so a page with one packet says nothing).
+            if self.page_packets >= 2 && !self.page_damaged {
+                self.start = granule as i64 - self.frames.saturating_sub(self.ahead) as i64;
+            }
+        } else if self.start < 0 {
+            let lead_in = self.start.unsigned_abs();
+            if lead_in <= long && lead_in <= self.frames {
+                head = lead_in;
+                self.frames -= head;
+            }
+            self.start = 0;
+        }
+        self.end = Some(granule);
+        self.since = 0;
+        self.pages += 1;
+        (self.page_packets, self.page_damaged) = (0, false);
+        head as usize
+    }
+
+    /// Frames to drop from the end now that the link is over, so that it ends at its final
+    /// granule position. 0 when the link stopped in the middle of a page, when it is shorter
+    /// than its granule positions say (skipped packets: a link is never padded), and when the
+    /// excess is more than one long block (that is not an end trim but a damaged stream).
+    fn finish(&self) -> usize {
+        let Some(end) = self.end.filter(|_| self.since == 0) else {
+            return 0;
+        };
+        let keep = end.saturating_sub(self.start.max(0) as u64);
+        let excess = self.frames.saturating_sub(keep);
+        if excess <= self.blocks.1 { excess as usize } else { 0 }
+    }
+}
+
+/// Headers of a chain link whose identification packet is `first`.
+fn read_link_headers(
+    rdr: &mut PacketReader<Cursor<&[u8]>>,
+    first: &Packet,
+) -> Result<(IdentHeader, SetupHeader), VorbisError> {
+    let serial = first.stream_serial();
+    let ident = read_header_ident(&first.data)?;
+    let mut next = || -> Result<Packet, VorbisError> {
+        loop {
+            let pck = rdr.read_packet_expected()?;
+            if pck.stream_serial() == serial {
+                return Ok(pck);
+            }
+        }
+    };
+    read_header_comment(&next()?.data)?;
+    let setup = read_header_setup(&next()?.data, ident.audio_channels, (ident.blocksize_0, ident.blocksize_1))?;
+    Ok((ident, setup))
+}
+
+/// Decode every link of the Ogg Vorbis bytes `input` into one clip.
+pub(crate) fn decode_stream(input: &[u8]) -> Result<OggDecode, StreamError> {
+    let mut rdr = PacketReader::new(Cursor::new(input));
+    let ((mut ident, _, mut setup), mut serial) = read_headers(&mut rdr).map_err(StreamError::Header)?;
+    let sample_rate = ident.audio_sample_rate;
+    let mono = ident.audio_channels <= 1;
+    let mut pwr = PreviousWindowRight::new();
+    let mut link = LinkEnd::new(&ident);
+    let mut left: Vec<f32> = Vec::new();
+    let mut right: Vec<f32> = Vec::new();
+    let (mut packets, mut skipped, mut trimmed) = (0u32, 0u32, 0usize);
+    let mut stopped: Option<VorbisError> = None;
+    let trim = |left: &mut Vec<f32>, right: &mut Vec<f32>, n: usize| {
+        left.truncate(left.len() - n.min(left.len()));
+        if !mono {
+            right.truncate(left.len());
+        }
+        n
+    };
+    loop {
+        let pck = match rdr.read_packet() {
+            Ok(Some(pck)) => pck,
+            Ok(None) => break,
+            Err(e) => {
+                stopped = Some(e.into());
+                break;
+            }
+        };
+        if pck.stream_serial() != serial {
+            if !pck.first_in_stream() {
+                continue; // a packet of another stream of the same link
+            }
+            // A chained file: the next link begins.
+            trimmed += trim(&mut left, &mut right, link.finish());
+            match read_link_headers(&mut rdr, &pck) {
+                Ok((i, s)) => {
+                    (ident, setup, serial) = (i, s, pck.stream_serial());
+                    pwr = PreviousWindowRight::new();
+                    link = LinkEnd::new(&ident);
+                }
+                Err(e) => {
+                    stopped = Some(e);
+                    break;
+                }
+            }
+            continue;
+        }
+        packets += 1;
+        let nominal = get_decoded_sample_count(&ident, &setup, &pck.data).ok().map(|e| e as u64);
+        let n = match read_audio_packet_generic::<InterleavedSamples<i16>>(&ident, &setup, &pck.data, &mut pwr) {
+            Ok(dec) => {
+                let channels = dec.channel_count.max(1);
+                for frame in dec.samples.chunks_exact(channels) {
+                    left.push(frame[0] as f32 / 32768.0);
+                    if !mono {
+                        right.push(frame[channels.min(2) - 1] as f32 / 32768.0);
+                    }
+                }
+                Some(dec.samples.len() / channels)
+            }
+            // A packet the decoder cannot read (empty, cut short, a header where audio belongs)
+            // is skipped, as libvorbis does; the next packet overlaps with the one before.
+            Err(_) => {
+                skipped += 1;
+                None
+            }
+        };
+        // A granule position of -1 marks a page on which no packet ends.
+        let page_end = (pck.last_in_page() && pck.absgp_page() != u64::MAX).then(|| pck.absgp_page());
+        let before = link.frames as usize;
+        let head = link.packet(n.unwrap_or(0) as u64, n.and(nominal), page_end);
+        if head > 0 {
+            // The link's frames are the last `before + n` of the clip; its lead-in is at their start.
+            let at = left.len() - (before + n.unwrap_or(0)).min(left.len());
+            left.drain(at..at + head);
+            if !mono {
+                right.drain(at..at + head);
+            }
+            trimmed += head;
+        }
+    }
+    if stopped.is_none() {
+        trimmed += trim(&mut left, &mut right, link.finish());
+    }
+    if skipped > 0 && (left.is_empty() || (skipped > MAX_SKIPPED_PACKETS && skipped * 4 > packets)) {
+        return Err(StreamError::Damaged(skipped, packets));
+    }
+    let stopped_early = match stopped {
+        Some(e) if left.is_empty() => return Err(StreamError::Packet(e)),
+        Some(e) => Some(format!("{e:?} after {:.2} s", left.len() as f64 / sample_rate.max(1) as f64)),
+        None => None,
+    };
+    Ok(OggDecode {
+        clip: AudioClip { samples_left: left, samples_right: right, sample_rate },
+        skipped_packets: skipped,
+        stopped_early,
+        trimmed_frames: trimmed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LinkEnd;
+
+    /// Short blocks of 256 and long blocks of 2048 frames.
+    fn link() -> LinkEnd {
+        LinkEnd::with_blocks(256, 2048)
+    }
+
+    #[test]
+    fn a_single_page_link_is_cut_at_its_end() {
+        // 512 frames decoded, granule 400.
+        let mut l = link();
+        assert_eq!(l.packet(0, Some(128), None), 0);
+        assert_eq!(l.packet(128, Some(128), None), 0);
+        assert_eq!(l.packet(384, Some(128), Some(400)), 0);
+        assert_eq!(l.finish(), 112);
+    }
+
+    #[test]
+    fn the_last_page_is_cut_without_an_end_of_stream_flag_and_whatever_the_page_before_held() {
+        let mut l = link();
+        l.packet(0, Some(128), None);
+        assert_eq!(l.packet(128, Some(128), Some(128)), 0);
+        // A long block before a short one gives 448 frames early: the page ends 448 "over".
+        l.packet(576, Some(576), None);
+        assert_eq!(l.packet(1472, Some(1472), Some(128 + 576 + 1024)), 0);
+        assert_eq!(l.finish(), 448, "if the stream ended here, those frames would be past its end");
+        // The short block that follows catches up; the last page decodes 8 frames too many.
+        l.packet(128, Some(128), None);
+        assert_eq!(l.packet(128, Some(128), Some(128 + 576 + 1024 + 576 + 120)), 0);
+        assert_eq!(l.finish(), 8);
+        // A further page whose granule covers every frame given: nothing to drop.
+        assert_eq!(l.packet(128, Some(128), Some(128 + 576 + 1024 + 576 + 128 + 128)), 0);
+        assert_eq!(l.finish(), 0);
+    }
+
+    #[test]
+    fn a_first_page_ending_on_an_early_long_block_is_not_a_lead_in() {
+        let mut l = link();
+        l.packet(0, Some(128), None);
+        l.packet(576, Some(576), None);
+        assert_eq!(l.packet(1472, Some(1472), Some(64 + 512 + 1024)), 0);
+        assert_eq!(l.start, 0);
+        l.packet(128, Some(128), None);
+        assert_eq!(l.packet(128, Some(128), Some(64 + 512 + 1024 + 576 + 128)), 0, "nothing is cut from the start");
+        assert_eq!(l.finish(), 0);
+    }
+
+    #[test]
+    fn a_real_lead_in_is_cut_from_the_start_once_a_second_page_follows() {
+        let mut l = link();
+        l.packet(0, Some(128), None);
+        assert_eq!(l.packet(128, Some(128), Some(120)), 0);
+        assert_eq!(l.start, -8);
+        assert_eq!(l.packet(128, Some(128), Some(248)), 8);
+        assert_eq!((l.frames, l.start), (248, 0));
+        assert_eq!(l.finish(), 0);
+    }
+
+    #[test]
+    fn nothing_is_cut_from_a_short_damaged_or_unfinished_link() {
+        // A stream that starts at granule 5000 is not padded or cut.
+        let mut late = link();
+        late.packet(0, Some(128), None);
+        late.packet(128, Some(128), Some(5128));
+        assert_eq!(late.start, 5000);
+        assert_eq!(late.packet(128, Some(128), Some(5256)), 0);
+        assert_eq!(late.finish(), 0);
+        // A skipped packet on the first page: its count is not trusted, and the link is shorter
+        // than its granule, so nothing is cut.
+        let mut damaged = link();
+        damaged.packet(0, Some(128), None);
+        damaged.packet(0, None, None);
+        damaged.packet(128, Some(128), Some(256));
+        assert_eq!(damaged.start, 0);
+        assert_eq!(damaged.finish(), 0);
+        // More than a long block over: left alone.
+        let mut wild = link();
+        wild.packet(0, Some(128), None);
+        wild.packet(128, Some(128), Some(128));
+        for _ in 0..40 {
+            wild.packet(128, Some(128), None);
+        }
+        wild.packet(128, Some(128), Some(300));
+        assert_eq!(wild.finish(), 0);
+        // Stopped in the middle of a page.
+        let mut cut = link();
+        cut.packet(0, Some(128), None);
+        cut.packet(384, Some(128), Some(400));
+        cut.packet(128, Some(128), None);
+        assert_eq!(cut.finish(), 0);
+    }
+}
