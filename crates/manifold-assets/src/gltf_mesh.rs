@@ -1112,9 +1112,12 @@ impl MeshAsset {
     }
 
     /// Key of the pose [`MeshAsset::pose_bvh_clip`] gives for `clip` at `time_secs`: equal keys
-    /// give the same BVH. `(u32::MAX, 0)` for a mesh without animation; `(u32::MAX - 1, 0)` for a
-    /// clip the mesh does not have or cannot play (the rest pose, whatever the time); otherwise
-    /// the clip and the bits of the wrapped time (exact, so no two different poses share a key).
+    /// give the same posed triangles (not always the same BVH: the frame builder refits animated
+    /// meshes, skinned or node-animated, against a cached topology, while `pose_bvh_clip` builds
+    /// node-animated ones with the SAH). `(u32::MAX, 0)` for a mesh without animation;
+    /// `(u32::MAX - 1, 0)` for a clip the mesh does not have or cannot play (the rest pose,
+    /// whatever the time); otherwise the clip and the bits of the wrapped time (exact, so no two
+    /// different poses share a key).
     pub(crate) fn pose_key(&self, clip: usize, time_secs: f32) -> (u32, u32) {
         if !self.is_animated() {
             return (u32::MAX, 0);
