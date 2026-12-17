@@ -2109,27 +2109,33 @@ fn read_skin_attributes(
 }
 
 /// Replace every keyframe value that holds a NaN or an infinity with the value of the key before
-/// it (for the first key: the identity of the channel's kind). `AssetRegistry::add_mesh` refuses a
-/// clip with such a value ([`MeshAsset::validate`]), and a file should not fail to load over one
-/// broken key. Returns how many values were replaced.
-fn replace_non_finite_keys(values: &mut ChannelValues) -> usize {
-    fn fix<const N: usize>(v: &mut [[f32; N]], identity: [f32; N]) -> usize {
+/// it (for the first key: the identity of the channel's kind). A CUBICSPLINE channel stores an
+/// in-tangent, a value and an out-tangent per key: a bad value is replaced the same way and a bad
+/// tangent with zero (a flat tangent). `AssetRegistry::add_mesh` refuses a clip with such a value
+/// ([`MeshAsset::validate`]), and a file should not fail to load over one broken key. Returns how
+/// many numbers were replaced.
+fn replace_non_finite_keys(values: &mut ChannelValues, interpolation: Interpolation) -> usize {
+    fn fix<const N: usize>(v: &mut [[f32; N]], identity: [f32; N], cubic: bool) -> usize {
         let mut count = 0;
         let mut last = identity;
-        for k in v.iter_mut() {
+        for (i, k) in v.iter_mut().enumerate() {
+            let is_value = !cubic || i % 3 == 1;
             if k.iter().all(|x| x.is_finite()) {
-                last = *k;
+                if is_value {
+                    last = *k;
+                }
             } else {
-                *k = last;
+                *k = if is_value { last } else { [0.0; N] };
                 count += 1;
             }
         }
         count
     }
+    let cubic = interpolation == Interpolation::CubicSpline;
     match values {
-        ChannelValues::Translation(v) => fix(v, [0.0; 3]),
-        ChannelValues::Scale(v) => fix(v, [1.0; 3]),
-        ChannelValues::Rotation(v) => fix(v, [0.0, 0.0, 0.0, 1.0]),
+        ChannelValues::Translation(v) => fix(v, [0.0; 3], cubic),
+        ChannelValues::Scale(v) => fix(v, [1.0; 3], cubic),
+        ChannelValues::Rotation(v) => fix(v, [0.0, 0.0, 0.0, 1.0], cubic),
     }
 }
 
@@ -2173,10 +2179,10 @@ fn read_animations(cx: &mut ImportCx<'_>) -> Result<Vec<AnimationClip>, String> 
                 gltf::animation::util::ReadOutputs::Scales(it) => ChannelValues::Scale(it.collect()),
                 gltf::animation::util::ReadOutputs::MorphTargetWeights(_) => continue,
             };
-            let replaced = replace_non_finite_keys(&mut values);
+            let replaced = replace_non_finite_keys(&mut values, interpolation);
             if replaced > 0 {
                 cx.report.dropped.push(format!(
-                    "animation '{}' (node {node_idx}): {replaced} non-finite keyframe value(s) replaced with the previous key's value (the first key: the identity)",
+                    "animation '{}' (node {node_idx}): {replaced} non-finite keyframe value(s) replaced with the previous key's value (the first key: the identity; a bad CUBICSPLINE tangent: zero)",
                     anim.name().unwrap_or("")
                 ));
             }
