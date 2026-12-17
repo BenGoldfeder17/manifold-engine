@@ -11,6 +11,26 @@ const RESOLVE_AUX_FLAG_REACTIVE: u32 = 16u;
 const RESOLVE_CLASS_THIN_GLASS: u32 = 1u;
 const RESOLVE_CLASS_SOLID_GLASS: u32 = 2u;
 
+// Sun visibility of the fog along the primary ray of pixel `ip`: a 3 x 3 tent over the
+// quarter-resolution fog-shafts target (`dim` texels).
+fn resolve_fog_shaft(ip: vec2<i32>, dim: vec2<i32>) -> f32 {
+  let q = (vec2<f32>(ip) + vec2<f32>(0.5)) * 0.25 - vec2<f32>(0.5);
+  let centre = vec2<i32>(round(q));
+  var sum = 0.0;
+  var wsum = 0.0;
+  for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+    for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+      let tp = centre + vec2<i32>(dx, dy);
+      let w2 = max(vec2<f32>(1.5) - abs(q - vec2<f32>(tp)), vec2<f32>(0.0));
+      let w = w2.x * w2.y;
+      let cp = clamp(tp, vec2<i32>(0), dim - vec2<i32>(1));
+      sum = sum + w * textureLoad(t_fog_shafts, cp, 0).r;
+      wsum = wsum + w;
+    }
+  }
+  return clamp(sum / max(wsum, 1.0e-6), 0.0, 1.0);
+}
+
 fn resolve_phys_color(ip: vec2<i32>, ray_dir: vec3<f32>, ids: vec2<u32>, hit_t: f32) -> vec4<f32> {
   let diff = textureLoad(t_diff_irrad, ip, 0).rgb;
   let spec = textureLoad(t_spec_emissive, ip, 0).rgb;
@@ -25,7 +45,13 @@ fn resolve_phys_color(ip: vec2<i32>, ray_dir: vec3<f32>, ids: vec2<u32>, hit_t: 
   if (surf != 0u && surf != 1u && surf != 12u) {
     let hit_cell = ids.x & 0xFFFFu;
     let dir_root = select(ray_dir, vec3<f32>(-ray_dir.x, ray_dir.y, ray_dir.z), (u.mode_flags.w & 1u) != 0u);
-    c = fog_apply(c / p, dir_root, hit_t, u.cam_pos_tan.z, fog_openness(u.counts.x, hit_cell)) * p;
+    let open = fog_openness(u.counts.x, hit_cell);
+    let shaft_dim = vec2<i32>(textureDimensions(t_fog_shafts));
+    if (shaft_dim.x > 1 || shaft_dim.y > 1) {
+      c = fog_apply_vis(c / p, dir_root, hit_t, u.cam_pos_tan.z, open, resolve_fog_shaft(ip, shaft_dim)) * p;
+    } else {
+      c = fog_apply(c / p, dir_root, hit_t, u.cam_pos_tan.z, open) * p;
+    }
   }
   let aux_finite = (bitcast<u32>(aux_tex.a) & 0x7F800000u) != 0x7F800000u;
   let aux_bits = select(0u, u32(clamp(round(aux_tex.a), 0.0, 2047.0)), aux_finite);

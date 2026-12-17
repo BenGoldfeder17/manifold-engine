@@ -32,6 +32,7 @@ mod environment;
 mod exposure;
 #[doc(hidden)]
 pub mod fixtures;
+mod fog_shafts;
 pub mod hdr;
 mod instances;
 mod light_profiles;
@@ -288,6 +289,15 @@ pub struct RenderConfig {
     /// Physical mode only: whether lighting is denoised (default) or shown raw.
     #[serde(default)]
     pub denoise: Denoise,
+    /// Physical mode only: shadow the fog's sun glow (`HeightFog::phase_g`) so haze in the shade
+    /// does not glow and light shafts appear (default `true`). It adds a quarter-resolution pass
+    /// that runs only with fog, a sun glow, the sun or moon up and ray quality `High` or `Ultra`.
+    #[serde(default = "default_fog_shafts")]
+    pub fog_shafts: bool,
+}
+
+fn default_fog_shafts() -> bool {
+    true
 }
 
 impl Default for RenderConfig {
@@ -302,6 +312,7 @@ impl Default for RenderConfig {
             debug_view: DebugView::None,
             shading: ShadingModel::Stylised,
             denoise: Denoise::Filtered,
+            fog_shafts: true,
         }
     }
 }
@@ -951,6 +962,7 @@ pub struct Renderer {
     mesh_materials: mesh_materials::MeshMaterialTable,
     environment: environment::Environment,
     probes: probes::Probes,
+    fog_shafts: fog_shafts::FogShafts,
     light_profiles: light_profiles::LightProfiles,
     cell_runs: cell_runs::CellRuns,
     instances: instances::InstancePrep,
@@ -1209,6 +1221,7 @@ impl Renderer {
         let mesh_materials = mesh_materials::MeshMaterialTable::new(device, queue);
         let environment = environment::Environment::new(device, queue);
         let probes = probes::Probes::new(device, queue);
+        let fog_shafts = fog_shafts::FogShafts::new(device, queue);
         let light_profiles = light_profiles::LightProfiles::new(device, queue);
         let cell_runs = cell_runs::CellRuns::new(device, queue);
         let instances = instances::InstancePrep::default();
@@ -1301,6 +1314,7 @@ impl Renderer {
             mesh_materials,
             environment,
             probes,
+            fog_shafts,
             light_profiles,
             cell_runs,
             instances,
@@ -3262,6 +3276,7 @@ impl Renderer {
 
         for (naga_ms, pipe_ms) in [
             self.probes.create_pipelines(device),
+            self.fog_shafts.create_pipelines(device),
             self.denoise.create_pipelines(device),
             self.environment.create_pipelines(device),
             self.exposure.create_pipelines(device),
@@ -5483,6 +5498,7 @@ mod tests {
             ("mesh_materials", r.mesh_materials.memory_entries(), Some(65_536)),
             ("environment", r.environment.memory_entries(), Some(8)),
             ("probes", r.probes.memory_entries(), Some(8)),
+            ("fog_shafts", r.fog_shafts.memory_entries(), Some(1)),
             ("light_profiles", r.light_profiles.memory_entries(), Some(LIGHT_PROFILES_BYTES)),
             ("cell_runs", r.cell_runs.memory_entries(), Some(16)),
             ("denoise", r.denoise.memory_entries(), None),

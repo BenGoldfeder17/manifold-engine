@@ -480,6 +480,9 @@ pub struct HeightFog {
     /// Root-frame `z` (cells) where the density is `fog_density` (default `0`).
     pub base_height: f32,
     /// Henyey-Greenstein `g` of an extra sun glow in the fog; `0` = no extra sun term (default).
+    /// At ray quality `High` and `Ultra` the glow seen by the camera is shadowed (light shafts;
+    /// `manifold_render::RenderConfig::fog_shafts`); reflections and indirect light see it
+    /// unshadowed.
     pub phase_g: f32,
     /// Largest opacity the fog reaches (`0..=1`, default `1`).
     pub max_opacity: f32,
