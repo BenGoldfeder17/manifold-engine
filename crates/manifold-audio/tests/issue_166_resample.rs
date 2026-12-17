@@ -1,7 +1,8 @@
 //! Play-time resampling (#166): clips are read with a 4-point Hermite interpolator and, when a
-//! read skips source frames (pitch up, clip rate above the output rate), a triangular low-pass
-//! over the skipped span, in place of 2-point linear interpolation. Every case compares the
-//! rendered audio with the ideal signal and with a linear-interpolation reference computed here.
+//! read skips source frames (pitch up, clip rate above the output rate), with a Kaiser-windowed
+//! sinc low-pass stretched to the step, in place of 2-point linear interpolation. Every case
+//! compares the rendered audio with the ideal signal and with a linear-interpolation reference
+//! computed here.
 
 use manifold_audio::{AudioBus, AudioCenter, AudioClip, EmitterFrame, OutputLimiter};
 use std::f64::consts::TAU;
@@ -85,9 +86,123 @@ fn pitched_down_playback_is_closer_to_the_ideal_tone_than_linear_interpolation()
     assert!(err * 4.0 < err_linear, "rms error {err} is not 4x below linear interpolation's {err_linear}");
 }
 
+/// Renders a `hz` tone (amplitude 0.5) from a `clip_rate` clip on an `out_rate` center at
+/// `pitch` and returns, over frames 40..4000: the RMS error against the ideal tone at
+/// `hz * pitch` (silence when that is above the output's Nyquist frequency), the same error for
+/// linear interpolation, and the rendered level relative to the ideal tone's, in dB.
+fn tone_at(hz: f64, clip_rate: u32, out_rate: u32, pitch: f32) -> (f64, f64, f64) {
+    let amp = 0.5;
+    let clip = sine(hz, amp, clip_rate, clip_rate as usize / 2);
+    let mut ac = center(out_rate);
+    ac.register_sound("tone", AudioClip::from_mono(clip.clone(), clip_rate), AudioBus::Sfx, false);
+    assert!(ac.play_sfx_pitched("tone", 0.0, 0.0, 1.0, pitch));
+    let got = render(&mut ac, 4_000);
+    let step = pitch as f64 * clip_rate as f64 / out_rate as f64;
+    let heard = hz * pitch as f64;
+    let audible = heard < out_rate as f64 / 2.0;
+    let ideal = |k: usize| if audible { amp * (TAU * heard * k as f64 / out_rate as f64).sin() } else { 0.0 };
+    let span = 40..4_000;
+    let err = rms(span.clone().map(|k| got[k] as f64 - ideal(k)));
+    let err_linear = rms(span.clone().map(|k| linear(&clip, k as f64 * step) as f64 - ideal(k)));
+    let level = rms(span.map(|k| got[k] as f64)) / (amp / 2f64.sqrt());
+    (err, err_linear, 20.0 * level.log10())
+}
+
+/// Small and medium pitch-ups (and a 48 kHz clip on a 44.1 kHz device) are read through the
+/// low-pass, which must not cost accuracy in the pass band: at every step between 1 and 2.5, a
+/// tone the output can carry comes out closer to the ideal tone than linear interpolation gets
+/// it, by at least 2x, and by at least 4x for a 5 kHz tone at the pitches the old triangular
+/// filter made worse (1.05 to 1.5).
+#[test]
+fn pitching_up_is_closer_to_the_ideal_tone_than_linear_interpolation() {
+    let mut cases: Vec<(f64, u32, u32, f32, f64)> = Vec::new();
+    for pitch in [1.01f32, 1.02, 1.05, 1.1, 1.2, 1.3, 1.5, 1.7, 2.5] {
+        cases.push((2_000.0, 44_100, 44_100, pitch, 2.0));
+        // At most 10 kHz after the pitch-up: half the output's Nyquist frequency, or below.
+        cases.push((4_000.0, 44_100, 44_100, pitch, 2.0));
+    }
+    for pitch in [1.05f32, 1.1, 1.2, 1.3, 1.5] {
+        cases.push((5_000.0, 44_100, 44_100, pitch, 4.0));
+    }
+    // A 48 kHz recording on a 44.1 kHz device (step 1.088), and a 44.1 kHz one on a 48 kHz
+    // device at pitch 1.1 (step 1.011, inside the crossfade from the plain read).
+    cases.push((5_000.0, 48_000, 44_100, 1.0, 4.0));
+    cases.push((5_000.0, 44_100, 48_000, 1.1, 4.0));
+    for (hz, clip_rate, out_rate, pitch, factor) in cases {
+        let (err, err_linear, _) = tone_at(hz, clip_rate, out_rate, pitch);
+        println!("{hz} Hz, {clip_rate} on {out_rate}, pitch {pitch}: rms error {err:.6}, linear {err_linear:.6}");
+        assert!(
+            err * factor < err_linear,
+            "{hz} Hz, {clip_rate} on {out_rate}, pitch {pitch}: rms error {err} is not {factor}x below linear's {err_linear}"
+        );
+    }
+}
+
+/// The pass band is flat at any step, integer or not, up to a step of 4: a tone that lands at or
+/// below half the output's Nyquist frequency keeps its level within 0.15 dB.
+#[test]
+fn pitching_up_keeps_the_pass_band_flat() {
+    for pitch in [1.1f32, 1.5, 2.0, 3.0, 4.0] {
+        for heard in [1_000.0, 5_000.0, 11_025.0] {
+            let (_, _, db) = tone_at(heard / pitch as f64, 44_100, 44_100, pitch);
+            println!("pitch {pitch}, heard at {heard} Hz: level {db:.3} dB");
+            assert!(db.abs() < 0.15, "pitch {pitch}, heard at {heard} Hz: level changed by {db} dB");
+        }
+    }
+}
+
+/// Tones that would land well above the output's Nyquist frequency (at least 1.36 times it) are
+/// at least 45 dB down at any pitch, where linear interpolation folds them back at full level.
+#[test]
+fn pitching_up_far_past_nyquist_leaves_almost_no_alias() {
+    let full = 0.5 / 2f64.sqrt();
+    for (pitch, lands_at) in [
+        (1.5f32, 30_000.0),
+        (2.0, 30_000.0),
+        (2.0, 40_000.0),
+        (3.0, 34_000.0),
+        (4.0, 60_000.0),
+    ] {
+        let (alias, alias_linear, _) = tone_at(lands_at / pitch as f64, 44_100, 44_100, pitch);
+        let (db, db_linear) = (20.0 * (alias / full).log10(), 20.0 * (alias_linear / full).log10());
+        println!("pitch {pitch}, would land at {lands_at} Hz: alias {db:.1} dB, linear {db_linear:.1} dB");
+        assert!(db < -45.0, "pitch {pitch}, {lands_at} Hz: alias only {db} dB down");
+        assert!(db_linear > -10.0, "pitch {pitch}, {lands_at} Hz: the linear reference should alias ({db_linear} dB)");
+    }
+}
+
+/// A pitch sweep through 1 changes the tone smoothly: just above 1 the read is still almost the
+/// plain interpolated one, so noise played at pitch 1 - 1e-5 and 1 + 1e-5 renders nearly the same
+/// samples (a switch straight to the low-pass would change them by about 16 % of their
+/// level, because the two reads treat the top octave differently).
+#[test]
+fn a_pitch_sweep_through_one_has_no_jump_in_tone() {
+    let rate = 44_100u32;
+    let mut x = 0x9E37_79B9u32;
+    let noise: Vec<f32> = (0..rate / 4)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x & 0xFFFF) as f32 / 65_535.0 - 0.5
+        })
+        .collect();
+    let play = |pitch: f32| {
+        let mut ac = center(rate);
+        ac.register_sound("noise", AudioClip::from_mono(noise.clone(), rate), AudioBus::Sfx, false);
+        assert!(ac.play_sfx_pitched("noise", 0.0, 0.0, 1.0, pitch));
+        render(&mut ac, 256)
+    };
+    let (below, above) = (play(1.0 - 1.0e-5), play(1.0 + 1.0e-5));
+    let level = rms(below.iter().map(|&s| s as f64));
+    let diff = rms(below.iter().zip(&above).map(|(a, b)| (a - b) as f64));
+    println!("noise at pitch 1 -+ 1e-5: level {level:.5}, difference {diff:.6}");
+    assert!(diff < level * 0.01, "difference {diff} across pitch 1 (level {level})");
+}
+
 /// A 15 kHz tone at pitch 2 would be a 30 kHz tone: above what a 44.1 kHz output can carry, so
 /// whatever comes out is an alias (at 14.1 kHz). Linear interpolation passes it at full level;
-/// the decimating read must cut it to less than a quarter.
+/// the decimating read must cut it to less than a hundredth (-40 dB).
 #[test]
 fn pitching_up_past_nyquist_does_not_alias_at_full_level() {
     let (rate, hz, amp) = (44_100u32, 15_000.0, 0.5);
@@ -101,11 +216,11 @@ fn pitching_up_past_nyquist_does_not_alias_at_full_level() {
     let alias_linear = rms(span.map(|k| linear(&clip, 2.0 * k as f64) as f64));
     println!("pitch 2, 15 kHz at 44.1 kHz: alias rms {alias:.6}, linear {alias_linear:.6}");
     assert!(alias_linear > 0.3, "linear interpolation lets the alias through ({alias_linear})");
-    assert!(alias * 4.0 < alias_linear, "alias rms {alias} is not 4x below linear interpolation's {alias_linear}");
+    assert!(alias * 100.0 < alias_linear, "alias rms {alias} is not 100x below linear interpolation's {alias_linear}");
 }
 
 /// Sounds in the pass band survive a pitch-up: a 1 kHz tone played at pitch 2 is a 2 kHz tone
-/// within 1 dB of its level.
+/// within 0.1 dB of its level.
 #[test]
 fn pitching_up_keeps_the_level_of_low_tones() {
     let (rate, amp) = (44_100u32, 0.5);
@@ -118,7 +233,7 @@ fn pitching_up_keeps_the_level_of_low_tones() {
     let want = amp / 2f64.sqrt();
     let db = 20.0 * (level / want).log10();
     println!("pitch 2, 1 kHz: level {db:.3} dB");
-    assert!(db.abs() < 1.0, "level changed by {db} dB");
+    assert!(db.abs() < 0.1, "level changed by {db} dB");
     let crossings = got[441..].windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
     let heard_hz = crossings as f64 / 2.0 / ((4_410 - 441) as f64 / rate as f64);
     assert!((heard_hz - 2_000.0).abs() < 20.0, "heard {heard_hz} Hz");

@@ -1,32 +1,83 @@
 //! Play-time resampling of [`AudioClip`]s.
 //!
 //! Clips keep the sample rate they were made or recorded at; every voice, deck track and emitter
-//! reads its clip at the output rate times its pitch. A read uses a 4-point, 3rd-order Hermite
-//! (Catmull-Rom) interpolator. When it advances by more than one source frame per output frame
-//! (pitched up, or a clip rate above the output rate), up to [`MAX_TAPS`] linearly interpolated
-//! reads spread over the skipped span are averaged with triangular weights instead, which
-//! low-passes the clip before it is decimated. A read that lands on a source frame returns that
-//! frame unchanged.
+//! reads its clip at the output rate times its pitch, `step` clip frames per output frame:
+//!
+//! - **`step <= 1`** (a clip at or below the output rate, played at pitch 1 or lower): a 4-point,
+//!   3rd-order Hermite (Catmull-Rom) interpolation between the clip's frames. A read that lands on
+//!   a clip frame returns that frame unchanged.
+//! - **`step > 1`** (pitched up, or a clip rate above the output rate): a Kaiser-windowed sinc
+//!   low-pass stretched by `step` and evaluated at the read position, so the clip is band-limited
+//!   to what the output can carry before frames are skipped: cutoff at [`SINC_CUTOFF`] of the
+//!   output's Nyquist frequency, [`SINC_ZEROS`] zero crossings (output frames) on each side, about
+//!   `8 * step` clip frames per read and at most [`MAX_TAPS`] (above a step of 4 the kernel is
+//!   compressed to fit, so its cutoff rises with the step).
+//! - Between a step of 1 and `1 + STEP_BLEND` the two reads are crossfaded, so a pitch sweep
+//!   through 1 has no jump in tone.
 
 use crate::AudioClip;
+use std::sync::LazyLock;
 
-/// A read position closer than this to a source frame returns the frame itself (a clip at the
-/// output rate and pitch 1 is passed through sample for sample).
+/// A read position closer than this to a clip frame returns the frame itself (a clip at the
+/// output rate and pitch 1 is passed through sample for sample), and a step closer than this to 1
+/// reads like a step of 1.
 const SNAP_FRAMES: f64 = 1.0e-6;
-/// Most interpolated reads averaged for one output frame when decimating (enough for one read
-/// per source frame up to a step of 4, the highest pitch at a matching rate).
-const MAX_TAPS: usize = 8;
-/// The decimation low-pass fades in between a step of 1 and `1 + STEP_BLEND` source frames per
-/// output frame, so a 48 kHz clip on a 44.1 kHz device (step 1.09) is hardly filtered and a
-/// pitch sweep has no jump in tone.
-const STEP_BLEND: f64 = 0.5;
+/// Zero crossings of the low-pass kernel on each side of the read, in output frames.
+const SINC_ZEROS: usize = 4;
+/// Low-pass cutoff as a fraction of the output's Nyquist frequency (the rest is the transition
+/// band the 8-frame kernel needs).
+const SINC_CUTOFF: f64 = 0.9;
+/// Kaiser window shape: about 55 dB of stop-band attenuation for this kernel length.
+const SINC_BETA: f64 = 6.0;
+/// Kernel table entries per output frame; weights are interpolated linearly between them.
+const SINC_RES: usize = 256;
+/// Table length: the kernel from 0 to `SINC_ZEROS` output frames, plus two zero entries so a
+/// lookup at or just past the end reads 0 without a branch.
+const SINC_TABLE_LEN: usize = SINC_ZEROS * SINC_RES + 2;
+/// Most clip frames one read sums (a step of 4, the highest pitch at a matching rate, at
+/// `SINC_ZEROS` crossings on each side).
+const MAX_TAPS: usize = 32;
+/// Width (in step) of the crossfade from the Hermite read to the low-passed read above a step of 1.
+const STEP_BLEND: f64 = 0.05;
+
+/// One side of the low-pass kernel, `sinc(SINC_CUTOFF * t) * kaiser(t / SINC_ZEROS)` for `t` in
+/// output frames at `SINC_RES` entries per frame. Not normalised: a read divides by the sum of the
+/// weights it used, so DC passes at exactly unit gain at any position and step.
+static SINC_TABLE: LazyLock<[f32; SINC_TABLE_LEN]> = LazyLock::new(|| {
+    let mut table = [0.0f32; SINC_TABLE_LEN];
+    let zeros = SINC_ZEROS as f64;
+    let norm = bessel_i0(SINC_BETA);
+    for (i, w) in table.iter_mut().enumerate().take(SINC_ZEROS * SINC_RES) {
+        let t = i as f64 / SINC_RES as f64;
+        let x = std::f64::consts::PI * SINC_CUTOFF * t;
+        let sinc = if i == 0 { 1.0 } else { x.sin() / x };
+        let r = t / zeros;
+        let window = bessel_i0(SINC_BETA * (1.0 - r * r).max(0.0).sqrt()) / norm;
+        *w = (sinc * window) as f32;
+    }
+    table
+});
+
+/// Modified Bessel function of the first kind, order 0 (power series; for the Kaiser window).
+fn bessel_i0(x: f64) -> f64 {
+    let (mut sum, mut term) = (1.0f64, 1.0f64);
+    let q = x * x / 4.0;
+    for k in 1..64 {
+        term *= q / (k * k) as f64;
+        sum += term;
+        if term < sum * 1.0e-12 {
+            break;
+        }
+    }
+    sum
+}
 
 impl AudioClip {
-    /// Stereo sample at `time_secs` for a reader that advances `step` source frames per output
-    /// frame (`pitch * clip rate / output rate`; `1.0` or less reads a single interpolated
-    /// point). Time is `f64` so that positions far into a long clip still resolve to the right
-    /// sample. A looping read wraps from the last frame to the first; a one-shot read holds the
-    /// first and last frames outside the clip.
+    /// Stereo sample at `time_secs` for a reader that advances `step` clip frames per output
+    /// frame (`pitch * clip rate / output rate`; `1.0` or less reads a single interpolated point).
+    /// Time is `f64` so that positions far into a long clip still resolve to the right sample. A
+    /// looping read wraps from the last frame to the first; a one-shot read holds the first and
+    /// last frames outside the clip.
     #[inline]
     pub(crate) fn sample_stereo_stepped(&self, time_secs: f64, looping: bool, step: f64) -> [f32; 2] {
         let n = self.len_frames();
@@ -35,48 +86,63 @@ impl AudioClip {
         }
         let pos = time_secs.max(0.0) * self.sample_rate as f64;
         let pos = if looping { pos.rem_euclid(n as f64) } else { pos.min((n - 1) as f64) };
-        // Half-width (source frames) of the triangular decimation kernel.
-        let half = if step > 1.0 + SNAP_FRAMES && step.is_finite() {
-            step * ((step - 1.0) / STEP_BLEND).min(1.0)
-        } else {
-            0.0
-        };
-        if half <= 0.0 {
+        if step.is_nan() || step <= 1.0 + SNAP_FRAMES {
             return self.hermite_at(pos, n, looping);
         }
-        let taps = ((2.0 * half).ceil() as usize).clamp(2, MAX_TAPS);
-        let mut acc = [0.0f32; 2];
-        let mut weight = 0.0f32;
-        for k in 0..taps {
-            // Tap centres at -1 + (2k + 1) / taps of the half-width: evenly spread, none on the
-            // kernel's zero-weight ends.
-            let u = (2 * k + 1) as f64 / taps as f64 - 1.0;
-            let w = (1.0 - u.abs()) as f32;
-            let s = self.linear_at(pos + u * half, n, looping);
-            acc[0] += s[0] * w;
-            acc[1] += s[1] * w;
-            weight += w;
+        let low_passed = self.sinc_at(pos, n, looping, step);
+        let blend = (step - 1.0) / STEP_BLEND;
+        if blend >= 1.0 {
+            return low_passed;
         }
-        [acc[0] / weight, acc[1] / weight]
+        let plain = self.hermite_at(pos, n, looping);
+        let a = blend as f32;
+        [
+            plain[0] + (low_passed[0] - plain[0]) * a,
+            plain[1] + (low_passed[1] - plain[1]) * a,
+        ]
     }
 
-    /// 2-point interpolation at `pos` source frames (`n = len_frames() > 0`), for the taps of the
-    /// decimation kernel, whose own low-pass makes a longer interpolator pointless.
+    /// Low-passed read at `pos` clip frames for a reader advancing `step > 1` frames per output
+    /// frame (`n = len_frames() > 0`): the weighted mean of every clip frame within the kernel's
+    /// reach, weighted by the kernel stretched by `step`.
     #[inline]
-    fn linear_at(&self, pos: f64, n: usize, looping: bool) -> [f32; 2] {
-        let floor = pos.floor();
-        let f = (pos - floor) as f32;
-        let base = floor as i64;
-        let (i0, i1) = if looping {
-            (base.rem_euclid(n as i64) as usize, (base + 1).rem_euclid(n as i64) as usize)
-        } else {
-            (base.clamp(0, n as i64 - 1) as usize, (base + 1).clamp(0, n as i64 - 1) as usize)
+    fn sinc_at(&self, pos: f64, n: usize, looping: bool, step: f64) -> [f32; 2] {
+        let table: &[f32; SINC_TABLE_LEN] = &SINC_TABLE;
+        // Reach of the kernel in clip frames, and table entries per clip frame of distance.
+        let reach = (step * SINC_ZEROS as f64).min((MAX_TAPS / 2) as f64);
+        let scale = (SINC_ZEROS * SINC_RES) as f64 / reach;
+        // Every clip frame strictly inside `pos +- reach` (the kernel is 0 at the ends).
+        let first = (pos - reach).floor() as i64 + 1;
+        let last = (pos + reach).ceil() as i64 - 1;
+        // Table position of `first`, advanced by `scale` per frame (its sign flips at `pos`).
+        let mut d = ((first as f64 - pos) * scale) as f32;
+        let dd = scale as f32;
+        let (mut acc_l, mut acc_r, mut weight) = (0.0f32, 0.0f32, 0.0f32);
+        let mut tap = |sl: f32, sr: f32| {
+            let u = d.abs();
+            let i = (u as usize).min(SINC_TABLE_LEN - 2);
+            let w = table[i] + (table[i + 1] - table[i]) * (u - i as f32);
+            acc_l += sl * w;
+            acc_r += sr * w;
+            weight += w;
+            d += dd;
         };
-        let (l, r) = (&self.samples_left, &self.samples_right);
-        [l[i0] + (l[i1] - l[i0]) * f, r[i0] + (r[i1] - r[i0]) * f]
+        let (l, r) = (&self.samples_left[..n], &self.samples_right[..n]);
+        if first >= 0 && last < n as i64 {
+            let span = first as usize..last as usize + 1;
+            for (&sl, &sr) in l[span.clone()].iter().zip(&r[span]) {
+                tap(sl, sr);
+            }
+        } else {
+            for j in first..=last {
+                let k = if looping { j.rem_euclid(n as i64) } else { j.clamp(0, n as i64 - 1) } as usize;
+                tap(l[k], r[k]);
+            }
+        }
+        if weight > 0.0 { [acc_l / weight, acc_r / weight] } else { [0.0, 0.0] }
     }
 
-    /// Catmull-Rom interpolation at `pos` source frames (`n = len_frames() > 0`).
+    /// Catmull-Rom interpolation at `pos` clip frames (`n = len_frames() > 0`).
     #[inline]
     fn hermite_at(&self, pos: f64, n: usize, looping: bool) -> [f32; 2] {
         let floor = pos.floor();

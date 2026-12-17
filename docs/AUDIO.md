@@ -5,10 +5,11 @@ transitions, stingers, bindings, parameters, mix routes) and its sound effects t
 palette** (re-skinned engine sounds, variation, voice limits). Both are declared in TOML, checked
 strictly, driven from Rust or from blueprint rules, and verified headlessly with
 `manifold audio validate` and deterministic offline renders. Without `score.toml` and
-`palette.toml` the engine sounds exactly as before: the built-in stock score reproduces the old
-exploration / chase music sample for sample. One sound is gone unless a game asks for it: the
-synthesized 60 Hz luminaire hum that used to play under every game is off by default (section 4,
-*The luminaire hum*).
+`palette.toml` the engine sounds as before: the built-in stock score makes the same music
+decisions as the old exploration / chase music, frame for frame (its samples differ slightly
+from the old engine's where a clip is resampled, section 4). One sound is gone unless a game
+asks for it: the synthesized 60 Hz luminaire hum that used to play under every game is off by
+default (section 4, *The luminaire hum*).
 
 ## 1. Drop your files
 
@@ -356,23 +357,38 @@ literals add `..AudioEmitterDef::default()` / `..EmitterFrame::default()`, or `p
 `PositionalSfx` and `Sound { .. }`, which have no `Default`).
 
 **Resampling.** A clip keeps the sample rate it was made or recorded at and is converted while it
-plays, to the output rate times its pitch. Each read is a 4-point, 3rd-order Hermite
-(Catmull-Rom) interpolation between the clip's frames. When a read advances by more than one
-clip frame per output frame (a pitch above 1, or a clip rate above the device's), up to 8
-linearly interpolated reads spread over the skipped frames are averaged with triangular weights,
-which low-passes the clip before frames are dropped; the filter fades in between a step of 1 and
-1.5 frames, so a 48 kHz clip on a 44.1 kHz device (step 1.09) is all but unfiltered. Measured
-against 2-point linear interpolation (what the engine did before): a 5 kHz tone in a 44.1 kHz
-clip played on a 48 kHz device has 8 times less error (RMS 0.0020 against 0.0162 at amplitude
-0.5), and a 15 kHz tone at pitch 2 on a 44.1 kHz device, which can only come out as an alias at
-14.1 kHz, is 25 dB quieter (RMS 0.019 against 0.354). A clip at the device's rate played at
-pitch 1 is passed through sample for sample. What it is not: a windowed-sinc resampler. A pitch
-above 1.5 costs highs that would have survived (a tone that lands on 10 kHz after an octave up is
-about 2.3 dB down, one on 2 kHz 0.1 dB), aliases above the first fold are reduced, not removed,
-and nothing is converted when a clip is loaded, so a 22.05 kHz clip has no content above 11 kHz
-however it is played. Cost, 32 one-shot voices at once on one core of the development machine in
-a `dev` build: 3 to 5 % of real time at pitch 1 (as before), about 10 % with all 32 pitched to 2
-or 4.
+plays, to the output rate times its pitch. The *step* is how many clip frames one output frame
+moves on: `pitch x clip rate / output rate`.
+
+- **Step 1 or less** (a clip at or below the device's rate, at pitch 1 or lower): a 4-point,
+  3rd-order Hermite (Catmull-Rom) interpolation between the clip's frames. A clip at the
+  device's rate played at pitch 1 is passed through sample for sample.
+- **Step above 1** (a pitch above 1, or a clip rate above the device's): a Kaiser-windowed sinc
+  low-pass, 8 output frames long and stretched by the step (about `8 x step` clip frames per
+  read, at most 32), so the clip is band-limited to what the output can carry before frames are
+  skipped. At any step from 1.05 to 4 the pass band is flat within 0.11 dB up to half the
+  output's Nyquist frequency (11 kHz on a 44.1 kHz device), then rolls off: -0.4 dB at 13 kHz,
+  -1.2 dB at 15 kHz, -2.6 dB at 17 kHz, -4.8 dB at 19 kHz. A tone that would land above the
+  Nyquist frequency comes out as a weakened alias: -12 dB if it would land at 23 kHz, -23 dB at
+  26 kHz, 53 dB or more down from 30 kHz up.
+- Between a step of 1 and 1.05 the two reads are crossfaded, so a pitch sweep through 1 changes
+  tone smoothly.
+
+Measured against 2-point linear interpolation (what the engine did before), as RMS error from
+the ideal tone at amplitude 0.5: a 5 kHz tone in a 44.1 kHz clip on a 48 kHz device 0.0020
+against 0.0162; in a 48 kHz clip on a 44.1 kHz device 0.0007 against 0.0137; pitched up 1.05 to
+1.5 on a 44.1 kHz device 0.0004 to 0.0008 against 0.016; and a 15 kHz tone at pitch 2, which can
+only come out as an alias at 14.1 kHz, is 54 dB down where linear interpolation passed it at full
+level. At a whole-number step (pitch 2, 3 or 4 on a clip at the device's rate) linear
+interpolation read the clip's own frames, so it lost nothing in the pass band but let every
+alias through; the low-pass trades the roll-off above for that. What it is not: nothing is
+converted when a clip is loaded, so a 22.05 kHz clip has no content above 11 kHz however it is
+played; the Hermite read softens the top octave of a clip it plays at a step below 1; and above
+a step of 4 (a clip rate above the device's, played pitched up) the kernel is squeezed into 32
+clip frames, so its cutoff rises with the step and aliases come back. Cost, 32 one-shot voices
+at once on one core of the development machine in a `dev` build (a shared machine, so give or
+take a third): 3 to 5 % of real time at a step of 1 or less, 6 to 9 % pitched up 1.2 to 2, 11 to
+15 % all at pitch 4.
 
 Blueprint rules (TOML):
 
@@ -650,9 +666,10 @@ same call).
   `audio_asset` with `actor_emitters = true`), emitter height, per-level overrides outside
   `[levels.<id>]`, a partial `audio_center.toml` that only adds entries (across several assets
   folders the catalogs are merged, section 1), pitch for built-in engine cues (footsteps,
-  alerts), for UI sounds and for music, and Doppler; a windowed-sinc resampler, conversion to
-  the device rate at load time, streaming of long files from disk (every clip is decoded whole
-  into memory), and a limiter with attack, release or look-ahead (section 4).
+  alerts), for UI sounds and for music, and Doppler; a steeper (longer-kernel) resampler and a
+  windowed-sinc read for steps below 1, conversion to the device rate at load time, streaming
+  of long files from disk (every clip is decoded whole into memory), and a limiter with attack,
+  release or look-ahead (section 4).
 - **Verification status**: the score, palette and emitter behaviour is tested by deterministic
   offline renders and numeric checks (sample-exact transition frames, crossfade continuity, stem
   phase and gain, parameter smoothing, low-pass and gain routes, palette choices and limits; the
