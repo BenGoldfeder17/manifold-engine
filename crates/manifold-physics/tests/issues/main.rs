@@ -8,6 +8,7 @@ mod issue_86_npc_bodies;
 mod issue_86_npc_sweep;
 mod issue_87_nav_blocker;
 mod issue_88_body_queries;
+mod issue_88_one_way_ghosts;
 mod issue_88_precise_body_rays;
 mod issue_88_query_bounds;
 mod issue_88_ray_body_chart;

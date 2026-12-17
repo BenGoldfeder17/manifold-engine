@@ -14,6 +14,7 @@ use manifold_core::solid::{cell_boxes, edge_blocks};
 use manifold_core::topo::{Unfolded, V2, Xf, edge_coords, exit_edge, pass_sight, unfold, xf_of};
 use manifold_core::world::{CellId, ConstraintDef, ConstraintKind, ForceFieldDef, Pose, World};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 pub type BodyId = u32;
 pub type ProjectileId = u32;
@@ -158,57 +159,102 @@ pub(crate) fn reach_steps(reach: f32) -> u32 {
 /// Cells around `root` where a body can touch a player of `radius`: as many portal steps as the
 /// furthest-reaching non-debris body needs ([`player_body_steps`]; two when no body reaches
 /// beyond one cell). Each caller skips a body found deeper than its own [`player_body_steps`], so
-/// a far-reaching body somewhere does not bring every other body in from far away (in a portal
-/// level a cell several steps out can unfold onto the player's own spot while being another
-/// place). Beyond two steps the flood stops at the cell count of a flat grid's diamond of that
-/// depth.
+/// a far-reaching body somewhere does not bring every other body in from far away. Cells that
+/// land on a square listed fewer steps out are left out ([`unfold_steps`]). Beyond two steps the
+/// flood stops at the cell count of a flat grid's diamond of that depth.
 fn unfold_player_bodies(world: &World, root: CellId, bodies: &[RigidBody], radius: f32) -> Vec<Unfolded> {
     let depth = bodies.iter().filter(|b| !b.is_debris).map(|b| player_body_steps(&b.shape, radius)).max().unwrap_or(2);
     unfold_steps(world, root, depth)
 }
 
-/// The cells within `depth` see-through portal steps of `root` (at least two steps), each once.
+/// The cells within `depth` see-through portal steps of `root` (at least two steps), each once,
+/// at the first chart a breadth-first flood finds for it, like `manifold_core::topo::unfold` with
+/// one difference: a cell whose unit square, in `root`'s chart, is the square of a cell listed
+/// fewer steps out (`root` included) is not listed there and not flooded on from (it may still
+/// be listed later through another way). Such a cell is another place that a one-way or
+/// overwritten link, or a loop round a corner where more than four cells meet, folds onto a
+/// nearer one, and its bodies would be met where they are not ("ghosts"; issue #88).
+///
+/// Within two steps this only ever drops a cell that the flood reaches by leaving a cell through
+/// the very edge it entered by, when that edge leads elsewhere than back (one-way or overwritten
+/// links): a step across an edge places the neighbour adjacent across that edge, so no other
+/// two-step cell can land on the root's or a one-step cell's square. In a level whose links all
+/// lead back, a flood of at most two steps lists exactly what `unfold` lists.
+///
+/// Cells the same number of steps out may still share a square (round a corner where more or
+/// fewer than four cells meet) and are all listed.
 pub(crate) fn unfold_steps(world: &World, root: CellId, depth: u32) -> Vec<Unfolded> {
-    if depth > 2 {
-        let d = depth as usize;
-        unfold(world, root, depth, 2 * d * (d + 1) + 1, pass_sight)
-    } else {
-        // 1 + 4 + 12: every distinct cell two portal steps can reach.
-        unfold(world, root, 2, 17, pass_sight)
-    }
+    let mut out = Vec::new();
+    unfold_steps_into(world, root, depth, &mut out);
+    out
+}
+
+/// The unit square a cell's chart lands on in the root's chart (its lower-left corner): charts
+/// are unit squares glued edge to edge and turned by quarter turns, so the centre of a cell maps
+/// to the middle of a grid square.
+fn chart_square(to_root: &Xf) -> [i32; 2] {
+    let c = to_root.point([0.5, 0.5]);
+    [c[0].floor() as i32, c[1].floor() as i32]
 }
 
 /// [`unfold_steps`] written into `out` (cleared first), so that a caller flooding round many
-/// cells in a row reuses one buffer: the same cells with the same transforms in the same order.
-/// The common two-step flood (at most 17 cells) finds repeats by a linear search instead of
-/// `unfold`'s hash set.
+/// cells in a row reuses one buffer. The common two-step flood (at most 17 cells) finds repeats
+/// by a linear search instead of hash sets.
 pub(crate) fn unfold_steps_into(world: &World, root: CellId, depth: u32, out: &mut Vec<Unfolded>) {
+    // 1 + 4 + 12: every distinct cell two portal steps can reach.
     const TWO_STEP_CELLS: usize = 17;
     out.clear();
-    if depth > 2 {
-        out.extend(unfold_steps(world, root, depth));
-        return;
-    }
     if (root as usize) >= world.len() {
         return;
     }
-    // `unfold(world, root, 2, 17, pass_sight)`, step for step.
+    let (depth, cap) = if depth > 2 {
+        let d = depth as usize;
+        (depth, 2 * d * (d + 1) + 1)
+    } else {
+        (2, TWO_STEP_CELLS)
+    };
+    let large = cap > TWO_STEP_CELLS;
+    // Large floods only: the cells listed, and the fewest steps out a square was listed at.
+    let mut seen: HashSet<CellId> = HashSet::new();
+    let mut nearest: HashMap<[i32; 2], u32> = HashMap::new();
+    if large {
+        seen.insert(root);
+        nearest.insert([0, 0], 0);
+    }
     out.push(Unfolded { cell: root, to_root: Xf::IDENTITY, depth: 0, parent: u32::MAX, via_edge: 0 });
     let mut head = 0;
-    while head < out.len() && out.len() < TWO_STEP_CELLS {
+    while head < out.len() && out.len() < cap {
         let cur = out[head];
         head += 1;
-        if cur.depth >= 2 {
+        if cur.depth >= depth {
             continue;
         }
         for e in 0..4u8 {
             let edge = &world.cell(cur.cell).edges[e as usize];
-            if !pass_sight(edge) || out.iter().any(|u| u.cell == edge.to) {
+            if !pass_sight(edge) {
+                continue;
+            }
+            let listed = if large { seen.contains(&edge.to) } else { out.iter().any(|u| u.cell == edge.to) };
+            if listed {
                 continue;
             }
             let to_root = xf_of(e, edge).inverse().then(&cur.to_root);
+            let square = chart_square(&to_root);
+            // Listed fewer steps out: at most `cur.depth`, as the new cell is `cur.depth + 1` out.
+            let folded = if large {
+                nearest.get(&square).is_some_and(|&d| d <= cur.depth)
+            } else {
+                out.iter().any(|u| u.depth <= cur.depth && chart_square(&u.to_root) == square)
+            };
+            if folded {
+                continue;
+            }
+            if large {
+                seen.insert(edge.to);
+                nearest.entry(square).or_insert(cur.depth + 1);
+            }
             out.push(Unfolded { cell: edge.to, to_root, depth: cur.depth + 1, parent: head as u32 - 1, via_edge: e });
-            if out.len() >= TWO_STEP_CELLS {
+            if out.len() >= cap {
                 break;
             }
         }
@@ -2488,13 +2534,87 @@ mod tests {
         assert!(unfolded.iter().all(|u| u.depth <= 2));
         assert_eq!(unfolded.len(), 17, "every cell two portal steps can reach");
 
-        // The buffer-reusing flood the ray walk uses lists the same cells the same way.
+        // The buffer-reusing flood the ray walk uses lists the same cells the same way. Every
+        // link leads back, so within two steps nothing is folded: the cells `unfold` lists.
+        // Three steps out the tree's corners have five cells round them, and a leaf of one
+        // branch lands on a leaf square of the next branch listed two steps nearer.
         let mut out = Vec::new();
         for cell in 0..world.len() as CellId {
             for depth in [0, 2, 3] {
                 unfold_steps_into(&world, cell, depth, &mut out);
                 assert_eq!(out, unfold_steps(&world, cell, depth), "cell {cell} depth {depth}");
+                assert_only_folded_cells_left_out(&world, cell, depth);
+                if depth <= 2 {
+                    assert_eq!(out, plain_unfold(&world, cell, depth), "cell {cell} depth {depth}");
+                }
             }
+        }
+        assert!(unfold_steps(&world, 1, 3).len() < plain_unfold(&world, 1, 3).len());
+    }
+
+    /// The flood `unfold_steps` made before it left out folded cells (issue #88).
+    fn plain_unfold(world: &World, root: CellId, depth: u32) -> Vec<Unfolded> {
+        if depth > 2 {
+            let d = depth as usize;
+            unfold(world, root, depth, 2 * d * (d + 1) + 1, pass_sight)
+        } else {
+            unfold(world, root, 2, 17, pass_sight)
+        }
+    }
+
+    /// In a world where no cell can be reached by two ways, `unfold_steps` lists what `unfold`
+    /// lists, with the same charts, less the cells that land on a square listed fewer steps out.
+    fn assert_only_folded_cells_left_out(world: &World, root: CellId, depth: u32) {
+        let new = unfold_steps(world, root, depth);
+        let same = |a: &Unfolded, b: &Unfolded| a.cell == b.cell && a.to_root == b.to_root && a.depth == b.depth;
+        for old in plain_unfold(world, root, depth) {
+            if new.iter().any(|u| same(u, &old)) {
+                continue;
+            }
+            let square = chart_square(&old.to_root);
+            assert!(
+                new.iter().any(|u| u.depth < old.depth && chart_square(&u.to_root) == square),
+                "root {root} depth {depth}: cell {} left out though nothing nearer is on its square",
+                old.cell
+            );
+        }
+        assert!(new.iter().all(|u| plain_unfold(world, root, depth).iter().any(|o| same(u, o))));
+    }
+
+    /// On a flat grid no cell lands on another's square, at any depth.
+    #[test]
+    fn a_flat_grid_floods_as_unfold_does() {
+        let mut b = WorldBuilder::new();
+        let grid = b.euclidean_room(9, 9, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0);
+        let world = b.finish(LevelMeta { spawn: Pose::new(grid.base, 0.5, 0.5, 0.0), ..LevelMeta::default() });
+        for cell in [grid.at(0, 0), grid.at(4, 4), grid.at(7, 2)] {
+            for depth in 1..=MAX_PLAYER_BODY_STEPS {
+                assert_eq!(unfold_steps(&world, cell, depth), plain_unfold(&world, cell, depth), "{cell} {depth}");
+            }
+        }
+    }
+
+    /// A one-way link folds D onto A's square two steps out (A east -> B west, B west <-> D
+    /// east): the flood from A leaves D out, and D's other neighbour with it; from B, D is one
+    /// step out and listed.
+    #[test]
+    fn a_cell_folded_onto_a_nearer_square_is_left_out() {
+        let mut b = WorldBuilder::new();
+        let room = |b: &mut WorldBuilder| {
+            b.euclidean_room(1, 1, 0.0, 2.5, mat::CONCRETE, mat::BRICK, mat::SKY, true, 0).at(0, 0)
+        };
+        let (a, bb, d, w) = (room(&mut b), room(&mut b), room(&mut b), room(&mut b));
+        b.link(bb, 2, d, 0, EdgeKind::Open);
+        b.link(d, 2, w, 0, EdgeKind::Open);
+        b.link_one_way(a, 0, bb, 2, EdgeKind::Open, false, 0.0);
+        let world = b.finish(LevelMeta { spawn: Pose::new(a, 0.5, 0.5, 0.0), ..LevelMeta::default() });
+        let cells = |root, depth| unfold_steps(&world, root, depth).iter().map(|u| u.cell).collect::<Vec<_>>();
+        for depth in [2, 3, 5] {
+            assert_eq!(cells(a, depth), vec![a, bb], "depth {depth}");
+            assert_eq!(cells(bb, depth), vec![bb, d, w], "depth {depth}");
+            // The old flood listed D on A's own square.
+            let old = plain_unfold(&world, a, depth);
+            assert!(old.iter().any(|u| u.cell == d && chart_square(&u.to_root) == [0, 0]));
         }
     }
 
@@ -2513,6 +2633,7 @@ mod tests {
             for depth in [1, 2, 4] {
                 unfold_steps_into(&world, cell, depth, &mut out);
                 assert_eq!(out, unfold_steps(&world, cell, depth), "cell {cell} depth {depth}");
+                assert_eq!(out, plain_unfold(&world, cell, depth), "cell {cell} depth {depth}");
             }
         }
     }

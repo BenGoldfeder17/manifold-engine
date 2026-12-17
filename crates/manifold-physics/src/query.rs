@@ -9,7 +9,9 @@
 //!
 //! Everything is portal-aware in the way the player's own body tests are: the cells around the
 //! query cell are unfolded through see-through edges into the query cell's chart, so a body one
-//! cell over is met across a plain, turned, mirrored or lifted link alike.
+//! cell over is met across a plain, turned, mirrored or lifted link alike. A cell that lands on
+//! the square of a nearer one is left out (see [`OverlapQuery::max_steps`]), so a one-way link
+//! that folds another room onto the query cell does not bring that room's bodies in.
 //!
 //! Limits: a body is found from at most [`MAX_PLAYER_BODY_STEPS`] portal steps of its centre's
 //! cell; in the overlap queries spheres and cylinders are circles and boxes are their turned
@@ -108,9 +110,22 @@ pub struct OverlapQuery {
     pub include_debris: bool,
     /// Cap on the see-through portal steps from the query cell within which bodies are looked
     /// for. `None` = as many as the query shape and the largest indexed body need (two for
-    /// shapes and bodies up to a cell across), never more than [`MAX_PLAYER_BODY_STEPS`]. In a
-    /// portal level a cell several steps out can unfold onto the query spot while being another
-    /// place; a cap of 1 or 2 rules that out for large shapes.
+    /// shapes and bodies up to a cell across), never more than [`MAX_PLAYER_BODY_STEPS`]; `0`
+    /// looks in the query cell only.
+    ///
+    /// A cell that lands on the square of a cell fewer steps out is not looked in: it is another
+    /// place that a one-way or overwritten link (from two steps out) or a loop round a corner
+    /// where more than four cells meet (from three) folds onto a nearer one, and its bodies are
+    /// not where it lands. Such a cell is left out whole, so a body standing in it is missed
+    /// also where it really pokes through a door into a cell next to the query cell: with A's
+    /// east door leading one way into B's west side and B's west side leading on to D, a post
+    /// in D close enough to that door to reach into B is not met by a shape in A that reaches
+    /// over A's east edge into B, only by queries in B (rays are not affected: they look again
+    /// from each cell they enter). Keep bodies behind the arrival side of a one-way door further
+    /// from it than their own reach. What remains round a corner where more than four cells
+    /// meet: two cells two or more steps out can land on one square beside it and both are
+    /// looked in, and a cell that only touches the corner can be left out; positions across
+    /// that corner are approximate. A cap of 1 rules both out.
     pub max_steps: Option<u32>,
 }
 

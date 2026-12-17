@@ -21,6 +21,7 @@ mod issue_131_water_surface;
 mod issue_172_rng_distributions;
 mod issue_172_rng_tiny_rate;
 mod issue_87_nav;
+mod issue_87_nav_thin_obstacles;
 mod issue_87_path_follower;
 mod issue_93_stylised_sky_runout;
 mod issue_94_sky_lid;

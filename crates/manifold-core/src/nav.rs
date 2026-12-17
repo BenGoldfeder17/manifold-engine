@@ -417,8 +417,8 @@ struct Grid<'a, F: Fn(CellId, V2) -> bool> {
     open: Vec<u8>,
     /// Per cell edge: 0 = not tested yet, 1 = walkable, 2 = not.
     edge_ok: Vec<u8>,
-    /// Grid moves a path may not use (they failed the walk test after an earlier search).
-    banned: Vec<(u32, u32)>,
+    /// Grid moves `(from, to)` walk-tested so far ([`Grid::move_walks`]) and the answer.
+    walks: HashMap<(u32, u32), bool>,
 }
 
 impl<F: Fn(CellId, V2) -> bool> Grid<'_, F> {
@@ -465,6 +465,34 @@ impl<F: Fn(CellId, V2) -> bool> Grid<'_, F> {
         self.edge_ok[at] == 1
     }
 
+    /// The transform from node `from`'s chart into the chart of the node a grid move across
+    /// `edge` ([`NO_EDGE`] inside a cell) leads to.
+    fn move_xf(&self, from: u32, edge: u8) -> Xf {
+        if edge == NO_EDGE {
+            Xf::IDENTITY
+        } else {
+            xf_of(edge, &self.world.cell(self.point(from).cell).edges[edge as usize])
+        }
+    }
+
+    /// The walk test of the grid move from `from` to `to` across `edge`: the agent walks
+    /// straight from one node centre to the other ([`walk_segment`]) without being stopped or
+    /// deflected and with `blocked` false at every sub-step, and arrives in `to`'s cell. The
+    /// search asks it lazily (only for the move a node is about to be expanded through), and
+    /// the answer is kept, so a move is walked at most once per [`find_path`] call.
+    fn move_walks(&mut self, from: u32, to: u32, edge: u8) -> bool {
+        if let Some(&ok) = self.walks.get(&(from, to)) {
+            return ok;
+        }
+        let (prev, p) = (self.point(from), self.point(to));
+        let target = self.move_xf(from, edge).inverse().point(p.pos);
+        let delta = [target[0] - prev.pos[0], target[1] - prev.pos[1]];
+        let ok =
+            walk_segment(self.world, prev, delta, self.agent, Some(&self.blocked)).is_some_and(|a| a.cell == p.cell);
+        self.walks.insert((from, to), ok);
+        ok
+    }
+
     /// The open node one grid move from `node` and the cell edge the move crosses
     /// ([`NO_EDGE`] inside a cell). A move may cross one edge, not a cell corner.
     fn neighbour(&mut self, node: u32, dx: i32, dy: i32) -> Option<(u32, u8)> {
@@ -498,7 +526,7 @@ impl<F: Fn(CellId, V2) -> bool> Grid<'_, F> {
                 (self.node(to_slot, nx, ny), e)
             }
         };
-        (self.is_open(next) && !self.banned.contains(&(node, next))).then_some((next, edge))
+        self.is_open(next).then_some((next, edge))
     }
 
     /// The moves out of `node`: `(neighbour, cost, edge crossed)`. A diagonal needs both
@@ -642,9 +670,15 @@ fn search<F: Fn(CellId, V2) -> bool>(
     let (mut goal_g, mut goal_parent) = (NONE, NONE);
     // Smallest (f, h, node) first: equal costs always come out in the same order.
     let mut heap: BinaryHeap<Reverse<(u32, u32, u32)>> = BinaryHeap::new();
+    // Every way into a node offered so far: `(g through it, from, edge)`, `from` an expanded
+    // node or NONE for the start. A grid move is walk-tested only when the node it leads to
+    // comes up for expansion through it; if it fails, the node falls back on its best other
+    // offer whose move walks, so the search itself routes round what the walk test meets.
+    let mut offers: HashMap<u32, Vec<(u32, u32, u8)>> = HashMap::new();
     let start_links = grid.nodes_near(start, true);
     for &(node, cost, _) in &start_links {
         g[node as usize] = cost;
+        offers.entry(node).or_default().push((cost, NONE, NO_EDGE));
         let h = octile(grid.unfolded(node), goal_unfolded, res);
         heap.push(Reverse((cost + h, h, node)));
     }
@@ -658,6 +692,33 @@ fn search<F: Fn(CellId, V2) -> bool>(
             break;
         }
         if done[node as usize] || f != g[node as usize].saturating_add(h) {
+            continue;
+        }
+        let (from, edge) = parent[node as usize];
+        if from != NONE && !grid.move_walks(from, node, edge) {
+            // Cheapest other offer whose move walks (the start's need no test); ties go to the
+            // smaller node id, so the same inputs give the same path.
+            let list = offers.get_mut(&node).expect("a node in the heap was offered");
+            list.sort_unstable();
+            let mut next_best = None;
+            for &(through, w, e) in list.iter() {
+                if w == NONE || grid.move_walks(w, node, e) {
+                    next_best = Some((through, w, e));
+                    break;
+                }
+            }
+            match next_best {
+                Some((through, w, e)) => {
+                    g[node as usize] = through;
+                    parent[node as usize] = (w, e);
+                    heap.push(Reverse((through + h, h, node)));
+                }
+                // Unreachable for now; a later expansion may still offer a way in.
+                None => {
+                    g[node as usize] = NONE;
+                    parent[node as usize] = (NONE, NO_EDGE);
+                }
+            }
             continue;
         }
         done[node as usize] = true;
@@ -679,7 +740,11 @@ fn search<F: Fn(CellId, V2) -> bool>(
         grid.moves(node, &mut moves);
         for &(next, cost, edge) in &moves {
             let through = g[node as usize] + cost;
-            if !done[next as usize] && through < g[next as usize] {
+            if done[next as usize] {
+                continue;
+            }
+            offers.entry(next).or_default().push((through, node, edge));
+            if through < g[next as usize] {
                 g[next as usize] = through;
                 parent[next as usize] = (node, edge);
                 let h = octile(grid.unfolded(next), goal_unfolded, res);
@@ -719,9 +784,16 @@ fn search<F: Fn(CellId, V2) -> bool>(
 /// Moves go to the eight neighbours, never across a corner, and across a cell edge only where
 /// [`can_walk_past_props`] allows (not into void cells, not back through a one-way door, not
 /// up a step or down a drop too high) with the far point placed by the edge's own transform,
-/// so turned, mirrored and lifted links are followed. Every leg of the returned path passes
-/// [`walk_clear`]; with [`NavOptions::smooth`] the legs are as long as a straight walk allows
-/// (and `blocked` is false along them).
+/// so turned, mirrored and lifted links are followed. A move is used only if the agent can walk
+/// it straight from node centre to node centre with `blocked` false all along (tested in the
+/// search, so the path goes round an obstacle thinner than the node spacing rather than through
+/// it, and is `None` only when no way of such moves exists). Every leg of the returned path passes
+/// [`walk_clear`], and `blocked` is false along it, tested at the walk's sub-steps (at most
+/// `max(0.45 * agent.radius, 0.02)` cells apart), with one exception: a leg straight from
+/// `start` to the first grid node, or from the last grid node to `goal` (at most a step and a
+/// half of the grid long), is tested only at that node, so an agent that starts against an
+/// obstacle can still walk away. With [`NavOptions::smooth`] the legs are as long as such a
+/// walk allows.
 ///
 /// The first point is `start` and, for a complete path, the last is `goal` exactly; no two
 /// neighbouring points are the same place (a path whose start is its goal is those two points
@@ -774,64 +846,34 @@ pub fn find_path(
         edge_ok: vec![0; cells.len() * 4],
         cells,
         slot_of,
-        banned: Vec::new(),
+        walks: HashMap::new(),
     };
 
-    // A grid move is judged by its two ends; the walk test below is the last word. A move
-    // that fails it is struck out and the search run again (rare: a few tries at most).
-    for attempt in 0..SEARCH_TRIES {
-        let Found { nodes, mut reached, first, last } = search(&mut grid, start, goal, goal_unfolded, opts)?;
-        // The raw path: every point with the transform from its chart into the next one's.
-        let mut raw: Vec<(NavPoint, Xf)> = vec![(start, first)];
-        let mut bad_move = false;
-        for (k, &(node, edge)) in nodes.iter().enumerate() {
-            let p = grid.point(node);
-            if k > 0 {
-                let (prev_node, _) = nodes[k - 1];
-                let prev = grid.point(prev_node);
-                let xf = if edge == NO_EDGE {
-                    Xf::IDENTITY
-                } else {
-                    xf_of(edge, &world.cell(prev.cell).edges[edge as usize])
-                };
-                let target = xf.inverse().point(p.pos);
-                let arrived =
-                    walk_segment(world, prev, [target[0] - prev.pos[0], target[1] - prev.pos[1]], agent, None);
-                if arrived.is_none_or(|a| a.cell != p.cell) {
-                    grid.banned.push((prev_node, node));
-                    bad_move = true;
-                    break;
-                }
-                raw.last_mut().expect("the start is in").1 = xf;
-            }
-            raw.push((p, Xf::IDENTITY));
+    // Every grid move of the result passed the walk test (`Grid::move_walks`) in the search.
+    let Found { nodes, reached, first, last } = search(&mut grid, start, goal, goal_unfolded, opts)?;
+    // The raw path: every point with the transform from its chart into the next one's.
+    let mut raw: Vec<(NavPoint, Xf)> = vec![(start, first)];
+    for (k, &(node, edge)) in nodes.iter().enumerate() {
+        if k > 0 {
+            let (prev_node, _) = nodes[k - 1];
+            debug_assert!(grid.walks.get(&(prev_node, node)) == Some(&true), "an untested move");
+            raw.last_mut().expect("the start is in").1 = grid.move_xf(prev_node, edge);
         }
-        if bad_move {
-            if attempt + 1 < SEARCH_TRIES || !opts.allow_partial {
-                continue;
-            }
-            // Out of tries: the part that did pass the walk test is a partial path.
-            reached = false;
-        }
-        if reached {
-            raw.last_mut().expect("the start is in").1 = last;
-            raw.push((goal, Xf::IDENTITY));
-        }
-        let points = without_repeats(if opts.smooth { straighten(&grid, &raw) } else { legs(&raw) });
-        let length = points.iter().map(|(_, leg)| leg[0].hypot(leg[1])).sum();
-        return Some(NavPath {
-            legs: points.iter().skip(1).map(|&(_, leg)| leg).collect(),
-            points: points.into_iter().map(|(p, _)| p).collect(),
-            length,
-            partial: !reached,
-        });
+        raw.push((grid.point(node), Xf::IDENTITY));
     }
-    None
+    if reached {
+        raw.last_mut().expect("the start is in").1 = last;
+        raw.push((goal, Xf::IDENTITY));
+    }
+    let points = without_repeats(if opts.smooth { straighten(&grid, &raw) } else { legs(&raw) });
+    let length = points.iter().map(|(_, leg)| leg[0].hypot(leg[1])).sum();
+    Some(NavPath {
+        legs: points.iter().skip(1).map(|&(_, leg)| leg).collect(),
+        points: points.into_iter().map(|(p, _)| p).collect(),
+        length,
+        partial: !reached,
+    })
 }
-
-/// Searches [`find_path`] runs before it gives up striking out grid moves that fail the walk
-/// test.
-const SEARCH_TRIES: usize = 8;
 
 /// Drop the points that repeat the one before (a start or goal that is itself a grid node
 /// centre), keeping the first and the last point as given. A path of nothing but one place
