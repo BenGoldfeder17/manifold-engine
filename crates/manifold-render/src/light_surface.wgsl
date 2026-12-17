@@ -69,6 +69,26 @@ fn slot_uv(c: Cell, surf: u32, pos: vec3<f32>, n: vec3<f32>, hit_index: u32, uv_
   return (base * slot_upright_signs(surf, n, m)) / max(custom_pbr_slots.params[m].x, 1.0e-3);
 }
 
+// slot_uv of a slot whose image drifts (params.w, params2.w = image repeats per second along the
+// surface's u and v) at `time` seconds: the image moves towards +u / +v. Callers pass the frame
+// time (this file is also part of the probe module, which has no frame uniform). The shift is
+// wrapped to one repeat, and it is exactly zero for a slot that does not drift.
+fn slot_uv_at(
+  c: Cell,
+  surf: u32,
+  pos: vec3<f32>,
+  n: vec3<f32>,
+  hit_index: u32,
+  uv_local: vec2<f32>,
+  m: u32,
+  time: f32,
+) -> vec2<f32> {
+  let uv = slot_uv(c, surf, pos, n, hit_index, uv_local, m);
+  let rate = vec2<f32>(custom_pbr_slots.params[m].w, custom_pbr_slots.params2[m].w);
+  if (rate.x == 0.0 && rate.y == 0.0) { return uv; }
+  return uv - fract(rate * time) * slot_upright_signs(surf, n, m);
+}
+
 // The D4 element of a UV-origin code (cell_uv_code): mirror x (bit 2) first, then (code & 3)
 // quarter turns counter-clockwise. CPU twin: manifold_core::world::UvOrigin::matrix.
 fn uv_d4(code: u32, v: vec2<f32>) -> vec2<f32> {
@@ -130,4 +150,69 @@ fn world_vnoise(w: vec2<f32>, spacing: f32, seed: u32) -> f32 {
 // Two octaves (lattice 32 and 8 cells), centred: about -0.5..0.5.
 fn world_macro_noise(w: vec2<f32>, seed: u32) -> f32 {
   return 0.6 * world_vnoise(w, 32.0, seed) + 0.4 * world_vnoise(w, 8.0, seed ^ 0x9E37u) - 0.5;
+}
+
+// params2.y taken apart: x = macro strength (0..1), y = macro hue (0..1, 8 bits). Without hue the
+// strength is params2.y itself, bit for bit. CPU twin: surface_params::unpack_macro.
+fn slot_macro(packed: f32) -> vec2<f32> {
+  let q = floor(packed * 0.5);
+  return vec2<f32>(packed - 2.0 * q, q / 255.0);
+}
+
+// Warm / cool tint of a world-UV slot's macro hue at texture-space point w: red and blue move in
+// opposite directions by up to 30 % at hue 1 (green by 3 %), on the macro noise with its own seed.
+fn slot_macro_tint(w: vec2<f32>, hue: f32) -> vec3<f32> {
+  return vec3<f32>(1.0) + vec3<f32>(1.0, 0.1, -1.0) * (hue * 0.6 * world_macro_noise(w, 0x4855u));
+}
+
+// Stochastic tiling of a world-UV slot (params2.z = strength). Texture space is cut into a
+// triangle grid: a square lattice of spacing h cells, each square split along one diagonal, h the
+// power of two at or below the image size (clamped to 1/8..32 cells) so the lattice repeats every
+// 256 cells like the texture space itself. Each lattice point carries a random offset of up to
+// `strength` images, and a point inside a triangle blends the three copies of its corners:
+// o0..o2 are their offsets in sampling coordinates and wt their weights (barycentric, sharpened,
+// summing to 1; a corner's weight is zero on the opposite side, so the blend is continuous).
+// CPU twin: reference::integrator::slot_tiles.
+struct SlotTiles {
+  o0: vec2<f32>,
+  o1: vec2<f32>,
+  o2: vec2<f32>,
+  wt: vec3<f32>,
+}
+
+fn slot_tile_offset(p: vec2<i32>, mask: u32, m: u32, strength: f32) -> vec2<f32> {
+  let k = (bitcast<u32>(p.x) & mask) + (bitcast<u32>(p.y) & mask) * 1031u;
+  return vec2<f32>(hash_f32(k, 0x5431u + m * 2u), hash_f32(k, 0x5432u + m * 2u)) * strength;
+}
+
+fn slot_tiles(w: vec2<f32>, m: u32) -> SlotTiles {
+  let p2 = custom_pbr_slots.params2[m];
+  let h = clamp(exp2(floor(log2(max(p2.x, 1.0e-3)) + 1.0e-4)), 0.125, 32.0);
+  let mask = u32(256.0 / h) - 1u;
+  let g = w / h;
+  let i = floor(g);
+  let f = g - i;
+  let up = (f.x + f.y) > 1.0;
+  // Corners: (0,0) below the diagonal or (1,1) above it, then (1,0) and (0,1).
+  let wv = vec3<f32>(
+    select(1.0 - f.x - f.y, f.x + f.y - 1.0, up),
+    select(f.x, 1.0 - f.y, up),
+    select(f.y, 1.0 - f.x, up),
+  );
+  let w2 = wv * wv;
+  let w4 = w2 * w2;
+  let ip = vec2<i32>(i);
+  var t: SlotTiles;
+  t.o0 = slot_tile_offset(ip + select(vec2<i32>(0, 0), vec2<i32>(1, 1), up), mask, m, p2.z);
+  t.o1 = slot_tile_offset(ip + vec2<i32>(1, 0), mask, m, p2.z);
+  t.o2 = slot_tile_offset(ip + vec2<i32>(0, 1), mask, m, p2.z);
+  t.wt = w4 / max(w4.x + w4.y + w4.z, 1.0e-12);
+  return t;
+}
+
+// The offset of the corner with the largest weight: one read instead of three, for paths that
+// load single texels (reflections and GI in stylised shading, emission masks).
+fn slot_tiles_nearest(t: SlotTiles) -> vec2<f32> {
+  let a = select(t.o1, t.o0, t.wt.x >= t.wt.y);
+  return select(t.o2, a, max(t.wt.x, t.wt.y) >= t.wt.z);
 }

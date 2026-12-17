@@ -21,6 +21,28 @@ struct CellSurfMat {
   authored: f32,
 }
 
+// The three maps of an override triple at sampling coordinates uv: anisotropic from analytic ray
+// differentials in physical shading, trilinear at `lod` in stylised shading.
+struct OverrideTexels {
+  alb: vec3<f32>,
+  nrm: vec3<f32>,
+  orm: vec4<f32>,
+}
+
+fn cell_override_texels(base_layer: u32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>, lod: f32) -> OverrideTexels {
+  var t: OverrideTexels;
+  if (PHYSICAL) {
+    t.alb = mesh_word_sample_aniso(base_layer, uv, ddx, ddy).rgb;
+    t.nrm = mesh_word_sample_aniso(base_layer + 1u, uv, ddx, ddy).rgb;
+    t.orm = mesh_word_sample_aniso(base_layer + 2u, uv, ddx, ddy);
+  } else {
+    t.alb = mesh_word_sample(base_layer, uv, lod).rgb;
+    t.nrm = mesh_word_sample(base_layer + 1u, uv, lod).rgb;
+    t.orm = mesh_word_sample(base_layer + 2u, uv, lod);
+  }
+  return t;
+}
+
 // Procedural material plus the optional image override of one cell surface (primary hits).
 // `tex_footprint` is the true pixel footprint in cells and `cos_view` the view cosine in the
 // hit chart, both for the override's mip level. The only place primary hits on cell surfaces
@@ -54,23 +76,37 @@ fn eval_cell_surface(
     if (cell_override_present(base_layer)) {
       // Physical mode samples anisotropically via analytic ray differentials (s_aniso, binding 28);
       // stylised mode keeps isotropic trilinear LOD from the pixel footprint and view cosine.
-      let uvs = slot_uv(c, surf, pos, frame_n, hit_index, mi.uv, mi.mat);
-      var c_alb: vec3<f32>;
-      var c_nrm_raw: vec3<f32>;
-      var c_orm4: vec4<f32>;
+      let uvs = slot_uv_at(c, surf, pos, frame_n, hit_index, mi.uv, mi.mat, mi.time);
+      var ddx = vec2<f32>(0.0);
+      var ddy = vec2<f32>(0.0);
+      var lod = 0.0;
       if (PHYSICAL) {
         let uvg = cell_slot_uv_grads(c, surf, frame_n, hit_index, mi.mat, dp);
-        c_alb = mesh_word_sample_aniso(base_layer, uvs, uvg.ddx, uvg.ddy).rgb;
-        c_nrm_raw = mesh_word_sample_aniso(base_layer + 1u, uvs, uvg.ddx, uvg.ddy).rgb;
-        c_orm4 = mesh_word_sample_aniso(base_layer + 2u, uvs, uvg.ddx, uvg.ddy);
+        ddx = uvg.ddx;
+        ddy = uvg.ddy;
       } else {
         let sc = custom_pbr_scale(mi.mat);
         let tdim = mesh_word_dim(base_layer);
-        let lod = custom_pbr_lod(sc, tex_footprint, cos_view, tdim);
-        c_alb = mesh_word_sample(base_layer, uvs, lod).rgb;
-        c_nrm_raw = mesh_word_sample(base_layer + 1u, uvs, lod).rgb;
-        c_orm4 = mesh_word_sample(base_layer + 2u, uvs, lod);
+        lod = custom_pbr_lod(sc, tex_footprint, cos_view, tdim);
       }
+      let p2 = custom_pbr_slots.params2[mi.mat];
+      var tx: OverrideTexels;
+      if (p2.x > 0.0 && p2.z > 0.0) {
+        // Stochastic tiling: three shifted copies blended over the triangle grid (a shift does
+        // not change the gradients).
+        let tl = slot_tiles(slot_world_coords(c, surf, pos, hit_index, mi.uv), mi.mat);
+        let t0 = cell_override_texels(base_layer, uvs + tl.o0, ddx, ddy, lod);
+        let t1 = cell_override_texels(base_layer, uvs + tl.o1, ddx, ddy, lod);
+        let t2 = cell_override_texels(base_layer, uvs + tl.o2, ddx, ddy, lod);
+        tx.alb = t0.alb * tl.wt.x + t1.alb * tl.wt.y + t2.alb * tl.wt.z;
+        tx.nrm = t0.nrm * tl.wt.x + t1.nrm * tl.wt.y + t2.nrm * tl.wt.z;
+        tx.orm = t0.orm * tl.wt.x + t1.orm * tl.wt.y + t2.orm * tl.wt.z;
+      } else {
+        tx = cell_override_texels(base_layer, uvs, ddx, ddy, lod);
+      }
+      let c_alb = tx.alb;
+      let c_nrm_raw = tx.nrm;
+      let c_orm4 = tx.orm;
       let c_nrm = c_nrm_raw * 2.0 - vec3<f32>(1.0);
       let c_orm = c_orm4.rgb;
       o.albedo = select(
@@ -80,11 +116,14 @@ fn eval_cell_surface(
       );
       o.rough = clamp(c_orm.g, 0.04, 1.0);
       o.metallic = clamp(c_orm.b, 0.0, 0.98);
-      let p2 = custom_pbr_slots.params2[mi.mat];
       if (p2.x > 0.0 && p2.y > 0.0) {
         let w = slot_world_coords(c, surf, pos, hit_index, mi.uv);
-        o.albedo = clamp(o.albedo * (1.0 + p2.y * 0.5 * world_macro_noise(w, 0x4D41u)), vec3<f32>(0.02), vec3<f32>(0.98));
-        o.rough = clamp(o.rough + p2.y * 0.2 * world_macro_noise(w, 0x5247u), 0.04, 1.0);
+        let mac = slot_macro(p2.y);
+        o.albedo = clamp(o.albedo * (1.0 + mac.x * 0.5 * world_macro_noise(w, 0x4D41u)), vec3<f32>(0.02), vec3<f32>(0.98));
+        o.rough = clamp(o.rough + mac.x * 0.2 * world_macro_noise(w, 0x5247u), 0.04, 1.0);
+        if (mac.y > 0.0) {
+          o.albedo = clamp(o.albedo * slot_macro_tint(w, mac.y), vec3<f32>(0.02), vec3<f32>(0.98));
+        }
       }
       o.gloss = clamp(mix((1.0 - o.rough) * 0.48, 0.94, o.metallic), 0.02, 0.96);
       o.bump = select(

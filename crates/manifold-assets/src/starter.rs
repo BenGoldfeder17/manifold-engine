@@ -414,6 +414,21 @@ pub struct SurfaceLayout {
     /// Two-octave slow variation on texture-space coordinates (`0..=1`, world-UV slots only):
     /// shifts albedo by up to +-25 % and roughness by up to +-0.1. Both shading models.
     pub macro_strength: f32,
+    /// Stochastic tiling (`0..=1`, world-UV slots only; `0` = off): every lattice point of a
+    /// triangle grid about one image wide shows the image shifted by a random offset of up to
+    /// this fraction of the image, blended across each triangle, so the repeat is no longer
+    /// visible on large surfaces. Costs three texture reads per map instead of one on the slots
+    /// that use it. Both shading models.
+    pub anti_tiling: f32,
+    /// Drift of the image over its surfaces in cells per second along the surface's `u` and `v`
+    /// (floors and ceilings: east and north in the cell's chart, or in texture space with
+    /// `world_uv`; walls: along the wall and up), each within `+-MAX_OVERRIDE_SCROLL`. Driven by
+    /// the frame's `time_secs`; any slot, world-UV or not. Both shading models.
+    pub scroll: [f32; 2],
+    /// Slow warm / cool colour variation (`0..=1`, world-UV slots only): the same two-octave
+    /// noise as `macro_strength` with its own seed shifts red by up to +-30 % and blue the
+    /// opposite way, so large surfaces vary in hue and not only in brightness. Both shading models.
+    pub macro_hue: f32,
 }
 
 const DEFAULT_LAYOUT: SurfaceLayout = SurfaceLayout {
@@ -421,6 +436,9 @@ const DEFAULT_LAYOUT: SurfaceLayout = SurfaceLayout {
     image_upright: false,
     world_uv: false,
     macro_strength: 0.0,
+    anti_tiling: 0.0,
+    scroll: [0.0; 2],
+    macro_hue: 0.0,
 };
 
 pub(crate) const CUSTOM_SLOT_META_KEYS: &[&str] = &[
@@ -432,6 +450,9 @@ pub(crate) const CUSTOM_SLOT_META_KEYS: &[&str] = &[
     "image_upright",
     "world_uv",
     "macro_strength",
+    "anti_tiling",
+    "scroll",
+    "macro_hue",
 ];
 
 /// Side-car metadata of a custom PBR slot override, stored next to its maps as
@@ -462,6 +483,19 @@ pub struct CustomSlotMeta {
     /// Two-octave slow albedo/roughness variation in `0..=1` (world-UV slots only).
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub macro_strength: f32,
+    /// Stochastic tiling strength in `0..=1` (world-UV slots only; see [`SurfaceLayout::anti_tiling`]).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub anti_tiling: f32,
+    /// Image drift in cells per second along the surface's `u` and `v` (see [`SurfaceLayout::scroll`]).
+    #[serde(default, skip_serializing_if = "is_zero_scroll")]
+    pub scroll: [f32; 2],
+    /// Slow warm / cool colour variation in `0..=1` (world-UV slots only).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub macro_hue: f32,
+}
+
+fn is_zero_scroll(v: &[f32; 2]) -> bool {
+    *v == [0.0, 0.0]
 }
 
 fn default_emissive_strength() -> f32 {
@@ -557,6 +591,43 @@ pub fn checked_macro_strength(raw: f32) -> Result<f32, String> {
     }
 }
 
+/// Fastest override image drift in cells per second per axis ([`SurfaceLayout::scroll`]).
+pub const MAX_OVERRIDE_SCROLL: f32 = 8.0;
+
+/// `Err` unless finite and in `0..=1` ([`SurfaceLayout::anti_tiling`]).
+pub fn checked_anti_tiling(raw: f32) -> Result<f32, String> {
+    if !raw.is_finite() {
+        Err(format!("anti_tiling {raw} is not a finite number"))
+    } else if !(0.0..=1.0).contains(&raw) {
+        Err(format!("anti_tiling {raw} is outside [0, 1]"))
+    } else {
+        Ok(raw)
+    }
+}
+
+/// `Err` unless finite and in `0..=1` ([`SurfaceLayout::macro_hue`]).
+pub fn checked_macro_hue(raw: f32) -> Result<f32, String> {
+    if !raw.is_finite() {
+        Err(format!("macro_hue {raw} is not a finite number"))
+    } else if !(0.0..=1.0).contains(&raw) {
+        Err(format!("macro_hue {raw} is outside [0, 1]"))
+    } else {
+        Ok(raw)
+    }
+}
+
+/// `Err` unless both components are finite and within `+-MAX_OVERRIDE_SCROLL`
+/// ([`SurfaceLayout::scroll`]).
+pub fn checked_scroll(raw: [f32; 2]) -> Result<[f32; 2], String> {
+    if !raw.iter().all(|v| v.is_finite()) {
+        Err(format!("scroll {raw:?} is not finite"))
+    } else if raw.iter().any(|v| v.abs() > MAX_OVERRIDE_SCROLL) {
+        Err(format!("scroll {raw:?} is outside [-{MAX_OVERRIDE_SCROLL}, {MAX_OVERRIDE_SCROLL}] cells per second"))
+    } else {
+        Ok(raw)
+    }
+}
+
 impl Default for CustomSlotMeta {
     fn default() -> Self {
         Self {
@@ -568,6 +639,9 @@ impl Default for CustomSlotMeta {
             image_upright: false,
             world_uv: false,
             macro_strength: 0.0,
+            anti_tiling: 0.0,
+            scroll: [0.0; 2],
+            macro_hue: 0.0,
         }
     }
 }
@@ -611,6 +685,14 @@ pub struct MaterialOverride {
     pub world_uv: bool,
     /// Two-octave slow albedo/roughness variation in `0..=1` (world-UV slots only; default `0.0`).
     pub macro_strength: f32,
+    /// Stochastic tiling in `0..=1` that hides the repeat on large surfaces (world-UV slots only;
+    /// default `0.0`; see [`SurfaceLayout::anti_tiling`]).
+    pub anti_tiling: f32,
+    /// Image drift in cells per second along the surface's `u` and `v`, for flowing water, lava,
+    /// conveyor belts (default `[0.0, 0.0]`; see [`SurfaceLayout::scroll`]).
+    pub scroll: [f32; 2],
+    /// Slow warm / cool colour variation in `0..=1` (world-UV slots only; default `0.0`).
+    pub macro_hue: f32,
 }
 
 impl MaterialOverride {
@@ -627,6 +709,9 @@ impl MaterialOverride {
             image_upright: false,
             world_uv: false,
             macro_strength: 0.0,
+            anti_tiling: 0.0,
+            scroll: [0.0; 2],
+            macro_hue: 0.0,
         }
     }
 
@@ -673,6 +758,24 @@ impl MaterialOverride {
     /// Set the slow albedo / roughness variation (`0..=1`, world-UV slots only).
     pub fn with_macro_strength(mut self, macro_strength: f32) -> Self {
         self.macro_strength = macro_strength;
+        self
+    }
+
+    /// Set the stochastic tiling strength (`0..=1`, world-UV slots only).
+    pub fn with_anti_tiling(mut self, anti_tiling: f32) -> Self {
+        self.anti_tiling = anti_tiling;
+        self
+    }
+
+    /// Set the image drift in cells per second along the surface's `u` and `v`.
+    pub fn with_scroll(mut self, scroll: [f32; 2]) -> Self {
+        self.scroll = scroll;
+        self
+    }
+
+    /// Set the slow warm / cool colour variation (`0..=1`, world-UV slots only).
+    pub fn with_macro_hue(mut self, macro_hue: f32) -> Self {
+        self.macro_hue = macro_hue;
         self
     }
 
@@ -729,8 +832,8 @@ pub struct AssetRegistry {
     /// value outside the range as 1.0.
     pub custom_pbr_scale: [f32; 256],
     /// Per material id `0..=254`: how its override images are laid on surfaces (side-car keys
-    /// `normal_convention`, `image_upright`, `world_uv`, `macro_strength`; `MaterialOverride`
-    /// fields). Uploaded with the overrides.
+    /// `normal_convention`, `image_upright`, `world_uv`, `macro_strength`, `anti_tiling`,
+    /// `scroll`, `macro_hue`; `MaterialOverride` fields). Uploaded with the overrides.
     pub custom_pbr_layout: [SurfaceLayout; 256],
     /// Per material id: `tex_layer` word of the three layers
     /// [`AssetRegistry::set_material_override`] gave the slot, kept after a clear so the layers
@@ -1243,6 +1346,29 @@ impl AssetRegistry {
                         0.0
                     }
                 };
+                let mut world_only = |key: &str, checked: Option<Result<f32, String>>| match checked {
+                    None => 0.0,
+                    Some(Ok(v)) => {
+                        if v > 0.0 && !world_uv {
+                            reg.warn(format!("'{}': {key} needs world_uv", meta_path.display()));
+                        }
+                        v
+                    }
+                    Some(Err(e)) => {
+                        reg.warn(format!("'{}': {e}; using 0.0", meta_path.display()));
+                        0.0
+                    }
+                };
+                let anti_tiling = world_only("anti_tiling", meta.as_ref().map(|m| checked_anti_tiling(m.anti_tiling)));
+                let macro_hue = world_only("macro_hue", meta.as_ref().map(|m| checked_macro_hue(m.macro_hue)));
+                let scroll = match meta.as_ref().map(|m| checked_scroll(m.scroll)) {
+                    None => [0.0; 2],
+                    Some(Ok(v)) => v,
+                    Some(Err(e)) => {
+                        reg.warn(format!("'{}': {e}; using [0, 0]", meta_path.display()));
+                        [0.0; 2]
+                    }
+                };
                 let layout = meta
                     .as_ref()
                     .map(|m| SurfaceLayout {
@@ -1250,6 +1376,9 @@ impl AssetRegistry {
                         image_upright: m.image_upright,
                         world_uv: m.world_uv,
                         macro_strength,
+                        anti_tiling,
+                        scroll,
+                        macro_hue,
                     })
                     .unwrap_or(DEFAULT_LAYOUT);
                 let (e, s) = meta.map(|m| (m.emissive, m.emissive_strength)).unwrap_or(([0.0; 3], 1.0));
@@ -1992,8 +2121,9 @@ impl AssetRegistry {
     /// `LevelManager::assets_mut()` to keep them across level loads. Errors: slot 255; no free
     /// layers (`MAX_CUSTOM_PBR_LAYERS`); an image with zero size or whose `rgba` length is not
     /// `width * height * 4`; non-finite `emissive`, a negative or non-finite `emissive_strength`; a
-    /// `scale` outside `[0.001, 1]` (or `[0.001, 64]` with `world_uv`). On an error the registry is
-    /// unchanged.
+    /// `scale` outside `[0.001, 1]` (or `[0.001, 64]` with `world_uv`); a `macro_strength`,
+    /// `anti_tiling` or `macro_hue` outside `[0, 1]`; a `scroll` component that is not finite or
+    /// beyond `+-MAX_OVERRIDE_SCROLL`. On an error the registry is unchanged.
     ///
     /// Game ids (`GAME_MATERIAL_FIRST..=254`) can be any cell's `floor_mat`, `wall_mat` or
     /// `ceil_mat` (not a per-edge `EdgeVisuals::wall_mat`, which takes built-in ids only);
@@ -2021,6 +2151,9 @@ impl AssetRegistry {
         }
         let scale = checked_slot_scale(o.scale, o.world_uv)?;
         let macro_strength = checked_macro_strength(o.macro_strength)?;
+        let anti_tiling = checked_anti_tiling(o.anti_tiling)?;
+        let scroll = checked_scroll(o.scroll)?;
+        let macro_hue = checked_macro_hue(o.macro_hue)?;
         let own = self.materials.iter().find(|d| d.id == slot && slot < GAME_MATERIAL_FIRST);
         let (default_rough, default_metal) = own.map(|d| (d.roughness, d.metallic)).unwrap_or((0.8, 0.0));
         let (e, s) = (o.emissive, o.emissive_strength);
@@ -2029,6 +2162,9 @@ impl AssetRegistry {
             image_upright: o.image_upright,
             world_uv: o.world_uv,
             macro_strength,
+            anti_tiling,
+            scroll,
+            macro_hue,
         };
         let label = format!("slot {slot}");
         self.put_override_images(

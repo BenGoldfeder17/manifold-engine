@@ -129,6 +129,7 @@ pub use starter::{
     starter_medieval_sanctum_blueprint, starter_non_euclidean_blueprint, starter_scifi_reactor_blueprint,
 };
 pub use starter::{DEFAULT_TEXTURE_BUDGET, HUGE_MESH_TEXTURE_LAYERS, MAX_CLASS_ARRAY_BYTES};
+pub use starter::{MAX_OVERRIDE_SCROLL, checked_anti_tiling, checked_macro_hue, checked_scroll};
 pub use starter::{MeshMaterialKeys, apply_material_keys};
 pub use starter::{NormalConvention, SurfaceLayout, checked_macro_strength, checked_slot_scale, scale_seam_warning};
 pub use starter_ext::{

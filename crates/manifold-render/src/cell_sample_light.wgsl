@@ -37,7 +37,11 @@ fn cell_surface_sample(cell: u32, surf: u32, pos: vec3<f32>, n: vec3<f32>, index
       let ce2 = custom_pbr_slots.emissive[mat2];
       if (ce2.a > 0.5) {
         let sc2 = custom_pbr_scale(mat2);
-        let uvs2 = slot_uv(sec_c, surf, pos, n, index, uvm2.xy, mat2);
+        var uvs2 = slot_uv_at(sec_c, surf, pos, n, index, uvm2.xy, mat2, u.light_time.w);
+        let p2e = custom_pbr_slots.params2[mat2];
+        if (p2e.x > 0.0 && p2e.z > 0.0) {
+          uvs2 = uvs2 + slot_tiles_nearest(slot_tiles(slot_world_coords(sec_c, surf, pos, index, uvm2.xy), mat2));
+        }
         let tdim2 = mesh_word_dim(base2);
         let lod2 = custom_pbr_lod(sc2, 0.25, 1.0, tdim2);
         let orm2 = mesh_word_sample(base2 + 2u, uvs2, lod2);
@@ -90,19 +94,36 @@ fn cell_surface_sample(cell: u32, surf: u32, pos: vec3<f32>, n: vec3<f32>, index
     let base2 = custom_pbr_slots.slots[mat2 >> 2u][mat2 & 3u];
     if (cell_override_present(base2)) {
       let sc2 = custom_pbr_scale(mat2);
-      let uvs2 = slot_uv(sec_c, surf, pos, n, index, uvm2.xy, mat2);
+      let uvs2 = slot_uv_at(sec_c, surf, pos, n, index, uvm2.xy, mat2, time);
       let tdim2 = mesh_word_dim(base2);
       let lod2 = custom_pbr_lod(sc2, max(level, 0.0), 1.0, tdim2);
-      let c_alb2 = mesh_word_sample(base2, uvs2, lod2).rgb;
-      let orm2 = mesh_word_sample(base2 + 2u, uvs2, lod2);
+      let p2 = custom_pbr_slots.params2[mat2];
+      var c_alb2: vec3<f32>;
+      var orm2: vec4<f32>;
+      if (p2.x > 0.0 && p2.z > 0.0) {
+        // Stochastic tiling, as at primary hits.
+        let tl = slot_tiles(slot_world_coords(sec_c, surf, pos, index, uvm2.xy), mat2);
+        c_alb2 = mesh_word_sample(base2, uvs2 + tl.o0, lod2).rgb * tl.wt.x
+          + mesh_word_sample(base2, uvs2 + tl.o1, lod2).rgb * tl.wt.y
+          + mesh_word_sample(base2, uvs2 + tl.o2, lod2).rgb * tl.wt.z;
+        orm2 = mesh_word_sample(base2 + 2u, uvs2 + tl.o0, lod2) * tl.wt.x
+          + mesh_word_sample(base2 + 2u, uvs2 + tl.o1, lod2) * tl.wt.y
+          + mesh_word_sample(base2 + 2u, uvs2 + tl.o2, lod2) * tl.wt.z;
+      } else {
+        c_alb2 = mesh_word_sample(base2, uvs2, lod2).rgb;
+        orm2 = mesh_word_sample(base2 + 2u, uvs2, lod2);
+      }
       alb2 = clamp(c_alb2, vec3<f32>(0.02), vec3<f32>(0.98));
       rough2 = clamp(orm2.g, 0.04, 1.0);
       metallic2 = clamp(orm2.b, 0.0, 0.98);
-      let p2 = custom_pbr_slots.params2[mat2];
       if (p2.x > 0.0 && p2.y > 0.0) {
         let w = slot_world_coords(sec_c, surf, pos, index, uvm2.xy);
-        alb2 = clamp(alb2 * (1.0 + p2.y * 0.5 * world_macro_noise(w, 0x4D41u)), vec3<f32>(0.02), vec3<f32>(0.98));
-        rough2 = clamp(rough2 + p2.y * 0.2 * world_macro_noise(w, 0x5247u), 0.04, 1.0);
+        let mac = slot_macro(p2.y);
+        alb2 = clamp(alb2 * (1.0 + mac.x * 0.5 * world_macro_noise(w, 0x4D41u)), vec3<f32>(0.02), vec3<f32>(0.98));
+        rough2 = clamp(rough2 + mac.x * 0.2 * world_macro_noise(w, 0x5247u), 0.04, 1.0);
+        if (mac.y > 0.0) {
+          alb2 = clamp(alb2 * slot_macro_tint(w, mac.y), vec3<f32>(0.02), vec3<f32>(0.98));
+        }
       }
       let ce2 = custom_pbr_slots.emissive[mat2];
       if (ce2.a > 0.5) {

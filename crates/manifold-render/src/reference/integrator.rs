@@ -233,6 +233,39 @@ fn world_macro_noise(w: [f32; 2], seed: u32) -> f32 {
     0.6 * world_vnoise(w, 32.0, seed) + 0.4 * world_vnoise(w, 8.0, seed ^ 0x9E37) - 0.5
 }
 
+/// CPU twin of `slot_macro_tint` in `light_surface.wgsl`: the warm / cool albedo multiplier of a
+/// world-UV override slot with macro hue `hue` at texture-space point `w` (cells).
+pub fn override_macro_tint(w: [f32; 2], hue: f32) -> [f32; 3] {
+    let t = hue * 0.6 * world_macro_noise(w, 0x4855);
+    [1.0 + t, 1.0 + 0.1 * t, 1.0 - t]
+}
+
+/// CPU twin of `slot_tiles` in `light_surface.wgsl`: the three sampling-coordinate offsets (in
+/// image repeats) and blend weights of stochastic-tiling slot `m` (material id) with image size
+/// `scale` cells and strength `strength`, at texture-space point `w` (cells).
+pub fn override_slot_tiles(w: [f32; 2], scale: f32, strength: f32, m: u32) -> ([[f32; 2]; 3], [f32; 3]) {
+    let h = (scale.max(1.0e-3).log2() + 1.0e-4).floor().exp2().clamp(0.125, 32.0);
+    let mask = ((256.0 / h) as u32).saturating_sub(1);
+    let g = [w[0] / h, w[1] / h];
+    let i = [g[0].floor(), g[1].floor()];
+    let f = [g[0] - i[0], g[1] - i[1]];
+    let up = f[0] + f[1] > 1.0;
+    let wv = if up { [f[0] + f[1] - 1.0, 1.0 - f[1], 1.0 - f[0]] } else { [1.0 - f[0] - f[1], f[0], f[1]] };
+    let w4 = wv.map(|v| (v * v) * (v * v));
+    let sum = (w4[0] + w4[1] + w4[2]).max(1.0e-12);
+    let ip = [i[0] as i32, i[1] as i32];
+    let offset = |dx: i32, dy: i32| {
+        let k = ((ip[0].wrapping_add(dx) as u32) & mask)
+            .wrapping_add(((ip[1].wrapping_add(dy) as u32) & mask).wrapping_mul(1031));
+        [
+            wgsl_hash_f32(k, 0x5431 + m * 2) * strength,
+            wgsl_hash_f32(k, 0x5432 + m * 2) * strength,
+        ]
+    };
+    let first = if up { offset(1, 1) } else { offset(0, 0) };
+    ([first, offset(1, 0), offset(0, 1)], [w4[0] / sum, w4[1] / sum, w4[2] / sum])
+}
+
 fn slot_upright_signs(surf: Surf, ng: [f32; 3], upright: bool) -> [f32; 2] {
     if !upright {
         return [1.0, 1.0];
@@ -248,9 +281,11 @@ fn slot_upright_signs(surf: Surf, ng: [f32; 3], upright: bool) -> [f32; 2] {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_cell_override(
     ov: &RefCellOverride<'_>,
     wuv: RefCellWorldUv,
+    mat: u32,
     cell: &Cell,
     surf: Surf,
     index: u8,
@@ -300,23 +335,45 @@ fn eval_cell_override(
         }
         ([ou, ov_v], None)
     };
-    let orm = sample_bilinear(ov.orm, ov.side, uv, Encoding::Linear);
-    let ntex = sample_bilinear(ov.normal, ov.side, uv, Encoding::Linear);
+    // Stochastic tiling blends three shifted copies of every map (world-UV slots only).
+    let tiles = world_coords
+        .filter(|_| wuv.anti_tiling > 0.0)
+        .map(|w| override_slot_tiles(w, wuv.world_uv_scale, wuv.anti_tiling, mat));
+    let sample = |layer: &[u8], enc: Encoding| -> [f32; 4] {
+        let Some((offsets, weights)) = tiles else {
+            return sample_bilinear(layer, ov.side, uv, enc);
+        };
+        let mut out = [0.0f32; 4];
+        for (o, wt) in offsets.iter().zip(weights) {
+            let s = sample_bilinear(layer, ov.side, [uv[0] + o[0], uv[1] + o[1]], enc);
+            for (acc, v) in out.iter_mut().zip(s) {
+                *acc += v * wt;
+            }
+        }
+        out
+    };
+    let orm = sample(ov.orm, Encoding::Linear);
+    let ntex = sample(ov.normal, Encoding::Linear);
     let n_ts = [ntex[0] * 2.0 - 1.0, ntex[1] * 2.0 - 1.0, ntex[2] * 2.0 - 1.0];
     let ns = apply_tangent_normal(ng, ng, dp_du, dp_dv, n_ts, ov.normal_y_down);
     let em_mask = orm[3];
-    let (base, roughness) = if let (Some(w), true) = (world_coords, wuv.macro_strength > 0.0) {
-        let alb_srgb = sample_bilinear(ov.albedo, ov.side, uv, Encoding::Linear);
+    let (base, roughness) = if let (Some(w), true) = (world_coords, wuv.macro_strength > 0.0 || wuv.macro_hue > 0.0) {
+        let alb_srgb = sample(ov.albedo, Encoding::Linear);
         let mul = 1.0 + wuv.macro_strength * 0.5 * world_macro_noise(w, 0x4D41);
+        let tint = if wuv.macro_hue > 0.0 { override_macro_tint(w, wuv.macro_hue) } else { [1.0; 3] };
+        let shade = |c: f32, tint: f32| {
+            let c = (c * mul).clamp(0.02, 0.98);
+            srgb_to_linear(if wuv.macro_hue > 0.0 { (c * tint).clamp(0.02, 0.98) } else { c })
+        };
         let base = [
-            srgb_to_linear((alb_srgb[0] * mul).clamp(0.02, 0.98)),
-            srgb_to_linear((alb_srgb[1] * mul).clamp(0.02, 0.98)),
-            srgb_to_linear((alb_srgb[2] * mul).clamp(0.02, 0.98)),
+            shade(alb_srgb[0], tint[0]),
+            shade(alb_srgb[1], tint[1]),
+            shade(alb_srgb[2], tint[2]),
         ];
         let rough = (orm[1] + wuv.macro_strength * 0.2 * world_macro_noise(w, 0x5247)).clamp(0.04, 1.0);
         (base, rough)
     } else {
-        let alb = sample_bilinear(ov.albedo, ov.side, uv, Encoding::Srgb);
+        let alb = sample(ov.albedo, Encoding::Srgb);
         ([alb[0], alb[1], alb[2]], orm[1].clamp(0.0, 1.0))
     };
     RefSurfacePoint {
@@ -345,7 +402,7 @@ fn eval_cell_material_id(
 ) -> RefSurfacePoint {
     if let Some(ov) = &scene.cell_overrides[mat_id as usize] {
         let wuv = scene.cell_world_uv.get(mat_id as usize).copied().unwrap_or_default();
-        return eval_cell_override(ov, wuv, cell, surf, index, pos, ng);
+        return eval_cell_override(ov, wuv, mat_id as u32, cell, surf, index, pos, ng);
     }
     match scene.cell_materials[mat_id as usize] {
         Some(m) => surface_from_const(m, ng, ng, false),
