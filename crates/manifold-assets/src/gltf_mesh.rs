@@ -19,6 +19,11 @@ use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
+mod bounds;
+mod builder;
+mod refresh;
+mod validate;
+
 pub use crate::gltf_export::export_glb;
 pub use crate::gltf_import::{
     ImportLimits, ImportReport, MAX_SPLIT_EXTENT_CELLS, SplitLimits, load_gltf_bytes,
@@ -27,6 +32,10 @@ pub use crate::gltf_import::{
     load_gltf_from_bytes, load_gltf_from_path, load_gltf_path, load_gltf_path_split_with_limits,
     load_gltf_path_split_with_report, load_gltf_path_with_options, load_gltf_path_with_report, split_mesh_asset,
 };
+pub use bounds::MeshBounds;
+#[doc(hidden)]
+pub use bounds::bounds_pose_evaluations;
+pub use builder::MeshBuilder;
 
 /// Size in bytes of one `256x256` RGBA8 mesh texture layer.
 pub const MESH_TEX_BYTES: usize = (MESH_TEX_SIZE * MESH_TEX_SIZE * 4) as usize;
@@ -388,7 +397,9 @@ pub struct MeshVertex {
 pub struct StaticTri {
     pub indices: [u32; 3],
     /// Index into [`MeshAsset::textures`]; with [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] set,
-    /// the other bits index [`MeshAsset::large_textures`]; or [`NO_MESH_TEX`].
+    /// the other bits index [`MeshAsset::large_textures`]; or [`NO_MESH_TEX`]. A word made with
+    /// [`crate::shared_layer`] names a layer of the registry instead (one added with
+    /// `AssetRegistry::add_texture_layer_of_kind` and shared by many meshes).
     pub tex_layer: u32,
     /// sRGB-encoded base colour and alpha (RGBA8), multiplied with the texture.
     pub rgba: u32,
@@ -486,7 +497,10 @@ pub struct MeshAsset {
     pub nodes: Vec<MeshNode>,
     pub roots: Vec<usize>,
     pub parts: Vec<MeshPart>,
-    /// Every animation clip; clip 0 is what [`MeshAsset::pose_bvh`] plays.
+    /// Every animation clip; clip 0 is what [`MeshAsset::pose_bvh`] plays. The sizing and
+    /// [`MeshAsset::rest_bvh`] are computed for the clips present when the mesh was finished: add
+    /// clips afterwards with [`MeshAsset::add_animation`] / [`MeshAsset::add_animations`], or call
+    /// [`MeshAsset::refresh`] after editing this list by hand.
     pub animations: Vec<AnimationClip>,
     /// The mesh's own `256x256` RGBA8 texture layers (shared with [`crate::AssetRegistry`] via
     /// `Arc` so adding a mesh or cloning a registry copies pointers, not bytes);
@@ -494,7 +508,8 @@ pub struct MeshAsset {
     pub textures: Vec<Arc<[u8]>>,
     /// Offset of `textures[0]` in the GPU texture array; set by `AssetRegistry::add_mesh` (or by the
     /// legacy loaders that append to a caller-provided list). When `textures` is empty, triangle
-    /// layers are taken as absolute GPU layers plus this offset.
+    /// layers are taken as absolute GPU layers plus this offset. Words made with
+    /// [`crate::shared_layer`] never get the offset, whether or not the mesh owns layers.
     pub tex_base: u32,
     /// The mesh's own `1024x1024` RGBA8 layers for the large texture array (shared with
     /// [`crate::AssetRegistry`] via `Arc`); a triangle whose `tex_layer` has
@@ -541,6 +556,13 @@ pub struct MeshAsset {
     /// When `Some`, `skin.parts.len() == self.parts.len()` and each skinned part ignores its node's
     /// own transform (glTF 2.0 rule).
     pub skin: Option<MeshSkin>,
+    /// Which poses the sizing bounds are taken over ([`MeshBounds::Animation`] by default; set
+    /// through [`MeshBuilder::rest_pose_bounds`], or here before [`MeshAsset::refresh`]).
+    pub sizing_bounds: MeshBounds,
+    /// Fingerprint of the clips and skin the normalisation was last computed for (see
+    /// [`MeshAsset::needs_refresh`]).
+    #[doc(hidden)]
+    pub sized_stamp: u64,
 }
 
 /// Normalised rest-pose bounding box and centroid of one triangle in local engine cells.
@@ -598,7 +620,10 @@ impl MeshAsset {
     ///
     /// Sizing rule: the bounds are taken over the whole animation (every clip, sampled at each
     /// keyframe time plus 24 uniform times, at most 256 samples per clip), or over the rest pose
-    /// when there is no animation. The model is centred on X/Y, its lowest point is put at `z = 0`,
+    /// when there is no animation. Only vertex positions are posed for this, once per sample.
+    /// [`MeshAsset::with_skin`] measures again with the skin applied; [`MeshBuilder`] takes nodes,
+    /// parts, clips, textures, materials and skin together and measures once, and its
+    /// [`MeshBuilder::rest_pose_bounds`] measures the rest pose only. The model is centred on X/Y, its lowest point is put at `z = 0`,
     /// and it is scaled so its height equals `target_height`; when the height is degenerate (below
     /// 1/1000 of the largest extent, e.g. a flat plane) the largest extent is scaled to
     /// `target_height` instead. Any positive finite height is honoured, however small; zero,
@@ -668,57 +693,37 @@ impl MeshAsset {
         category: impl Into<String>,
         description: impl Into<String>,
         coord_space: CoordSpace,
+        nodes: Vec<MeshNode>,
+        parts: Vec<MeshPart>,
+        animations: Vec<AnimationClip>,
+        textures: Vec<Vec<u8>>,
+        options: MeshImportOptions,
+    ) -> Self {
+        let mut tmp =
+            Self::assemble(id, category, description, coord_space, nodes, parts, animations, textures, options);
+        tmp.compute_normalization();
+        tmp
+    }
+
+    /// The mesh with its node links and clip names put in order, not yet sized (`norm_offset` 0,
+    /// `norm_scale` 1) and with an empty [`MeshAsset::rest_bvh`]: what every `finish_*` function
+    /// and [`MeshBuilder::build`] start from.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn assemble(
+        id: impl Into<String>,
+        category: impl Into<String>,
+        description: impl Into<String>,
+        coord_space: CoordSpace,
         mut nodes: Vec<MeshNode>,
         parts: Vec<MeshPart>,
         mut animations: Vec<AnimationClip>,
         textures: Vec<Vec<u8>>,
         options: MeshImportOptions,
     ) -> Self {
-        for n in &mut nodes {
-            n.children.clear();
-        }
-        let n_nodes = nodes.len();
-        for (idx, node) in nodes.iter_mut().enumerate() {
-            if node.parent.is_some_and(|p| p >= n_nodes || p == idx) {
-                node.parent = None;
-            }
-        }
-        // Break any remaining parent cycles in O(n) time so every node is reachable from `roots`.
-        let mut stamp = vec![0usize; n_nodes];
-        let mut cur_stamp = 0usize;
-        for start in 0..n_nodes {
-            if stamp[start] != 0 {
-                continue;
-            }
-            cur_stamp += 1;
-            let mut cur = start;
-            while stamp[cur] == 0 {
-                stamp[cur] = cur_stamp;
-                let Some(p) = nodes[cur].parent else {
-                    break;
-                };
-                if stamp[p] == cur_stamp {
-                    nodes[cur].parent = None;
-                    break;
-                }
-                cur = p;
-            }
-        }
-        let mut roots = Vec::new();
-        for idx in 0..n_nodes {
-            if let Some(p) = nodes[idx].parent {
-                nodes[p].children.push(idx);
-            } else {
-                roots.push(idx);
-            }
-        }
-        for (i, clip) in animations.iter_mut().enumerate() {
-            if clip.name.trim().is_empty() {
-                clip.name = format!("clip{i}");
-            }
-        }
+        let roots = link_nodes(&mut nodes);
+        name_unnamed_clips(&mut animations);
 
-        let mut tmp = Self {
+        Self {
             id: id.into(),
             category: category.into(),
             description: description.into(),
@@ -744,10 +749,9 @@ impl MeshAsset {
             import: options,
             rest_bvh: BuiltBvh::empty(),
             skin: None,
-        };
-
-        tmp.compute_normalization();
-        tmp
+            sizing_bounds: MeshBounds::Animation,
+            sized_stamp: 0,
+        }
     }
 
     /// Recompute [`MeshAsset::norm_offset`], [`MeshAsset::norm_scale`], [`MeshAsset::target_height`]
@@ -793,6 +797,7 @@ impl MeshAsset {
                 self.target_height = if h.is_finite() && h > 0.0 { h } else { FALLBACK_TARGET_HEIGHT };
             }
         }
+        self.sized_stamp = self.sizing_stamp();
     }
 
     /// Map a point from the file's coordinate space (glTF Y-up scene space, after the node
@@ -841,6 +846,22 @@ impl MeshAsset {
         }
     }
 
+    /// [`MeshAsset::compute_rest_bvh`] for a mesh of a registry: the opacity micro-maps are read
+    /// from the registry's layer lists, so triangles on shared layers get them too.
+    pub(crate) fn compute_rest_bvh_with(
+        &self,
+        src: &crate::opacity_micromap::LayerSource<'_>,
+        cache: &mut crate::opacity_micromap::PyramidCache,
+    ) -> BuiltBvh {
+        if self.is_animated() {
+            build_bvh(&self.posed_triangles(0, 0.0))
+        } else {
+            let mut tris = self.normalized(self.evaluate_raw_tris(None, 0.0));
+            crate::opacity_micromap::fill_micromaps_from(&mut tris, src, cache);
+            build_bvh(&tris)
+        }
+    }
+
     /// Attach skinning data (from the importer, or built in code) and size the mesh again over its
     /// animation, skinning applied. Call after every other `with_*` that changes triangles or
     /// textures, as this recomputes [`MeshAsset::rest_bvh`].
@@ -857,84 +878,26 @@ impl MeshAsset {
     }
 
     pub(crate) fn with_skin_without_bvh(mut self, skin: MeshSkin) -> Result<Self, String> {
-        if skin.parts.len() != self.parts.len() {
-            return Err(format!(
-                "mesh '{}': skin.parts has {} entries but mesh has {} parts",
-                self.id,
-                skin.parts.len(),
-                self.parts.len()
-            ));
-        }
-        for (si, s) in skin.skins.iter().enumerate() {
-            if s.inverse_bind.len() != s.joints.len() {
-                return Err(format!(
-                    "mesh '{}': skin #{si} ('{}') has {} inverse bind matrices for {} joints",
-                    self.id,
-                    s.name,
-                    s.inverse_bind.len(),
-                    s.joints.len()
-                ));
-            }
-            for (ji, &node_idx) in s.joints.iter().enumerate() {
-                if node_idx >= self.nodes.len() {
-                    return Err(format!(
-                        "mesh '{}': skin #{si} ('{}') joint {ji} names node {node_idx} (mesh has {} nodes)",
-                        self.id,
-                        s.name,
-                        self.nodes.len()
-                    ));
-                }
-            }
-            for (ji, ibm) in s.inverse_bind.iter().enumerate() {
-                if !ibm.iter().flatten().all(|v| v.is_finite()) {
-                    return Err(format!(
-                        "mesh '{}': skin #{si} ('{}') inverse bind matrix {ji} contains a non-finite value",
-                        self.id, s.name
-                    ));
-                }
-            }
-        }
-        for (pi, opt_ps) in skin.parts.iter().enumerate() {
-            let Some(ps) = opt_ps else {
-                continue;
-            };
-            let Some(s) = skin.skins.get(ps.skin) else {
-                return Err(format!(
-                    "mesh '{}': part {pi} references skin {} (only {} skins)",
-                    self.id,
-                    ps.skin,
-                    skin.skins.len()
-                ));
-            };
-            let vcount = self.parts[pi].vertices.len();
-            if ps.joints.len() != vcount || ps.weights.len() != vcount {
-                return Err(format!(
-                    "mesh '{}': part {pi} has {vcount} vertices but skin has {} joints and {} weights",
-                    self.id,
-                    ps.joints.len(),
-                    ps.weights.len()
-                ));
-            }
-            let njoints = s.joints.len();
-            for (vi, (js, ws)) in ps.joints.iter().zip(&ps.weights).enumerate() {
-                for k in 0..MAX_SKIN_INFLUENCES {
-                    let w = ws[k];
-                    if !w.is_finite() || w < 0.0 {
-                        return Err(format!(
-                            "mesh '{}': part {pi} vertex {vi} influence {k} has invalid weight {w}",
-                            self.id
-                        ));
-                    }
-                    if w != 0.0 && (js[k] as usize) >= njoints {
-                        return Err(format!(
-                            "mesh '{}': part {pi} vertex {vi} names joint {} but skin '{}' has {njoints} joints",
-                            self.id, js[k], s.name
-                        ));
-                    }
-                }
-            }
-        }
+        self.check_skin(&skin)?;
+        // A skin without a skinned part moves no vertex, so the bounds are unchanged.
+        let moves_vertices = skin.parts.iter().any(Option::is_some) || self.is_skinned();
         self.skin = Some(skin);
+        if moves_vertices {
+            self.compute_normalization();
+        } else {
+            self.sized_stamp = self.sizing_stamp();
+        }
+        Ok(self)
+    }
+
+    /// For a mesh from [`MeshAsset::assemble`] (not sized yet): attach `skin` if there is one,
+    /// with the checks of [`MeshAsset::with_skin`], and size the mesh once. The result equals
+    /// `finish_full_without_bvh` followed by `with_skin_without_bvh`, which measures twice.
+    pub(crate) fn sized_with_skin_without_bvh(mut self, skin: Option<MeshSkin>) -> Result<Self, String> {
+        if let Some(skin) = skin {
+            self.check_skin(&skin)?;
+            self.skin = Some(skin);
+        }
         self.compute_normalization();
         Ok(self)
     }
@@ -952,23 +915,7 @@ impl MeshAsset {
             };
             [(q[0] + off[0]) * s, (q[1] + off[1]) * s, (q[2] + off[2]) * s]
         };
-        let joint_mats: Vec<Vec<Mat4>> = match &self.skin {
-            Some(mesh_skin) => mesh_skin
-                .skins
-                .iter()
-                .map(|sk| {
-                    sk.joints
-                        .iter()
-                        .zip(&sk.inverse_bind)
-                        .map(|(&jn, ibm)| {
-                            let gw = world_mats.get(jn).copied().unwrap_or(MAT4_IDENTITY);
-                            mat4_mul(&gw, ibm)
-                        })
-                        .collect()
-                })
-                .collect(),
-            None => Vec::new(),
-        };
+        let joint_mats = bounds::skin_joint_matrices(self.skin.as_ref(), &world_mats);
 
         let mut per_part = Vec::with_capacity(self.parts.len());
         for (part_idx, part) in self.parts.iter().enumerate() {
@@ -980,26 +927,7 @@ impl MeshAsset {
                     .iter()
                     .enumerate()
                     .map(|(vi, v)| {
-                        let js = ps.joints[vi];
-                        let ws = ps.weights[vi];
-                        let mut m: Mat4 = [[0.0; 4]; 4];
-                        let mut w_sum = 0.0f32;
-                        for k in 0..MAX_SKIN_INFLUENCES {
-                            let w = ws[k];
-                            if !w.is_finite() || w <= 0.0 {
-                                continue;
-                            }
-                            w_sum += w;
-                            let g = &jm[js[k] as usize];
-                            for c in 0..4 {
-                                for r in 0..4 {
-                                    m[c][r] += w * g[c][r];
-                                }
-                            }
-                        }
-                        if w_sum <= 1.0e-6 {
-                            m = MAT4_IDENTITY;
-                        }
+                        let m = bounds::blend_skin_matrix(jm, ps.joints[vi], ps.weights[vi]);
                         to_local(mat4_transform_point(&m, v.pos))
                     })
                     .collect()
@@ -1043,39 +971,6 @@ impl MeshAsset {
     /// `true` when at least one part of this mesh is skinned.
     pub fn is_skinned(&self) -> bool {
         self.skin.as_ref().is_some_and(|s| s.parts.iter().any(Option::is_some))
-    }
-
-    /// Union of the raw (un-normalised) triangle bounds over the animation, or the rest pose.
-    fn raw_bounds_over_animation(&self) -> Option<([f32; 3], [f32; 3])> {
-        let mut acc: Option<([f32; 3], [f32; 3])> = None;
-        let mut add = |tris: &[GpuMeshTri]| {
-            for t in tris {
-                let (tlo, thi) = t.aabb();
-                if !(tlo.iter().chain(thi.iter()).all(|v| v.is_finite())) {
-                    continue;
-                }
-                acc = Some(match acc {
-                    None => (tlo, thi),
-                    Some((lo, hi)) => (
-                        [lo[0].min(tlo[0]), lo[1].min(tlo[1]), lo[2].min(tlo[2])],
-                        [hi[0].max(thi[0]), hi[1].max(thi[1]), hi[2].max(thi[2])],
-                    ),
-                });
-            }
-        };
-        if self.is_animated() {
-            for (ci, clip) in self.animations.iter().enumerate() {
-                if !clip.is_playable() {
-                    continue;
-                }
-                for t in clip_sample_times(clip) {
-                    add(&self.evaluate_raw_tris(Some(ci), t));
-                }
-            }
-        } else {
-            add(&self.evaluate_raw_tris(None, 0.0));
-        }
-        acc
     }
 
     pub fn is_animated(&self) -> bool {
@@ -1294,23 +1189,7 @@ impl MeshAsset {
             }
         };
 
-        let joint_mats: Vec<Vec<Mat4>> = match &self.skin {
-            Some(mesh_skin) => mesh_skin
-                .skins
-                .iter()
-                .map(|s| {
-                    s.joints
-                        .iter()
-                        .zip(&s.inverse_bind)
-                        .map(|(&jn, ibm)| {
-                            let gw = world_mats.get(jn).copied().unwrap_or(MAT4_IDENTITY);
-                            mat4_mul(&gw, ibm)
-                        })
-                        .collect()
-                })
-                .collect(),
-            None => Vec::new(),
-        };
+        let joint_mats = bounds::skin_joint_matrices(self.skin.as_ref(), &world_mats);
 
         let pack_uv2_w = |n_enc: [u32; 3], t0: [f32; 4], t1: [f32; 4], t2: [f32; 4]| -> f32 {
             let n0 = oct_decode_snorm16(n_enc[0]);
@@ -1352,26 +1231,7 @@ impl MeshAsset {
                 let mut posed_tan: Vec<[f32; 4]> =
                     if has_tangents { Vec::with_capacity(part.vertices.len()) } else { Vec::new() };
                 for (vi, v) in part.vertices.iter().enumerate() {
-                    let js = ps.joints[vi];
-                    let ws = ps.weights[vi];
-                    let mut m: Mat4 = [[0.0; 4]; 4];
-                    let mut w_sum = 0.0f32;
-                    for k in 0..MAX_SKIN_INFLUENCES {
-                        let w = ws[k];
-                        if !w.is_finite() || w <= 0.0 {
-                            continue;
-                        }
-                        w_sum += w;
-                        let g = &jm[js[k] as usize];
-                        for c in 0..4 {
-                            for r in 0..4 {
-                                m[c][r] += w * g[c][r];
-                            }
-                        }
-                    }
-                    if w_sum <= 1.0e-6 {
-                        m = MAT4_IDENTITY;
-                    }
+                    let m = bounds::blend_skin_matrix(jm, ps.joints[vi], ps.weights[vi]);
                     let nmat = normal_matrix(&m);
                     posed_pos.push(map_p(mat4_transform_point(&m, v.pos)));
                     posed_nrm.push(map_p(mat3_mul_vec(&nmat, v.normal)));
@@ -1539,6 +1399,10 @@ impl MeshAsset {
 
     /// The same mesh with `large` as its large texture layers (for builders that pick layer
     /// indices with [`crate::mesh_texture::MESH_TEX_LARGE_BIT`] before finishing the mesh).
+    /// [`MeshAsset::rest_bvh`] keeps the triangles it had (their opacity micromaps are cleared);
+    /// `AssetRegistry::add_mesh` rebuilds it for every mesh with layers of its own, with the
+    /// layers' final places in the registry's arrays. [`MeshBuilder`] takes every texture class
+    /// before the mesh is built.
     pub fn with_large_textures(mut self, large: Vec<Vec<u8>>) -> Self {
         if !self.large_textures.is_empty() || !large.is_empty() {
             self.large_textures = large.into_iter().map(Arc::from).collect();
@@ -1549,12 +1413,16 @@ impl MeshAsset {
 
     /// The same mesh with `huge` as its huge (`2048x2048`) texture layers (for builders that pick
     /// layer words with [`crate::mesh_texture::MESH_TEX_HUGE_BITS`] before finishing the mesh).
+    /// [`MeshAsset::rest_bvh`] is not touched (nothing in it is derived from huge layers until
+    /// `AssetRegistry::add_mesh` rebuilds it with the layers' final places).
     pub fn with_huge_textures(mut self, huge: Vec<Vec<u8>>) -> Self {
         self.huge_textures = huge.into_iter().map(Arc::from).collect();
         self
     }
 
-    /// The same mesh with `materials` as its resolved material list.
+    /// The same mesh with `materials` as its resolved material list. [`MeshAsset::rest_bvh`] is
+    /// not touched: its triangles carry material table ids, which `AssetRegistry::add_mesh`
+    /// assigns (rebuilding the rest BVH when it does).
     pub fn with_materials(mut self, materials: Vec<crate::mesh_material::MeshMaterial>) -> Self {
         self.materials = materials;
         self
@@ -1620,8 +1488,15 @@ impl MeshAsset {
     /// Convert a local texture layer word of this mesh to an absolute registry layer word
     /// (`tex_base` / `large_tex_base` / `huge_tex_base` added, index clamped to
     /// `MESH_TEX_INDEX_MASK - 1`, matching triangle packing). [`NO_MESH_TEX`] and reserved words
-    /// are returned unchanged.
+    /// are returned unchanged. A word marked with [`crate::shared_layer`] already names a registry
+    /// layer: it gets no base and loses its flag.
     pub fn absolute_layer(&self, word: u32) -> u32 {
+        if crate::mesh_texture::is_shared_layer(word) {
+            return match mesh_tex_class(word) {
+                Some(class) => class.word(crate::mesh_texture::shared_layer_index(word)),
+                None => word,
+            };
+        }
         match mesh_tex_class(word) {
             None => word,
             Some(MeshTexClass::Standard) => {
@@ -1633,6 +1508,59 @@ impl MeshAsset {
             Some(MeshTexClass::Huge) => {
                 MeshTexClass::Huge.word(mesh_tex_index(word).saturating_add(self.huge_tex_base))
             }
+        }
+    }
+}
+
+/// Put node links in order: parents that do not exist (or name the node itself) and parent cycles
+/// are cut, every node's `children` is rebuilt from the parents, and the roots are returned.
+fn link_nodes(nodes: &mut [MeshNode]) -> Vec<usize> {
+    for n in nodes.iter_mut() {
+        n.children.clear();
+    }
+    let n_nodes = nodes.len();
+    for (idx, node) in nodes.iter_mut().enumerate() {
+        if node.parent.is_some_and(|p| p >= n_nodes || p == idx) {
+            node.parent = None;
+        }
+    }
+    // Break any remaining parent cycles in O(n) time so every node is reachable from `roots`.
+    let mut stamp = vec![0usize; n_nodes];
+    let mut cur_stamp = 0usize;
+    for start in 0..n_nodes {
+        if stamp[start] != 0 {
+            continue;
+        }
+        cur_stamp += 1;
+        let mut cur = start;
+        while stamp[cur] == 0 {
+            stamp[cur] = cur_stamp;
+            let Some(p) = nodes[cur].parent else {
+                break;
+            };
+            if stamp[p] == cur_stamp {
+                nodes[cur].parent = None;
+                break;
+            }
+            cur = p;
+        }
+    }
+    let mut roots = Vec::new();
+    for idx in 0..n_nodes {
+        if let Some(p) = nodes[idx].parent {
+            nodes[p].children.push(idx);
+        } else {
+            roots.push(idx);
+        }
+    }
+    roots
+}
+
+/// Unnamed clips are called `clip<N>` (`N` = the clip's index).
+fn name_unnamed_clips(animations: &mut [AnimationClip]) {
+    for (i, clip) in animations.iter_mut().enumerate() {
+        if clip.name.trim().is_empty() {
+            clip.name = format!("clip{i}");
         }
     }
 }
@@ -1802,6 +1730,13 @@ impl PartBuilder {
     /// from now on; [`NO_MESH_TEX`] for untextured.
     pub fn set_texture(&mut self, layer: u32) {
         self.tex_layer = layer;
+    }
+
+    /// Shared registry layer used by the triangles added from now on: `registry_word` is a layer
+    /// word as `AssetRegistry::add_texture_layer_of_kind` (or its large / huge twin) returned it.
+    /// Same as `set_texture(shared_layer(registry_word))`; the mesh may also own layers.
+    pub fn set_shared_texture(&mut self, registry_word: u32) {
+        self.tex_layer = crate::mesh_texture::shared_layer(registry_word);
     }
 
     /// Metallic factor used by the triangles added from now on.

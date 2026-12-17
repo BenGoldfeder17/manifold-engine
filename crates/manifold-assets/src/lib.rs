@@ -36,6 +36,7 @@ pub mod mesh_catalog;
 pub mod mesh_catalog_ext;
 pub mod mesh_catalog_mega;
 pub mod mesh_material;
+mod mesh_material_slots;
 pub mod mesh_texture;
 pub mod opacity_micromap;
 pub mod pbr_set;
@@ -103,6 +104,7 @@ pub use gltf_mesh::{
     load_gltf_path_with_report, split_mesh_asset,
 };
 pub use gltf_mesh::{MAX_SKIN_INFLUENCES, MeshSkin, PartSkin, PartSurface, Skin};
+pub use gltf_mesh::{MeshBounds, MeshBuilder};
 pub use materials::{
     MaterialAssetDef, PbrTextureMaps, bake_material_swatch_rgba, bake_pbr_texture_maps, builtin_material_defs,
     cell_proc_metallic_wgsl, materials_wgsl,
@@ -123,6 +125,7 @@ pub use mesh_texture::{
     HUGE_MESH_TEX_BYTES, HUGE_MESH_TEX_SIZE, MeshTexClass, is_huge_layer, mesh_tex_class, mesh_tex_index,
     reduce_layer_of_kind,
 };
+pub use mesh_texture::{MESH_TEX_SHARED_BIT, is_shared_layer, shared_layer, shared_layer_index};
 pub use opacity_micromap::pack_opacity_micromap;
 pub use pbr_set::{HeightMap, PbrSet, decode_image_rgba8, decode_png_gray16, load_image_rgba8};
 pub use starter::LARGE_MESH_TEXTURE_LAYERS;

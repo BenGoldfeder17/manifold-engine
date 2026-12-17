@@ -1033,7 +1033,8 @@ fn import_inner_no_bvh(
     read_material_maps(&mut cx, &mut materials, &mut images)?;
     let parts = read_primitives(&mut cx, &materials, &images, &mut skins)?;
     let clips = read_animations(&mut cx)?;
-    let mut asset = MeshAsset::finish_full_without_bvh(
+    // Not sized yet: `finish_skins` sizes the mesh once, with its skin applied.
+    let mut asset = MeshAsset::assemble(
         id,
         "general",
         "3D Mesh Asset",
@@ -1712,12 +1713,13 @@ fn read_primitive(
 
     let factor = material.base_color_factor;
     let rough = material.roughness;
-    let metallic = material.metallic;
-    let alpha_cutoff = material.alpha_cutoff;
+    // A factor that overflowed `f32` in the file would make `add_mesh` refuse the mesh.
+    let metallic = if material.metallic.is_finite() { material.metallic } else { 1.0 };
+    let alpha_cutoff = if material.alpha_cutoff.is_finite() { material.alpha_cutoff } else { 0.0 };
     let emit = material.emit;
     let tex_layer = material.base_color.and_then(|(img, _)| images.layer_of_image(img)).unwrap_or(NO_MESH_TEX);
 
-    let vertices: Vec<MeshVertex> = (0..attrs.positions.len())
+    let mut vertices: Vec<MeshVertex> = (0..attrs.positions.len())
         .map(|i| MeshVertex {
             pos: attrs.positions[i],
             normal: attrs.normals[i],
@@ -1730,6 +1732,7 @@ fn read_primitive(
             ],
         })
         .collect();
+    sanitize_vertex_attributes(cx, node, prim, &mut vertices);
 
     let raw_indices: Vec<u32> = match prim.indices() {
         Some(acc) => {
@@ -1785,6 +1788,41 @@ fn read_primitive(
     read_surface_attributes(cx, node, prim, material, &mut part)?;
     read_skin_attributes(cx, node, prim, &part, skins)?;
     Ok(PrimitiveRead::Part(part))
+}
+
+/// Replace NaN and infinite texture coordinates (with `(0, 0)`) and colours (with white) and
+/// say so in the report: `AssetRegistry::add_mesh` refuses such values ([`MeshAsset::validate`]),
+/// and a file should not fail to load over an attribute that does not shape it. Positions are
+/// left alone (a non-finite position is refused, naming the mesh, part and vertex).
+fn sanitize_vertex_attributes(
+    cx: &mut ImportCx<'_>,
+    node: &gltf::Node<'_>,
+    prim: &gltf::Primitive<'_>,
+    vertices: &mut [MeshVertex],
+) {
+    let (mut bad_uvs, mut bad_colors) = (0usize, 0usize);
+    for v in vertices.iter_mut() {
+        if !v.uv.iter().all(|x| x.is_finite()) {
+            v.uv = [0.0; 2];
+            bad_uvs += 1;
+        }
+        if !v.color.iter().all(|x| x.is_finite()) {
+            v.color = [1.0; 4];
+            bad_colors += 1;
+        }
+    }
+    let mesh_name = node.mesh().and_then(|m| m.name()).unwrap_or("?");
+    for (count, what, with) in [
+        (bad_uvs, "texture coordinate", "(0, 0)"),
+        (bad_colors, "vertex colour", "white"),
+    ] {
+        if count > 0 {
+            cx.report.dropped.push(format!(
+                "mesh '{mesh_name}' primitive {}: {count} non-finite {what}(s) replaced with {with}",
+                prim.index()
+            ));
+        }
+    }
 }
 
 fn read_base_attributes(
@@ -1877,7 +1915,13 @@ fn read_surface_attributes(
                 if tangents.len() != vcount {
                     return Err("TANGENT length does not match POSITION".into());
                 }
-                part.surface.tangents = tangents;
+                if tangents.iter().flatten().all(|x| x.is_finite()) {
+                    part.surface.tangents = tangents;
+                } else {
+                    cx.report.dropped.push(format!(
+                        "mesh '{mesh_name}' primitive {prim_idx}: TANGENT not kept (it holds non-finite values; tangents will be rebuilt)"
+                    ));
+                }
             }
         }
     }
@@ -2183,15 +2227,16 @@ fn finish_materials(cx: &mut ImportCx<'_>, materials: &ImportedMaterials, asset:
     Ok(())
 }
 
-/// Attaches the skins and per-part skin data to the finished mesh, copying any skin notes into
-/// the import report.
+/// Attaches the skins and per-part skin data to the assembled mesh, copying any skin notes into
+/// the import report, and sizes the mesh (once, with the skin applied).
 fn finish_skins(cx: &mut ImportCx<'_>, skins: SkinImport, asset: MeshAsset) -> Result<MeshAsset, String> {
     cx.report.dropped.extend(skins.notes.iter().cloned());
-    if skins.part_skins.iter().any(Option::is_some) || !skins.notes.is_empty() {
-        asset.with_skin_without_bvh(MeshSkin { skins: skins.skins, parts: skins.part_skins, notes: skins.notes })
-    } else {
-        Ok(asset)
-    }
+    let skin = (skins.part_skins.iter().any(Option::is_some) || !skins.notes.is_empty()).then_some(MeshSkin {
+        skins: skins.skins,
+        parts: skins.part_skins,
+        notes: skins.notes,
+    });
+    asset.sized_with_skin_without_bvh(skin)
 }
 
 // ============================================================================
@@ -2569,7 +2614,13 @@ fn split_mesh_with_bounds(
             import: chunk_import,
             rest_bvh: BuiltBvh::empty(),
             skin,
+            sizing_bounds: asset.sizing_bounds,
+            sized_stamp: asset.sized_stamp,
         };
+        if !asset.needs_refresh() {
+            // A chunk may hold only rigid parts of a skinned mesh: it is sized like its source.
+            chunk.sized_stamp = chunk.sizing_stamp();
+        }
         chunk.rest_bvh = chunk.compute_rest_bvh();
         out.push(chunk);
     }
