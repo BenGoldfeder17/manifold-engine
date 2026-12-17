@@ -4797,6 +4797,9 @@ fn upsert_mesh_in_manifest_with_group(
     entry.set_import_options(&asset.import);
     if let Some(slot) = m.meshes.iter_mut().find(|e| e.id == entry.id) {
         entry.materials = std::mem::take(&mut slot.materials);
+        entry.lods = std::mem::take(&mut slot.lods);
+        entry.shadow_proxy = std::mem::take(&mut slot.shadow_proxy);
+        entry.secondary_proxy = std::mem::take(&mut slot.secondary_proxy);
         if entry.source.is_none() {
             entry.source = std::mem::take(&mut slot.source);
         }

@@ -81,3 +81,30 @@ impl ViewDistances {
         self.distance(pose).is_none_or(|d| d > limit)
     }
 }
+
+/// A [`ViewDistances`] table for one view, built on first use: a frame in which nothing asks for
+/// a distance (no cull distance, no mesh with a LOD chain) runs no flood.
+pub(crate) struct LazyViewDistances<'w> {
+    world: &'w World,
+    camera: Option<Camera>,
+    range: f32,
+    table: Option<Option<ViewDistances>>,
+}
+
+impl<'w> LazyViewDistances<'w> {
+    /// `camera`: the view's camera (`None` when the view has none: every query is then `None`).
+    pub(crate) fn new(world: &'w World, camera: Option<Camera>, range: f32) -> Self {
+        Self { world, camera, range, table: None }
+    }
+
+    /// The table, or `None` when there is no camera, no range, or the flood reached nothing.
+    pub(crate) fn get(&mut self) -> Option<&ViewDistances> {
+        let (world, camera, range) = (self.world, &self.camera, self.range);
+        self.table
+            .get_or_insert_with(|| {
+                let camera = camera.as_ref().filter(|_| range > 0.0)?;
+                Some(ViewDistances::new(world, camera, range)).filter(|t| t.cells_reached() > 0)
+            })
+            .as_ref()
+    }
+}

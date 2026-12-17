@@ -687,6 +687,15 @@ impl ViewModelMount {
     }
 }
 
+/// Clip of the LOD level `drawn` that stands for clip `clip` of `source`: the same index on the
+/// same mesh, else the clip of the same name, else clip 0.
+fn lod_clip(source: &manifold_assets::MeshAsset, drawn: &manifold_assets::MeshAsset, clip: usize) -> usize {
+    if std::ptr::eq(source, drawn) {
+        return clip;
+    }
+    source.clip_name(clip).and_then(|name| drawn.clip_index(name)).unwrap_or(0)
+}
+
 /// Key in the session's warned set for `extra_meshes` handles of another registry.
 const STALE_MESH_HANDLE: &str = "<mesh handle of another registry>";
 
@@ -734,6 +743,10 @@ pub struct ExtraMesh {
     /// that view: it casts no shadow and is in no reflection. The count of entries culled in the
     /// last frame built is [`GameSession::last_extra_meshes_culled`].
     pub cull_distance: f32,
+    /// Follow the mesh's LOD chain (`AssetRegistry::set_mesh_lods`, `lods` in `assets.toml`):
+    /// draw the level that applies at the distance from the view's camera (default `true`).
+    /// `false` always draws the mesh named.
+    pub lod: bool,
     pub highlighted: bool,
     /// Colour multiplied into the mesh's base colour (default `[1.0; 3]`, no change): each
     /// component is `0.0..=2.0` and multiplies the sRGB-encoded base colour, clamped to a valid
@@ -766,6 +779,7 @@ impl Default for ExtraMesh {
             anim_clip: None,
             clip: None,
             cull_distance: 0.0,
+            lod: true,
             highlighted: false,
             tint: [1.0; 3],
             opacity: 1.0,
@@ -4559,16 +4573,24 @@ impl GameSession {
         let clip_of =
             |mesh: &str, clip: Option<&str>| clip.and_then(|c| self.assets.mesh(mesh)?.clip_index(c)).unwrap_or(0);
         let mut sprites = Vec::new();
+        // Distances from this view's camera, for LOD chains and `ExtraMesh::cull_distance`
+        // (flooded on first use, so a frame that needs neither pays nothing).
+        let mut distances = view_distance::LazyViewDistances::new(
+            &self.world,
+            (view < self.player_count()).then(|| self.view_camera(view)),
+            self.assets.max_lod_distance().max(self.extra_mesh_cull_range(view)),
+        );
 
         // Render all alive articulated 3D NPCs + floating world-space quest/talk badges
         for npc in &self.npcs {
             if !npc.alive {
                 continue;
             }
-            if self.assets.mesh(&npc.mesh_asset).is_some() {
-                clips.push(clip_of(&npc.mesh_asset, npc.anim_clip.as_deref()));
+            if let Some(source) = self.assets.mesh(&npc.mesh_asset) {
+                let mesh = self.lod_mesh_in_view(source, &npc.pose, &mut distances);
+                clips.push(lod_clip(source, mesh, clip_of(&npc.mesh_asset, npc.anim_clip.as_deref())));
                 placements.push(MeshPlacement {
-                    mesh_id: &npc.mesh_asset,
+                    mesh_id: &mesh.id,
                     pose: npc.pose,
                     z_offset: npc.z_offset,
                     scale: npc.scale,
@@ -4715,11 +4737,12 @@ impl GameSession {
                 continue;
             }
             if let Some(mesh_id) = &a.mesh_asset
-                && self.assets.mesh(mesh_id).is_some()
+                && let Some(source) = self.assets.mesh(mesh_id)
             {
-                clips.push(clip_of(mesh_id, a.anim_clip.as_deref()));
+                let mesh = self.lod_mesh_in_view(source, &a.pose, &mut distances);
+                clips.push(lod_clip(source, mesh, clip_of(mesh_id, a.anim_clip.as_deref())));
                 placements.push(MeshPlacement {
-                    mesh_id,
+                    mesh_id: &mesh.id,
                     pose: a.pose,
                     z_offset: a.z_offset,
                     scale: a.scale,
@@ -4855,23 +4878,27 @@ impl GameSession {
         }
 
         // The game's own meshes, after the actors.
-        let cull = self.extra_mesh_cull_table(view);
         let mut culled = 0u32;
         for e in &self.extra_meshes {
             if !e.view_visibility.visible_in(view) {
                 continue;
             }
-            let Some(mesh) = self.extra_mesh_asset(e) else {
+            let Some(source) = self.extra_mesh_asset(e) else {
                 continue;
             };
-            if cull.as_ref().is_some_and(|t| t.beyond(&e.pose, e.cull_distance)) {
+            if e.cull_distance.is_finite()
+                && e.cull_distance > 0.0
+                && distances.get().is_some_and(|t| t.beyond(&e.pose, e.cull_distance))
+            {
                 culled += 1;
                 continue;
             }
-            clips.push(match e.clip {
-                Some(c) => Some(c as usize).filter(|&c| c < mesh.clip_count()).unwrap_or(0),
-                None => e.anim_clip.as_deref().and_then(|c| mesh.clip_index(c)).unwrap_or(0),
-            });
+            let mesh = if e.lod { self.lod_mesh_in_view(source, &e.pose, &mut distances) } else { source };
+            let clip = match e.clip {
+                Some(c) => Some(c as usize).filter(|&c| c < source.clip_count()).unwrap_or(0),
+                None => e.anim_clip.as_deref().and_then(|c| source.clip_index(c)).unwrap_or(0),
+            };
+            clips.push(lod_clip(source, mesh, clip));
             placements.push(MeshPlacement {
                 mesh_id: &mesh.id,
                 pose: e.pose,
@@ -4905,20 +4932,33 @@ impl GameSession {
         }
     }
 
-    /// The distance table `extra_meshes` entries with a `cull_distance` are tested against in
-    /// player `view`'s view; `None` when no entry visible in the view asks for culling (no flood
-    /// is run), or the view has no camera to measure from.
-    fn extra_mesh_cull_table(&self, view: usize) -> Option<ViewDistances> {
-        let range = self
-            .extra_meshes
+    /// The largest `cull_distance` of the `extra_meshes` entries visible in player `view`'s view
+    /// (`0.0` when none asks for culling).
+    fn extra_mesh_cull_range(&self, view: usize) -> f32 {
+        self.extra_meshes
             .iter()
             .filter(|e| e.view_visibility.visible_in(view) && e.cull_distance.is_finite())
             .map(|e| e.cull_distance)
-            .fold(0.0f32, f32::max);
-        if range <= 0.0 {
-            return None;
+            .fold(0.0f32, f32::max)
+    }
+
+    /// The mesh to draw for `mesh` at `pose` in the view `distances` measures: the level of its
+    /// LOD chain (`AssetRegistry::set_mesh_lods`) for the camera's distance, or `mesh` itself
+    /// when it has no chain or the view has no camera. A pose beyond the measured range is at
+    /// the last level.
+    fn lod_mesh_in_view<'a>(
+        &'a self,
+        mesh: &'a manifold_assets::MeshAsset,
+        pose: &Pose,
+        distances: &mut view_distance::LazyViewDistances<'_>,
+    ) -> &'a manifold_assets::MeshAsset {
+        if !self.assets.has_mesh_lods(mesh) {
+            return mesh;
         }
-        self.view_distances(view, range).filter(|t| t.cells_reached() > 0)
+        match distances.get() {
+            Some(table) => self.assets.lod_mesh(mesh, table.distance(pose)),
+            None => mesh,
+        }
     }
 
     /// Distances from the camera of player `view`'s view ([`GameSession::view_camera`]) to poses
