@@ -614,7 +614,8 @@ pub struct MeshPartRecipe {
     /// End point for `"capsule"`; for `"box"`, the corner opposite `pos` (the box spans `pos..pos2`).
     #[serde(default)]
     pub pos2: Option<[f32; 3]>,
-    /// Explicit AABB minimum for `"box"`.
+    /// Explicit AABB minimum for `"box"`. With `max` (or `pos` with `pos2`) the corners may come
+    /// in either order; they must differ on at least two axes (a flat box is a two-sided plane).
     #[serde(default)]
     pub min: Option<[f32; 3]>,
     /// Explicit AABB maximum for `"box"`.
@@ -624,10 +625,14 @@ pub struct MeshPartRecipe {
     /// `[radius, _, height]` for cylinder/cone; `[major_r, minor_r, _]` for torus.
     #[serde(default)]
     pub size: [f32; 3],
+    /// Radius (torus: of the ring). When given it must be a positive number, else an error;
+    /// without it `size` or the shape's default is used.
     #[serde(default)]
     pub radius: Option<f32>,
+    /// Top radius of a frustum (0 or more), tube radius of a torus (positive).
     #[serde(default)]
     pub radius_top: Option<f32>,
+    /// Height. When given it must be a positive number, else an error.
     #[serde(default)]
     pub height: Option<f32>,
     /// Segments around the shape (cylinder/cone/frustum/sphere/torus ring 12, crystal 6, capsule 12;
@@ -1059,17 +1064,18 @@ impl MeshRecipe {
 
             let shape = choose(&format!("part shape on part #{pi}"), &part.shape, MESH_SHAPES)?;
             let axis = choose(&format!("axis on part #{pi}"), &part.axis, &["x", "y", "z"])?;
+            crate::recipe_check::check_part_numbers(part, &shape, &format!("part #{pi}"))?;
             match shape.as_str() {
                 "box" | "cube" => {
                     let centre = |lo: [f32; 3], hi: [f32; 3]| {
                         [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])]
                     };
                     let (lo, hi, anchor) = if let (Some(mn), Some(mx)) = (part.min, part.max) {
-                        (mn, mx, centre(mn, mx))
+                        let (lo, hi) = crate::recipe_check::box_corners(mn, mx, "min/max", &format!("part #{pi}"))?;
+                        (lo, hi, centre(lo, hi))
                     } else if let Some(p2) = part.pos2 {
-                        let p = part.pos;
-                        let lo = [p[0].min(p2[0]), p[1].min(p2[1]), p[2].min(p2[2])];
-                        let hi = [p[0].max(p2[0]), p[1].max(p2[1]), p[2].max(p2[2])];
+                        let (lo, hi) =
+                            crate::recipe_check::box_corners(part.pos, p2, "pos/pos2", &format!("part #{pi}"))?;
                         (lo, hi, centre(lo, hi))
                     } else {
                         let wx = if part.size[0] > 0.0 { part.size[0] } else { 0.3 };

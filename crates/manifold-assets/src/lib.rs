@@ -39,6 +39,7 @@ pub mod mesh_texture;
 pub mod opacity_micromap;
 pub mod realism_kit;
 mod recipe_anim;
+mod recipe_check;
 pub mod starter;
 pub mod starter_ext;
 pub mod starter_mega;
