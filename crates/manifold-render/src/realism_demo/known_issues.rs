@@ -77,7 +77,7 @@ impl KnownIssue {
 }
 
 /// Where and when [`KNOWN_ISSUES`] was measured.
-pub const KNOWN_ISSUES_MEASURED_ON: &str = "NVIDIA GeForce RTX 5060 Ti, Vulkan, 2026-12-16";
+pub const KNOWN_ISSUES_MEASURED_ON: &str = "NVIDIA GeForce RTX 5060 Ti, Vulkan, 2026-12-17";
 
 /// The measurements known to fail, per profile (measured with the budget set in both profiles
 /// and with `--set all` in the reduced one). Each fails at the full profile's settings too, or
@@ -86,31 +86,31 @@ pub const KNOWN_ISSUES_MEASURED_ON: &str = "NVIDIA GeForce RTX 5060 Ti, Vulkan, 
 #[rustfmt::skip]
 pub const KNOWN_ISSUES: &[KnownIssue] = &[
     KnownIssue {
-        check: 3, part: "p2_p95", profile: KnownIn::Reduced, limit: 0.10, measured: 0.233, known_up_to: 0.29,
+        check: 3, part: "p2_p95", profile: KnownIn::Reduced, limit: 0.10, measured: 0.234, known_up_to: 0.29,
         reason: "P2 (interior lit through a window and a portal): the 95th percentile of a still image's per-pixel variation over time; its median is within the 3 % limit",
     },
     KnownIssue {
-        check: 3, part: "p2_p95", profile: KnownIn::Full, limit: 0.10, measured: 0.157, known_up_to: 0.20,
+        check: 3, part: "p2_p95", profile: KnownIn::Full, limit: 0.10, measured: 0.156, known_up_to: 0.20,
         reason: "P2 (interior lit through a window and a portal): the 95th percentile of a still image's per-pixel variation over time; its median is within the 3 % limit",
     },
     KnownIssue {
-        check: 4, part: "p2_mare", profile: KnownIn::Reduced, limit: 0.10, measured: 0.466, known_up_to: 0.58,
+        check: 4, part: "p2_mare", profile: KnownIn::Reduced, limit: 0.10, measured: 0.468, known_up_to: 0.59,
         reason: "P2 against the CPU path-traced reference: mean relative error (the 32 and 64 spp references of --reduced are themselves noisy)",
     },
     KnownIssue {
-        check: 4, part: "p2_mare", profile: KnownIn::Full, limit: 0.10, measured: 0.325, known_up_to: 0.41,
+        check: 4, part: "p2_mare", profile: KnownIn::Full, limit: 0.10, measured: 0.326, known_up_to: 0.41,
         reason: "P2 against the CPU path-traced reference (1,024 spp): mean relative error",
     },
     KnownIssue {
-        check: 4, part: "p2_window", profile: KnownIn::Reduced, limit: 0.15, measured: 0.163, known_up_to: 0.20,
+        check: 4, part: "p2_window", profile: KnownIn::Reduced, limit: 0.15, measured: 0.157, known_up_to: 0.20,
         reason: "P2 against the CPU path-traced reference: error of the window region's mean, just over its limit with the noisy reduced reference (within it at full settings)",
     },
     KnownIssue {
-        check: 4, part: "p9_contact", profile: KnownIn::Reduced, limit: 0.15, measured: 0.289, known_up_to: 0.36,
+        check: 4, part: "p9_contact", profile: KnownIn::Reduced, limit: 0.15, measured: 0.291, known_up_to: 0.36,
         reason: "P9 contact box: how far the under-box to open-floor brightness ratio is from the reference's",
     },
     KnownIssue {
-        check: 4, part: "p9_contact", profile: KnownIn::Full, limit: 0.15, measured: 0.164, known_up_to: 0.21,
+        check: 4, part: "p9_contact", profile: KnownIn::Full, limit: 0.15, measured: 0.163, known_up_to: 0.20,
         reason: "P9 contact box: how far the under-box to open-floor brightness ratio is from the reference's",
     },
     KnownIssue {
@@ -118,15 +118,15 @@ pub const KNOWN_ISSUES: &[KnownIssue] = &[
         reason: "auto-exposure leaves the exterior (P1) and the interior (P2) this far apart in mean display luminance; the interior comes out brighter",
     },
     KnownIssue {
-        check: 5, part: "all", profile: KnownIn::Full, limit: 0.15, measured: 0.219, known_up_to: 0.27,
+        check: 5, part: "all", profile: KnownIn::Full, limit: 0.15, measured: 0.221, known_up_to: 0.28,
         reason: "auto-exposure leaves the exterior (P1) and the interior (P2) this far apart in mean display luminance; the interior comes out brighter",
     },
     KnownIssue {
-        check: 7, part: "all", profile: KnownIn::Full, limit: 0.20, measured: 0.288, known_up_to: 0.36,
+        check: 7, part: "all", profile: KnownIn::Full, limit: 0.20, measured: 0.310, known_up_to: 0.39,
         reason: "P1 ground with the full kit: largest autocorrelation over lags of 1 to 16 cells (at 5.5 cells); the reduced kit passes",
     },
     KnownIssue {
-        check: 8, part: "p3_hf", profile: KnownIn::Full, limit: 0.85, measured: 0.695, known_up_to: 0.56,
+        check: 8, part: "p3_hf", profile: KnownIn::Full, limit: 0.85, measured: 0.737, known_up_to: 0.59,
         reason: "P3 brick wall at a grazing angle with the full kit: share of the reference's high-frequency energy the GPU image keeps (smaller is worse); the reduced kit passes",
     },
 ];

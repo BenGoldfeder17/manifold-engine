@@ -77,20 +77,20 @@ All render targets stay within `wgpu::Limits::default()` (`max_color_attachment_
 
 ### Realism demo checks
 
-`manifold realism-demo [--reduced] [--strict] --out DIR` builds a scene set from the realism kit alone, renders poses P1 to P9 in physical shading and runs 16 checks (`manifold_render::realism_demo::run_demo_suite`; the scenes are described in that module's documentation). The poses (`DemoPoseId`): P1 exterior wide shot to the horizon, P2 interior lit through a window and a mirrored portal, P3 brick wall at a grazing angle, P4 calibration board and chrome sphere, P5 tree canopy, P6 tracking shot past a moving cart and creature, P7 night, P8 ten walking creatures, P9 a contact box in facade shade (`p9_contact`) and a leak room (`p9_leak`). `--reduced` uses the quick kit, 160x90 poses, 12 warm-up frames instead of 64 and a 64 spp CPU reference instead of 1,024 spp; it takes about 2 minutes, the full profile 9 to 12 with `--skip-bench`. The demo does not pass all of its checks. The table gives the limits and what was measured on NVIDIA GeForce RTX 5060 Ti, Vulkan, 2026-12-16 with the budget set (`--set all --reduced` gives the same statuses, with check 14 PASS).
+`manifold realism-demo [--reduced] [--strict] --out DIR` builds a scene set from the realism kit alone, renders poses P1 to P9 in physical shading and runs 16 checks (`manifold_render::realism_demo::run_demo_suite`; the scenes are described in that module's documentation). The poses (`DemoPoseId`): P1 exterior wide shot to the horizon, P2 interior lit through a window and a mirrored portal, P3 brick wall at a grazing angle, P4 calibration board and chrome sphere, P5 tree canopy, P6 tracking shot past a moving cart and creature, P7 night, P8 ten walking creatures, P9 a contact box in facade shade (`p9_contact`) and a leak room (`p9_leak`). `--reduced` uses the quick kit, 160x90 poses, 12 warm-up frames instead of 64 and a 64 spp CPU reference instead of 1,024 spp; it takes about 2 minutes, the full profile 9 to 12 with `--skip-bench`. The demo does not pass all of its checks. The table gives the limits and what was measured on NVIDIA GeForce RTX 5060 Ti, Vulkan, 2026-12-17 with the budget set (`--set all --reduced` gives the same statuses, with check 14 PASS).
 
 | # | Check | Limit | `--reduced` | Full |
 |---:|---|---|---|---|
 | 1 | Timings, shader compile, memory | none (INFO) | INFO | INFO |
 | 2 | No NaN or Inf in the HDR image, probe atlas and denoiser history | 0 values | PASS | PASS |
-| 3 | Temporal stability: variation of a still image (P2, P5), reprojected change in motion (P6) | still: median <= 3 %, p95 <= 10 %; P6 <= 4 % | FAIL: P2 p95 23.3 % | FAIL: P2 p95 15.7 % |
-| 4 | Agreement with the CPU path-traced reference (P2, P5, P9 contact box) | P2 error <= 10 % and window <= 15 %; P5 <= 15 %; contact <= 15 % | FAIL: P2 45.8 % (window 15.7 %), contact 27.3 % | FAIL: P2 32.5 %, contact 16.4 % |
-| 5 | Auto-exposure brings P1 and P2 to the same display brightness | <= 15 % apart | FAIL: 32.2 % | FAIL: 21.9 % |
-| 6 | Horizon continuity (P1) | step <= 5 % | PASS: 4.6 % | PASS: 3.8 % |
-| 7 | Ground does not tile (P1) | autocorrelation <= 0.20 | PASS: 0.154 | FAIL: 0.288 |
-| 8 | Detail kept (P3) and upscaling (P1, Performance against native) | P3 high-frequency ratio >= 0.85; P1 SSIM >= 0.90, sky overshoot <= 5 % | PASS: 1.215; 0.997, 1.7 % | FAIL: P3 0.695 (P1 0.987, 2.6 %) |
+| 3 | Temporal stability: variation of a still image (P2, P5), reprojected change in motion (P6) | still: median <= 3 %, p95 <= 10 %; P6 <= 4 % | FAIL: P2 p95 23.4 % | FAIL: P2 p95 15.6 % |
+| 4 | Agreement with the CPU path-traced reference (P2, P5, P9 contact box) | P2 error <= 10 % and window <= 15 %; P5 <= 15 %; contact <= 15 % | FAIL: P2 45.2 % (window 15.2 %), contact 27.0 % | FAIL: P2 32.6 %, contact 16.3 % |
+| 5 | Auto-exposure brings P1 and P2 to the same display brightness | <= 15 % apart | FAIL: 32.2 % | FAIL: 22.1 % |
+| 6 | Horizon continuity (P1) | step <= 5 % | PASS: 4.6 % | PASS: 3.7 % |
+| 7 | Ground does not tile (P1) | autocorrelation <= 0.20 | PASS: 0.154 | FAIL: 0.310 |
+| 8 | Detail kept (P3) and upscaling (P1, Performance against native) | P3 high-frequency ratio >= 0.85; P1 SSIM >= 0.90, sky overshoot <= 5 % | PASS: 1.249; 0.997, 2.1 % | FAIL: P3 0.737 (P1 0.987, 2.6 %) |
 | 9 | Surfaces: chrome reflection colour, effect of the material maps (P3, P4) | colour error <= 10 %; maps change >= 5 % | PASS | PASS |
-| 10 | Ghosting behind moving objects clears (P6) | <= 8 frames and twice as fast as without motion vectors | PASS: 3 against 7 | PASS: 1 against 3 |
+| 10 | Ghosting behind moving objects clears (P6) | <= 8 frames and twice as fast as without motion vectors | PASS: 1 against 7 | PASS: 1 against 3 |
 | 11 | CPU and GPU primary rays agree, meshes included | 100 % | PASS | PASS |
 | 12 | Rays cut short by the walk budget, every pose | <= 0.1 % | PASS: 0 % | PASS: 0.05 % |
 | 13 | Kit import reports | nothing dropped (full: the large rock is split) | PASS | PASS |
@@ -102,22 +102,22 @@ The failures are recorded in `realism_demo::KNOWN_ISSUES`, one entry per failed 
 
 | # | Measurement | Profile | Limit | Measured | Known up to | Why |
 |---:|---|---|---:|---:|---:|---|
-| 3 | `p2_p95` | reduced | 0.10 | 0.233 | 0.29 | known issue: 95th percentile of a still P2 image's per-pixel variation over time (the median is within its 3 % limit) |
-| 3 | `p2_p95` | full | 0.10 | 0.157 | 0.20 | known issue: as above |
-| 4 | `p2_mare` | reduced | 0.10 | 0.466 | 0.58 | known issue: mean relative error of P2 against the CPU path-traced reference |
-| 4 | `p2_mare` | full | 0.10 | 0.325 | 0.41 | known issue: as above, against the 1,024 spp reference |
-| 4 | `p2_window` | reduced | 0.15 | 0.163 | 0.20 | known issue: error of P2's window region against the reference; within the limit at full settings |
-| 4 | `p9_contact` | reduced | 0.15 | 0.289 | 0.36 | known issue: distance of the under-box to open-floor brightness ratio from the reference's |
-| 4 | `p9_contact` | full | 0.15 | 0.164 | 0.21 | known issue: as above |
+| 3 | `p2_p95` | reduced | 0.10 | 0.234 | 0.29 | known issue: 95th percentile of a still P2 image's per-pixel variation over time (the median is within its 3 % limit) |
+| 3 | `p2_p95` | full | 0.10 | 0.156 | 0.20 | known issue: as above |
+| 4 | `p2_mare` | reduced | 0.10 | 0.468 | 0.59 | known issue: mean relative error of P2 against the CPU path-traced reference |
+| 4 | `p2_mare` | full | 0.10 | 0.326 | 0.41 | known issue: as above, against the 1,024 spp reference |
+| 4 | `p2_window` | reduced | 0.15 | 0.157 | 0.20 | known issue: error of P2's window region against the reference; within the limit at full settings |
+| 4 | `p9_contact` | reduced | 0.15 | 0.291 | 0.36 | known issue: distance of the under-box to open-floor brightness ratio from the reference's |
+| 4 | `p9_contact` | full | 0.15 | 0.163 | 0.20 | known issue: as above |
 | 5 | `all` | reduced | 0.15 | 0.322 | 0.40 | known issue: auto-exposure leaves P1 and P2 this far apart in mean display brightness; the interior comes out brighter |
-| 5 | `all` | full | 0.15 | 0.219 | 0.27 | known issue: as above |
-| 7 | `all` | full | 0.20 | 0.288 | 0.36 | known issue: largest ground autocorrelation over lags of 1 to 16 cells (at 5.5 cells) with the full kit |
-| 8 | `p3_hf` | full | 0.85 | 0.695 | 0.56 | known issue: share of the reference's high-frequency energy the GPU image keeps on the grazing brick wall with the full kit (smaller is worse) |
+| 5 | `all` | full | 0.15 | 0.221 | 0.28 | known issue: as above |
+| 7 | `all` | full | 0.20 | 0.310 | 0.39 | known issue: largest ground autocorrelation over lags of 1 to 16 cells (at 5.5 cells) with the full kit |
+| 8 | `p3_hf` | full | 0.85 | 0.737 | 0.59 | known issue: share of the reference's high-frequency energy the GPU image keeps on the grazing brick wall with the full kit (smaller is worse) |
 
 - A known failure still has status `FAIL`; the report marks it `FAIL (known)`, lists every failed measurement with this run's value, the recorded one and the reason under "Failed measurements" (`DemoRunReport::failed_parts` in `report.json`), and ends with `N of 16 checks failed (K known, U unexpected)`. A failed measurement that is not in the list for the profile that ran, or that measures past its `known_up_to`, is unexpected (`DemoRunReport::unexpected_failures`): a regression, or a GPU that behaves differently. `--strict` then exits with an error; without it the exit code is 0 whatever the checks say.
 - `tests/r56b_demo_gpu.rs` runs the reduced demo with `--set all` and a 32 spp reference. On any GPU it requires checks 2, 11, 13, 14 and 15 to pass and every failure to be accounted for; it fails on unexpected failures only with `MANIFOLD_REALISM_STRICT=1`, because the list holds for the GPU it was measured on (and prints them as a warning otherwise).
 - When a renderer change makes a listed measurement pass, or moves one over its limit or past its `known_up_to`, run both profiles (`--reduced --strict`, and `--skip-bench --strict`) and the GPU test, then update `KNOWN_ISSUES`, `KNOWN_ISSUES_MEASURED_ON` and both tables together. Check 6 is close to its limit (4.6 % against 5 % reduced).
-- The sky-overshoot part of check 8 used to fail with `--reduced` (7.95 %): it was measured at 320x180 after 16 frames, before the upscaler's history had settled. It is now measured at 640x360 after at least 48 frames in both profiles (1.7 % reduced, 2.6 % full).
+- The sky-overshoot part of check 8 used to fail with `--reduced` (7.95 %): it was measured at 320x180 after 16 frames, before the upscaler's history had settled. It is now measured at 640x360 after at least 48 frames in both profiles (2.1 % reduced, 2.6 % full).
 - Shader compile time is reported by check 1 and not gated. It is CPU work (shader translation and pipeline creation) and depends on what else the machine is doing: physical shading compiled in 1.4 to 1.9 s (stylised 0.4 to 0.5 s) in these runs, in 38 s in one run made while other builds used every core, and 8.3 s has been reported on the same GPU model.
 
 ## 4. Audio Center
