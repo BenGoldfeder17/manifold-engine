@@ -425,7 +425,9 @@ pub struct TimelineFile {
     /// Output sample rate (default 22050).
     #[serde(default = "default_timeline_rate")]
     pub sample_rate: u32,
-    /// Keep the synthesized luminaire hum in the mix (default false: music and cues only).
+    /// Add the synthesized luminaire hum (60 / 120 / 240 Hz on the ambience bus) to the render,
+    /// at the center's `ambient_hum_gain` or 0.04 when that is 0 (default false: music and cues
+    /// only).
     #[serde(default)]
     pub hum: bool,
     /// Ambience bed played from the start.

@@ -2872,7 +2872,10 @@ impl<G: ManifoldGame> ApplicationHandler for WindowRunner<G> {
                     ensure_local_players(&mut self.game, self.opts.local_players);
                 }
 
-                let hum = if self.game.session().world.meta.sky.enabled { 0.012 } else { 0.045 };
+                // The luminaire hum is the session's choice (`session.audio.ambient_hum`, off by
+                // default), applied on every frame, stepped or not.
+                let hum = self.game.session().ambient_hum_gain();
+                self.audio.set_ambient_hum(hum);
                 if let Some(step_out) = &step_out {
                     self.audio.submit_frame(&step_out.sound_cues, hum, step_out.threat_level);
                 }

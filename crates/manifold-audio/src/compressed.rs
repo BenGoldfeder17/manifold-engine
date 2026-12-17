@@ -29,8 +29,9 @@ pub(crate) const BLOCK_FRAMES: usize = 4096;
 /// example by many voices of one clip at different positions).
 const MIN_BLOCKS: usize = 4;
 const MAX_BLOCKS: usize = 64;
-/// A block read within this many sample reads of the clip is still in use: the cache grows
-/// rather than drop it.
+/// A block read within this many sample reads of the clip (one per voice, deck track or
+/// emitter per output frame, however many frames the resampler takes) is still in use: the
+/// cache grows rather than drop it.
 const BUSY_READS: u64 = 512;
 
 /// An Ogg Vorbis sound kept compressed in memory: the stream's audio packets, decoded a block at
@@ -141,33 +142,18 @@ impl VorbisClip {
         AudioClip { samples_left: left, samples_right: right, sample_rate: self.sample_rate() }
     }
 
-    /// [`AudioClip::sample_stereo_at`] for this clip (the same arithmetic, so the same output).
-    pub(crate) fn sample_stereo_at(&self, time_secs: f64, looping: bool) -> [f32; 2] {
-        let n = self.len_frames();
+    /// [`AudioClip::sample_stereo_stepped`] for this clip: the same resampling read, through the
+    /// block cache, so the same output as the decoded clip gives.
+    pub(crate) fn sample_stereo_stepped(&self, time_secs: f64, looping: bool, step: f64) -> [f32; 2] {
+        let d = &*self.data;
+        let n = d.plan.frames;
         if n == 0 {
             return [0.0, 0.0];
         }
-        let pos = time_secs.max(0.0) * self.sample_rate() as f64;
-        let idx_f = if looping { pos.rem_euclid(n as f64) } else { pos.min((n - 1) as f64) };
-        let i0 = (idx_f as usize).min(n - 1);
-        let i1 = if looping { (i0 + 1) % n } else { (i0 + 1).min(n - 1) };
-        let frac = idx_f.fract() as f32;
-        let (a, b) = self.frame_pair(i0, i1);
-        let l = a[0] + (b[0] - a[0]) * frac;
-        if self.is_mono() {
-            return [l, l];
-        }
-        let r = a[1] + (b[1] - a[1]) * frac;
-        [l, r]
-    }
-
-    /// Frames `i0` and `i1` (left, right), through the block cache.
-    fn frame_pair(&self, i0: usize, i1: usize) -> ([f32; 2], [f32; 2]) {
-        let d = &*self.data;
         let mut cache = d.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let a = cache.frame(d, i0);
-        let b = if i1 == i0 { a } else { cache.frame(d, i1) };
-        (a, b)
+        // One sample read, however many frames the resampler takes for it.
+        cache.reads += 1;
+        crate::resample::read_stepped(n, d.plan.sample_rate, time_secs, looping, step, |i| cache.frame_at(d, i))
     }
 }
 
@@ -287,9 +273,16 @@ struct BlockCache {
 }
 
 impl BlockCache {
-    /// Frame `i` of the clip (left, right; right = left for mono).
+    /// Frame `i` of the clip (left, right; right = left for mono), as one sample read.
+    #[cfg(test)]
     fn frame(&mut self, data: &VorbisData, i: usize) -> [f32; 2] {
         self.reads += 1;
+        self.frame_at(data, i)
+    }
+
+    /// Frame `i` of the clip (left, right; right = left for mono) for the sample read under way
+    /// (`reads` already counts it).
+    fn frame_at(&mut self, data: &VorbisData, i: usize) -> [f32; 2] {
         let k = self.slot(data, i / BLOCK_FRAMES);
         let block = &mut self.blocks[k];
         block.used = self.reads;
@@ -402,11 +395,13 @@ impl StoredClip {
         }
     }
 
+    /// Stereo sample at `time_secs` for a reader advancing `step` clip frames per output frame
+    /// ([`AudioClip::sample_stereo_stepped`]); a compressed clip reads its decoded blocks.
     #[inline]
-    pub(crate) fn sample_stereo_at(&self, time_secs: f64, looping: bool) -> [f32; 2] {
+    pub(crate) fn sample_stereo_stepped(&self, time_secs: f64, looping: bool, step: f64) -> [f32; 2] {
         match self {
-            StoredClip::Pcm(c) => c.sample_stereo_at(time_secs, looping),
-            StoredClip::Vorbis { clip, .. } => clip.sample_stereo_at(time_secs, looping),
+            StoredClip::Pcm(c) => c.sample_stereo_stepped(time_secs, looping, step),
+            StoredClip::Vorbis { clip, .. } => clip.sample_stereo_stepped(time_secs, looping, step),
         }
     }
 
@@ -546,5 +541,35 @@ mod tests {
             one.frame(&v.data, i);
         }
         assert!(one.blocks.len() <= MIN_BLOCKS, "{}", one.blocks.len());
+    }
+
+    #[test]
+    fn every_resampling_read_matches_the_decoded_clip() {
+        // The resampler reads up to 32 frames around a position (Hermite at a step of 1 or less,
+        // a crossfade just above 1, the windowed sinc above that). Through the block cache it
+        // gives the decoded clip's result bit for bit, also across block boundaries, at the
+        // ends of a one-shot and across the seam of a loop.
+        for name in ["bursts_mono.ogg", "tone_stereo.ogg"] {
+            let bytes = fixture(name);
+            let pcm = crate::decode_ogg(&bytes).unwrap();
+            let v = VorbisClip::from_ogg(&bytes).unwrap();
+            let n = v.len_frames();
+            let rate = v.sample_rate() as f64;
+            let mut at = vec![0.0, 0.3, 1.5, n as f64 - 1.0, n as f64 - 0.4, n as f64 + 2.7];
+            for b in 1..n.div_ceil(BLOCK_FRAMES) {
+                let edge = (b * BLOCK_FRAMES) as f64;
+                at.extend([edge - 9.25, edge - 1.0, edge - 0.5, edge, edge + 0.75, edge + 13.0]);
+            }
+            for &frame in &at {
+                for step in [0.5, 1.0, 1.02, 1.3, 2.0, 4.0, 7.5] {
+                    for looping in [false, true] {
+                        let t = frame / rate;
+                        let want = pcm.sample_stereo_stepped(t, looping, step).map(f32::to_bits);
+                        let got = v.sample_stereo_stepped(t, looping, step).map(f32::to_bits);
+                        assert_eq!(got, want, "{name}: frame {frame}, step {step}, looping {looping}");
+                    }
+                }
+            }
+        }
     }
 }

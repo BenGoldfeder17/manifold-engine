@@ -23,13 +23,17 @@ mod compressed;
 mod director;
 mod emitters;
 mod export;
+mod limiter;
 mod ogg_stream;
 pub mod palette;
+mod resample;
 pub mod score;
 mod sound_options;
 pub mod tools;
 
-pub use authoring::{AudioValidation, PALETTE_TEMPLATE, RenderStats, SCORE_TEMPLATE, TimelineRender};
+pub use authoring::{
+    AudioValidation, PALETTE_TEMPLATE, RenderStats, SCORE_TEMPLATE, TIMELINE_HUM_GAIN, TimelineRender,
+};
 pub use center::{
     AudioAssetEntry, AudioBus, AudioCenterCatalog, MusicTrackSpec, builtin_audio_catalog_entries,
     builtin_music_track_specs, encode_stereo_music_wav_22khz,
@@ -38,6 +42,7 @@ pub use compressed::{COMPRESSED_MIN_SECS, VorbisClip};
 pub use director::{BindingCondition, BindingSignal, MAX_CURVE_POINTS, MAX_FADE_SECS, MAX_PENDING_STINGERS, MAX_STEMS};
 pub use emitters::{EmitterFrame, MAX_EMITTERS};
 pub use export::{AudioExportReport, ExportSounds, REGISTERED_SOUNDS_DIR, REGISTERED_SOUNDS_MANIFEST};
+pub use limiter::{LIMITER_KNEE, OutputLimiter};
 pub use ogg_stream::OggDecode;
 pub use palette::{ChooseMode, GAME_EVENT_SOUND_NAMES, PaletteFile, SOUND_CUE_NAMES, SoundDef};
 pub use score::{
@@ -144,27 +149,6 @@ impl AudioClip {
     /// Clip length in seconds at full precision (used to wrap looping play positions).
     pub fn duration_secs_f64(&self) -> f64 {
         self.len_frames() as f64 / self.sample_rate.max(1) as f64
-    }
-
-    /// Linearly interpolated stereo sample at `time_secs`. Time is `f64` so that positions far
-    /// into a long clip still resolve to the right sample.
-    #[inline]
-    pub(crate) fn sample_stereo_at(&self, time_secs: f64, looping: bool) -> [f32; 2] {
-        let n = self.len_frames();
-        if n == 0 {
-            return [0.0, 0.0];
-        }
-        let pos = time_secs.max(0.0) * self.sample_rate as f64;
-        let idx_f = if looping { pos.rem_euclid(n as f64) } else { pos.min((n - 1) as f64) };
-        let i0 = (idx_f as usize).min(n - 1);
-        let i1 = if looping { (i0 + 1) % n } else { (i0 + 1).min(n - 1) };
-        let frac = idx_f.fract() as f32;
-        let l = self.samples_left[i0] + (self.samples_left[i1] - self.samples_left[i0]) * frac;
-        if self.samples_right.is_empty() {
-            return [l, l];
-        }
-        let r = self.samples_right[i0] + (self.samples_right[i1] - self.samples_right[i0]) * frac;
-        [l, r]
     }
 }
 
@@ -330,7 +314,7 @@ impl CrossfadeDeck {
             // Equal-power crossfade curve
             let g = (t.fade * FRAC_PI_2).sin();
             if let Some(clip) = clips.get(&t.clip_id) {
-                let s = clip.sample_stereo_at(t.cursor_secs, true);
+                let s = clip.sample_stereo_stepped(t.cursor_secs, true, dt * clip.sample_rate() as f64);
                 out[0] += s[0] * t.base_gain * g;
                 out[1] += s[1] * t.base_gain * g;
                 let dur = clip.duration_secs_f64();
@@ -398,6 +382,9 @@ pub struct AudioCenterStatus {
     /// Diegetic emitters `(id, clip, current gain)`.
     #[serde(default)]
     pub emitters: Vec<(String, String, f32)>,
+    /// Output limiter in use ([`AudioCenter::set_limiter`]).
+    #[serde(default)]
+    pub limiter: OutputLimiter,
     /// Unknown names the game asked for at run time (deduplicated).
     #[serde(default)]
     pub warnings: Vec<String>,
@@ -407,7 +394,12 @@ pub struct AudioCenterStatus {
 #[derive(Clone, Debug)]
 pub struct AudioCenter {
     pub sample_rate: f32,
+    /// Gain of the synthesized luminaire hum (60 / 120 / 240 Hz sines on the ambience bus).
+    /// `0.0` (off) in a new center; the window app sets it every frame from the session's
+    /// `ambient_hum` switch ([`AudioEngine::set_ambient_hum`]).
     pub ambient_hum_gain: f32,
+    /// Last stage of the mix ([`AudioCenter::set_limiter`]).
+    limiter: OutputLimiter,
     bus_volumes: [f32; 5],
     bus_muted: [bool; 5],
     hum_phase: f32,
@@ -450,12 +442,16 @@ pub struct AudioCenter {
 pub type AudioMixer = AudioCenter;
 
 impl AudioCenter {
-    /// Create a fresh Audio Center initialized with the default 5-bus submix and 28-entry catalog metadata.
+    /// Create a fresh Audio Center initialized with the default 5-bus submix and the built-in
+    /// 65-entry catalog metadata (49 SFX / ambience entries and 16 music tracks; no decoded
+    /// audio yet). The synthesized luminaire hum is off (`ambient_hum_gain` is 0), so a center
+    /// that plays nothing renders silence.
     pub fn new(sample_rate: u32) -> Self {
         let catalog = AudioCenterCatalog::default();
         let mut center = Self {
             sample_rate: sample_rate.max(8_000) as f32,
-            ambient_hum_gain: 0.04,
+            ambient_hum_gain: 0.0,
+            limiter: OutputLimiter::default(),
             bus_volumes: [
                 catalog.master_volume,
                 catalog.music_volume,
@@ -1395,15 +1391,34 @@ impl AudioCenter {
             score_source: self.score_source().to_string(),
             palette_source: self.palette.as_ref().map(|p| p.source.clone()),
             emitters: self.emitter_status(),
+            limiter: self.limiter,
             warnings: self.warnings.clone(),
         }
     }
 
+    /// Choose the output limiter (default [`OutputLimiter::Tanh`]). It takes effect on the next
+    /// rendered frame and changes nothing else; the Audio Center outlives sessions, so a game
+    /// sets it once at start-up (`audio.with_center(|ac| ac.set_limiter(..))`).
+    pub fn set_limiter(&mut self, limiter: OutputLimiter) {
+        self.limiter = limiter;
+    }
+
+    /// The output limiter in use.
+    pub fn limiter(&self) -> OutputLimiter {
+        self.limiter
+    }
+
     /// Render interleaved stereo `f32` audio frames (`[L0, R0, L1, R1, ...]`) mixing all 5 buses.
+    ///
+    /// The buses are summed and each channel then goes through the output limiter
+    /// ([`OutputLimiter`], `tanh` by default), so every sample is inside `-1..=1` and a loud mix
+    /// is compressed rather than clipped: with the default limiter a summed level of 0.5 comes
+    /// out at 0.46 and 0.707 at 0.61.
     pub fn render_stereo(&mut self, out: &mut [f32]) {
         let dt = 1.0 / self.sample_rate;
         let dt64 = 1.0 / self.sample_rate as f64;
         let slew = dt / director::STEM_SLEW_SECS;
+        let limiter = self.limiter;
         for frame in out.as_chunks_mut::<2>().0 {
             // Score: due transitions / stingers on this exact frame, parameter smoothing, mix routes.
             self.director_tick();
@@ -1447,7 +1462,7 @@ impl AudioCenter {
             // 3. Spatial SFX & 2D UI submixes
             let noise = self.next_white_noise();
             for v in &mut self.voices {
-                let s = synth_voice_sample(v, &self.clips, noise);
+                let s = synth_voice_sample(v, &self.clips, noise, dt64);
                 let bus_g = match v.bus {
                     AudioBus::Ui => ui_bus,
                     AudioBus::Ambience => amb_bus,
@@ -1476,9 +1491,9 @@ impl AudioCenter {
                 [left, right] = self.director.master_lp.process([left, right], cut, self.sample_rate);
             }
 
-            // Soft limiter
-            frame[0] = left.tanh();
-            frame[1] = right.tanh();
+            // Output limiter (`tanh` unless the game chose another)
+            frame[0] = limiter.apply(left);
+            frame[1] = limiter.apply(right);
             self.clock += 1;
         }
     }
@@ -1521,9 +1536,14 @@ impl AudioCenter {
 
     /// Render an isolated preview of one catalog asset (`audio preview <slug>`) as a 16-bit
     /// stereo `.wav`: music and ambience assets play on their deck, everything else as a single
-    /// centred voice. The synthesized luminaire hum is switched off so the file holds only the
-    /// asset itself.
-    pub fn render_preview_wav(&mut self, slug: &str, duration_secs: f32) -> Result<Vec<u8>, String> {
+    /// centred voice, through this center's bus volumes, score and limiter.
+    ///
+    /// The preview is rendered on a private copy, so this center is not changed: its clock,
+    /// music, ambience, voices, emitters and `ambient_hum_gain` are as before the call. The copy
+    /// starts from silence (whatever plays here, and the luminaire hum, is left out), so the file
+    /// holds only the asset. Copying the center allocates: call it from tools and game code, not
+    /// from an audio callback.
+    pub fn preview_wav(&self, slug: &str, duration_secs: f32) -> Result<Vec<u8>, String> {
         let entry = self.entry(slug).cloned().ok_or_else(|| format!("unknown audio asset '{slug}' in Audio Center"))?;
         if !self.clips.contains_key(&entry.clip_id) {
             return Err(format!(
@@ -1531,22 +1551,33 @@ impl AudioCenter {
                 entry.path
             ));
         }
-        self.ambient_hum_gain = 0.0;
+        let mut scratch = self.clone();
+        scratch.ambient_hum_gain = 0.0;
+        scratch.stop_music(0.0);
+        scratch.stop_ambience(0.0);
+        scratch.voices.clear();
+        scratch.emitters.clear();
         match entry.bus {
             AudioBus::Music => {
-                self.play_music(slug, 0.0);
+                scratch.play_music(slug, 0.0);
             }
             AudioBus::Ambience => {
-                self.set_ambience(slug, 0.0);
+                scratch.set_ambience(slug, 0.0);
             }
             AudioBus::Ui => {
-                self.play_ui(slug, 1.0);
+                scratch.play_ui(slug, 1.0);
             }
             _ => {
-                self.play_sfx(slug, 0.0, 0.0, 1.0);
+                scratch.play_sfx(slug, 0.0, 0.0, 1.0);
             }
         }
-        Ok(self.render_offline_wav(duration_secs))
+        Ok(scratch.render_offline_wav(duration_secs))
+    }
+
+    /// [`AudioCenter::preview_wav`] under its older name. It used to start the asset on this
+    /// center and switch the luminaire hum off for good; it now leaves the center unchanged.
+    pub fn render_preview_wav(&mut self, slug: &str, duration_secs: f32) -> Result<Vec<u8>, String> {
+        self.preview_wav(slug, duration_secs)
     }
 
     fn next_white_noise(&mut self) -> f32 {
@@ -1663,7 +1694,8 @@ pub fn encode_wav_pcm16(interleaved: &[f32], sample_rate: u32, channels: u16) ->
     wav
 }
 
-fn synth_voice_sample(v: &ActiveVoice, clips: &HashMap<u16, Arc<StoredClip>>, noise: f32) -> [f32; 2] {
+/// One output frame of voice `v`; `dt` is the output frame time in seconds (`1 / sample rate`).
+fn synth_voice_sample(v: &ActiveVoice, clips: &HashMap<u16, Arc<StoredClip>>, noise: f32, dt: f64) -> [f32; 2] {
     let t64 = v.age * v.pitch as f64;
     let t = t64 as f32;
     match v.kind {
@@ -1671,7 +1703,7 @@ fn synth_voice_sample(v: &ActiveVoice, clips: &HashMap<u16, Arc<StoredClip>>, no
             if let Some(clip) = clips.get(&id)
                 && !clip.is_empty()
             {
-                return clip.sample_stereo_at(t64, false);
+                return clip.sample_stereo_stepped(t64, false, dt * v.pitch as f64 * clip.sample_rate() as f64);
             }
             let env = (-t * 7.0).exp();
             let s = (t * 660.0 * std::f32::consts::TAU).sin() * env * 0.4;
@@ -1868,10 +1900,21 @@ impl AudioEngine {
         });
     }
 
+    /// Set the gain of the synthesized luminaire hum (60 / 120 / 240 Hz on the ambience bus):
+    /// `0.0` is off, and a value that is not finite counts as off; the gain is limited to
+    /// `0..=0.2`. The window app calls this every frame with the session's
+    /// `GameSession::ambient_hum_gain`, so a game picks the hum with `session.audio.ambient_hum`.
+    pub fn set_ambient_hum(&self, gain: f32) {
+        let gain = if gain.is_finite() { gain.clamp(0.0, 0.2) } else { 0.0 };
+        self.with_center(|ac| ac.ambient_hum_gain = gain);
+    }
+
     pub fn submit_cues(&self, cues: &[SoundCue], ambient_hum: f32) {
         self.submit_frame(cues, ambient_hum, 0.0);
     }
 
+    /// Trigger the frame's `cues`, feed the `threat` parameter, and set the luminaire hum gain to
+    /// `ambient_hum` as given (`0.0` for none).
     pub fn submit_frame(&self, cues: &[SoundCue], ambient_hum: f32, threat_level: f32) {
         if let Ok(mut ac) = self.center.lock() {
             ac.ambient_hum_gain = ambient_hum;

@@ -29,7 +29,9 @@ pub use npc::{
     ActiveNpcDialogue, NpcEntity, NpcStepContext, NpcStepOutcome, QuestEntry, QuestStatus, ShotSpec,
     aim_projectile_at_player,
 };
-pub use session_audio::{AudioCommand, AudioEmitterDef, SessionAudio, SoundRegistration};
+pub use session_audio::{
+    AMBIENT_HUM_INDOOR, AMBIENT_HUM_SKY, AmbientHum, AudioCommand, AudioEmitterDef, SessionAudio, SoundRegistration,
+};
 pub use third_person::{OWN_BODY_HIDE_DIST, PlayerView, THIRD_PERSON_AIM_RANGE, ThirdPersonRig, ViewMode};
 pub use weapon::{
     CarriedWeapon, FireMode, MuzzleFlash, WeaponBlast, WeaponDef, WeaponProjectile, WeaponRecoil, WeaponSounds,
@@ -2307,7 +2309,8 @@ impl GameSession {
     /// of anything queued after the swap, as a `LevelManager` level change does: the Audio Center
     /// outlives sessions, and a positional sound was resolved to pan and distance when it was
     /// queued. Runtime emitters are not carried (the next sync fades them out), and `audio_param`
-    /// answers for the new session only. Call it from
+    /// answers for the new session only; the luminaire hum switch (`audio.ambient_hum`) is
+    /// carried. Call it from
     /// `ManifoldGame::before_step` or `on_tick`: the app then
     /// notices the new generation at the end of the frame, gives each player whose new view is
     /// still the default its previous [`PlayerView`] back, calls `on_level_loaded` (which may set
@@ -2326,6 +2329,7 @@ impl GameSession {
         let generation = self.world_generation;
         let outbox = self.take_audio_outbox();
         let mut fresh = GameSession::new(world, assets, post_profile);
+        fresh.audio.ambient_hum = self.audio.ambient_hum;
         for i in 1..=guests {
             let spawn = fresh.default_guest_spawn(i);
             if fresh.add_guest(spawn).is_err() {
