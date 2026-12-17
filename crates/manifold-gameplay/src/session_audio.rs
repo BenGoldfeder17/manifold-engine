@@ -186,9 +186,11 @@ pub struct SessionAudio {
     /// Requests waiting for the next `sync_audio`.
     pub commands: Vec<AudioCommand>,
     /// The synthesized luminaire hum under the mix: off unless the game asks for it. The window
-    /// app reads it every frame ([`GameSession::ambient_hum_gain`]). It is kept by checkpoints
-    /// and by `GameSession::replace_world`; a level loaded by a `LevelManager` starts a new
-    /// session with it off again, so a managed game sets it in `on_level_loaded`.
+    /// app reads it every frame ([`GameSession::ambient_hum_gain`]). `GameSession::replace_world`
+    /// keeps it, and a checkpoint restore puts back the value the checkpoint was taken with; a
+    /// level loaded by a `LevelManager` starts a new session with it off again (its entry
+    /// checkpoint too), so a managed game sets it in `on_level_loaded`, which also runs after
+    /// every respawn and restore.
     pub ambient_hum: AmbientHum,
     /// Values of parameters as last set from this session (built-ins included).
     params: BTreeMap<String, f32>,
