@@ -3935,11 +3935,16 @@ impl GameSession {
             let cam = self.acting_aim_camera();
             let fwd3 = cam.basis().0;
             // Launch a bouncy portal-crossing physics impulse orb OR kick nearest physics prop!
-            if let Some(hit) = self.physics.cast_ray(&self.world, cam.cell, cam.pos, fwd3, 2.2, Some("player"))
+            let index = self.physics.body_index();
+            if let Some((hit, to_hit)) =
+                self.physics.cast_ray_with_body_chart(&index, &self.world, cam.cell, cam.pos, fwd3, 2.2, Some("player"))
                 && let Some(bid) = hit.body_id
                 && self.physics.body(bid).is_some_and(|b| b.inv_mass() > 0.0)
             {
-                self.physics.apply_impulse(bid, [fwd3[0] * 48.0, fwd3[1] * 48.0, (fwd3[2] + 0.35) * 42.0]);
+                // The kick follows the aim into the prop's own chart: the ray turns through
+                // portals, and a prop can be struck from across a link it reaches over.
+                let kick = to_hit.inverse().dir3(hit.dir);
+                self.physics.apply_impulse(bid, [kick[0] * 48.0, kick[1] * 48.0, (kick[2] + 0.35) * 42.0]);
                 self.builtin_message("prop_launched", &[], 1.5);
             } else {
                 let mut orb = RigidBody::dynamic_prop(

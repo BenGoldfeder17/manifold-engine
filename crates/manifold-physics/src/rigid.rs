@@ -548,6 +548,9 @@ pub struct PhysicsRayHit {
     pub actor_id: Option<String>,
     pub mirrored: bool,
     /// Unit ray direction at the hit, in `cell`'s chart (the ray turns as it crosses portals).
+    /// A struck body can be centred in another cell, across a turned or mirrored link, so this
+    /// is not always in the body's own chart: to push the body along the ray, cast with
+    /// [`PhysicsWorld::cast_ray_with_body_chart`], which gives the map between the two.
     pub dir: [f32; 3],
 }
 
@@ -1225,7 +1228,7 @@ impl PhysicsWorld {
     /// struck body's own chart into the chart of the hit's cell (identity for a body of that
     /// cell and for a world hit).
     #[allow(clippy::too_many_arguments, reason = "cast_ray's positional arguments plus the index")]
-    fn cast_ray_walk(
+    pub(crate) fn cast_ray_walk(
         &self,
         index: Option<&crate::query::BodyIndex>,
         world: &World,

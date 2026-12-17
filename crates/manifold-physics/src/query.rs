@@ -546,4 +546,25 @@ impl PhysicsWorld {
     ) -> Option<PhysicsRayHit> {
         self.cast_ray_indexed(Some(index), world, start_cell, origin, dir, max_dist, ignore_actor)
     }
+
+    /// [`PhysicsWorld::cast_ray_with`] that also gives `to_hit`, the map from the struck body's
+    /// own chart into the chart of `hit.cell` ([`Xf::IDENTITY`] for a world hit and for a body
+    /// centred in `hit.cell`). A body can be struck in a cell next to its own, over an edge or
+    /// across a turned or mirrored link, and its pose and velocity are in its own chart, so push
+    /// it along the ray with `to_hit.inverse().dir3(hit.dir)`
+    /// ([`PhysicsWorld::apply_impulse`]), as projectiles do; `hit.dir` alone is in the hit cell's
+    /// chart.
+    #[allow(clippy::too_many_arguments, reason = "cast_ray's positional arguments plus the index")]
+    pub fn cast_ray_with_body_chart(
+        &self,
+        index: &BodyIndex,
+        world: &World,
+        start_cell: CellId,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        ignore_actor: Option<&str>,
+    ) -> Option<(PhysicsRayHit, Xf)> {
+        self.cast_ray_walk(Some(index), world, start_cell, origin, dir, max_dist, ignore_actor)
+    }
 }
