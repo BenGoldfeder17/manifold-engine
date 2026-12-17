@@ -28,6 +28,7 @@ mod frame_cache;
 pub mod gltf_export;
 pub mod gltf_import;
 pub mod gltf_mesh;
+pub mod inst_tint;
 pub mod materials;
 pub mod materials_ext;
 pub mod math;
@@ -99,6 +100,7 @@ pub use gltf_mesh::{
     load_gltf_path_with_report, split_mesh_asset,
 };
 pub use gltf_mesh::{MAX_SKIN_INFLUENCES, MeshSkin, PartSkin, PartSurface, Skin};
+pub use inst_tint::{pack_inst_tint, unpack_inst_tint};
 pub use materials::{
     MaterialAssetDef, PbrTextureMaps, bake_material_swatch_rgba, bake_pbr_texture_maps, builtin_material_defs,
     cell_proc_metallic_wgsl, materials_wgsl,

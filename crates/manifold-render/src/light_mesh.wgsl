@@ -235,8 +235,8 @@ fn shade_mesh_pbr(
       + log2(max(u.res_info.y, 1.0) / max(u.res_info.w, 1.0));
   }
 
-  // 2. Base colour (sRGB-encoded; decoded once in resolve).
-  var col = unpack_rgba8_wgsl(tri.rgba).rgb;
+  // 2. Base colour (sRGB-encoded; decoded once in resolve), times the instance tint.
+  var col = unpack_rgba8_wgsl(tri.rgba).rgb * mesh_inst_tint(inst);
   let has_base = mesh_word_present(tri.tex_layer);
   if (has_base) {
     if (PHYSICAL) {
@@ -417,7 +417,7 @@ fn shade_mesh_primary(h: PrimaryHit) -> PrimarySurface {
     return shade_mesh_pbr(h, inst, tri, bary, id, m);
   }
   // Base colour and texture are both sRGB-encoded albedo (decoded once, in the resolve pass).
-  var col = unpack_rgba8_wgsl(tri.rgba).rgb;
+  var col = unpack_rgba8_wgsl(tri.rgba).rgb * mesh_inst_tint(inst);
   if (mesh_word_present(tri.tex_layer)) {
     let d_hit = dir_in_hit_chart(h.primary_dir, h.rot_code, h.view_flip);
     let cos_view = abs(dot(h.geom_n, normalize(d_hit)));

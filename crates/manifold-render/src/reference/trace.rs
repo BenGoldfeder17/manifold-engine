@@ -318,7 +318,7 @@ fn trace_meshes_in_cell(
 
     for &inst_idx in run {
         let inst = &meshes.instances[inst_idx as usize];
-        if !keep(inst) {
+        if !keep(inst) || !manifold_assets::inst_tint::inst_is_solid(inst) {
             continue;
         }
         if !ray_aabb_intersects(ray_o, ray_d, inst.cell_aabb_min, inst.cell_aabb_max, best_t) {

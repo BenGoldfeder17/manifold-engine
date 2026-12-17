@@ -254,6 +254,11 @@ fn fs_gbuffer(@builtin(position) frag: vec4<f32>) -> GbufferOut {
   var vm_phase = (u.mode_flags.w & VIEW_FLAG_VIEWMODEL) != 0u && inst_count > 0u;
   var hit_vm = false;
 
+  // Stochastic cut-out threshold for instances with opacity below 1 (`inst_passes_filter`):
+  // interleaved gradient noise in 0..1, shifted every frame so the upscaler averages it.
+  let opacity_px = floor(frag.xy) + 5.588238 * f32(u.mode_flags.z & 63u);
+  walk_opacity_threshold = fract(52.9829189 * fract(dot(opacity_px, vec2<f32>(0.06711056, 0.00583715))));
+
   var walk_cost_iters = 0u;
   var walk_cost_mesh = 0u;
   for (var iter: i32 = 0; iter < select(384, GBUFFER_PHYS_LOOP_BOUND, PHYSICAL); iter = iter + 1) {

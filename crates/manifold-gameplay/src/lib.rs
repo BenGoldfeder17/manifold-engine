@@ -586,6 +586,12 @@ pub struct Actor {
     /// Pitch and roll of the mesh after `pose.yaw` (from `ActorSpawnDef::pitch` / `roll`).
     /// Visual only: the physics body does not tilt.
     pub tilt: MeshTilt,
+    /// Colour multiplied into the mesh's base colour (default `[1.0; 3]`; see
+    /// `MeshPlacement::tint`): a damage flash, team colours, variety between copies of one mesh.
+    pub tint: [f32; 3],
+    /// Opacity of the mesh in `0.0..=1.0` (default `1.0`; see `MeshPlacement::opacity`). Visual
+    /// only: the collider stays.
+    pub opacity: f32,
     /// `Some` makes this actor a first-person view model (a held weapon, arms): the engine
     /// places it in front of the player's camera every frame in
     /// [`GameSession::build_visual_entities`], so `pose` and `z_offset` are ignored; it is drawn
@@ -707,6 +713,15 @@ pub struct ExtraMesh {
     /// in [`GameSession::setup_warnings`]).
     pub anim_clip: Option<String>,
     pub highlighted: bool,
+    /// Colour multiplied into the mesh's base colour (default `[1.0; 3]`, no change): each
+    /// component is `0.0..=2.0` and multiplies the sRGB-encoded base colour, clamped to a valid
+    /// albedo (see `MeshPlacement::tint`). `[1.0, 0.35, 0.35]` reddens, `[0.4; 3]` darkens.
+    pub tint: [f32; 3],
+    /// Opacity in `0.0..=1.0` (default `1.0`). Below 1 the camera sees a stochastic cut-out the
+    /// temporal upscaler resolves to translucency; shadows, reflections and GI treat the mesh
+    /// as solid from `0.5` up and as absent below (see `MeshPlacement::opacity`). `0.0` draws
+    /// nothing.
+    pub opacity: f32,
     /// Split-screen views that draw it (default every view).
     pub view_visibility: ViewVisibility,
     /// Persistent entity key for per-object motion vectors (`0` = untracked/static, default).
@@ -727,6 +742,8 @@ impl Default for ExtraMesh {
             anim_time: 0.0,
             anim_clip: None,
             highlighted: false,
+            tint: [1.0; 3],
+            opacity: 1.0,
             view_visibility: ViewVisibility::All,
             motion_key: 0,
         }
@@ -901,6 +918,8 @@ impl Actor {
             blocked_doors: 0,
             anim_clip: None,
             tilt: MeshTilt::new(def.pitch, def.roll),
+            tint: [1.0; 3],
+            opacity: 1.0,
             view_model: None,
             view_visibility: ViewVisibility::All,
         }
@@ -4520,6 +4539,8 @@ impl GameSession {
                     anim_time: npc.anim_time,
                     highlighted: npc.highlight_timer > 0.0,
                     tilt: npc.tilt,
+                    tint: npc.tint,
+                    opacity: npc.opacity,
                     ..Default::default()
                 });
             }
@@ -4650,6 +4671,8 @@ impl GameSession {
                         anim_time: a.anim_time,
                         tilt,
                         view_model: true,
+                        tint: a.tint,
+                        opacity: a.opacity,
                         ..Default::default()
                     });
                 }
@@ -4667,6 +4690,8 @@ impl GameSession {
                     anim_time: a.anim_time,
                     highlighted: a.highlight_timer > 0.0,
                     tilt: a.tilt,
+                    tint: a.tint,
+                    opacity: a.opacity,
                     ..Default::default()
                 });
             } else if a.archetype == ActorArchetype::StalkerAi && (a.pose.cell as usize) < self.world.len() {
@@ -4810,6 +4835,8 @@ impl GameSession {
                 tilt: e.tilt,
                 anim_time: e.anim_time,
                 highlighted: e.highlighted,
+                tint: e.tint,
+                opacity: e.opacity,
                 motion_key: e.motion_key,
                 ..Default::default()
             });

@@ -766,6 +766,20 @@ pub struct MeshPlacement<'a> {
     /// Non-zero keys track the instance's previous local-to-cell transform per cell across frames
     /// so primary hits carry exact object-space motion vectors. Ignored for view models.
     pub motion_key: u64,
+    /// Colour multiplied into the mesh's base colour (default `[1.0; 3]`, no change). Each
+    /// component is `0.0..=2.0` and multiplies the sRGB-encoded base colour, as a glTF base
+    /// colour factor does here; the result is clamped to a valid albedo, so values above 1
+    /// brighten dark colours but cannot exceed white. Emission is not tinted. A non-finite or
+    /// negative component counts as 1. Per placement, so many placements of one mesh still
+    /// share its geometry.
+    pub tint: [f32; 3],
+    /// Opacity in `0.0..=1.0` (default `1.0`). Below 1 the camera sees the mesh as a stochastic
+    /// cut-out: each pixel either hits it or passes through, with a pattern that changes every
+    /// frame, which the temporal upscaler resolves to translucency (without it the mesh looks
+    /// dithered). Shadow, reflection, GI and probe rays, and the CPU tracers, do not dither:
+    /// they treat the mesh as solid at `0.5` and above and pass through it below. `0.0` places
+    /// nothing. A non-finite value counts as 1.
+    pub opacity: f32,
 }
 
 impl Default for MeshPlacement<'_> {
@@ -783,6 +797,8 @@ impl Default for MeshPlacement<'_> {
             ray_mask: crate::bvh::RayMask::ALL,
             view_model: false,
             motion_key: 0,
+            tint: [1.0; 3],
+            opacity: 1.0,
         }
     }
 }
@@ -2493,7 +2509,8 @@ impl AssetRegistry {
     /// `None` when no placement needs a proxy (no allocation). Otherwise the placements with every
     /// proxied, shadow-casting, non-view-model placement given `casts_shadow: false`, followed by
     /// one proxy placement per such placement in the same order (same pose, z_offset, absolute_z,
-    /// scale, tilt, anim_time; mesh = proxy; ray_mask = SHADOW_ONLY; highlighted false), and the
+    /// scale, tilt, anim_time, opacity; mesh = proxy; ray_mask = SHADOW_ONLY; highlighted false; no
+    /// tint), and the
     /// clips list extended with each original's clip for its proxy.
     fn with_shadow_proxies<'p>(
         &'p self,
@@ -2541,6 +2558,8 @@ impl AssetRegistry {
                     ray_mask: crate::bvh::RayMask::SHADOW_ONLY,
                     view_model: false,
                     motion_key: 0,
+                    tint: [1.0; 3],
+                    opacity: p.opacity,
                 });
                 if has_clips {
                     proxy_clips.push(clip);
@@ -2660,7 +2679,7 @@ impl AssetRegistry {
         let mut insert_seen: Vec<bool> = Vec::new();
         let mut used_static: Vec<usize> = Vec::new();
         for p in placements {
-            if !p.view_model && !p.ray_mask.any() {
+            if (!p.view_model && !p.ray_mask.any()) || crate::inst_tint::sanitize_opacity(p.opacity) <= 0.0 {
                 continue;
             }
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
@@ -2759,7 +2778,7 @@ impl AssetRegistry {
         let mut planned: std::collections::HashSet<(usize, u32, u32)> = std::collections::HashSet::new();
         let mut tracked_pose_keys: std::collections::HashSet<(usize, u32, u32)> = std::collections::HashSet::new();
         for (i, p) in placements.iter().enumerate() {
-            if !p.view_model && !p.ray_mask.any() {
+            if (!p.view_model && !p.ray_mask.any()) || crate::inst_tint::sanitize_opacity(p.opacity) <= 0.0 {
                 continue;
             }
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
@@ -2944,7 +2963,7 @@ impl AssetRegistry {
         let any_motion_key = placements.iter().any(|p| p.motion_key != 0 && !p.view_model);
         let mut visited: Vec<manifold_core::world::CellId> = Vec::new();
         for (i, p) in placements.iter().enumerate() {
-            if !p.view_model && !p.ray_mask.any() {
+            if (!p.view_model && !p.ray_mask.any()) || crate::inst_tint::sanitize_opacity(p.opacity) <= 0.0 {
                 continue;
             }
             let Some(&idx) = self.mesh_lookup.get(p.mesh_id) else {
@@ -2994,7 +3013,12 @@ impl AssetRegistry {
                 if any_motion_key {
                     frame.instance_motion_keys.resize(frame.instances.len(), 0);
                 }
-                let _ = first_inst;
+                let tint_word = crate::inst_tint::pack_inst_tint(p.tint, p.opacity);
+                if tint_word != 0 {
+                    for inst in &mut frame.instances[first_inst..] {
+                        inst.extra[0] = tint_word;
+                    }
+                }
                 continue;
             }
             let floor_z = world.cell(p.pose.cell).floor.at(p.pose.x, p.pose.y);
@@ -3076,6 +3100,14 @@ impl AssetRegistry {
             } else {
                 for inst in &mut frame.instances[first_inst..] {
                     inst.meta[2] &= !(crate::bvh::INST_RAY_MASK_BITS | crate::bvh::INST_FLAG_SAMPLED_EMITTER);
+                }
+            }
+            // Stamped after the instance cache, like the mask bits, so a changing tint does not
+            // miss the cache (cached instances always hold `extra[0] == 0`).
+            let tint_word = crate::inst_tint::pack_inst_tint(p.tint, p.opacity);
+            if tint_word != 0 {
+                for inst in &mut frame.instances[first_inst..] {
+                    inst.extra[0] = tint_word;
                 }
             }
             if p.ray_mask.primary && p.ray_mask.secondary && first_inst < frame.instances.len() {

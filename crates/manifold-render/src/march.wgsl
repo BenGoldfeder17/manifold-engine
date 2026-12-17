@@ -97,7 +97,32 @@ struct GpuMeshInst {
   c2l_row1: vec4<f32>,
   c2l_row2: vec4<f32>,
   inst_info: vec4<u32>, // mesh id, BVH node count, INST_FLAG_* bits, first triangle in the frame
+  // `GpuMeshInst::extra`: x = packed tint and opacity (`manifold_assets::inst_tint`; 0 = none),
+  // yzw reserved (zero).
+  inst_extra: vec4<u32>,
 }
+
+// Tint of an instance: the multiplier for a triangle's sRGB-encoded base colour (1 = unchanged;
+// bytes 0..2 of `inst_extra.x` over 127). `manifold_assets::inst_tint::inst_tint`.
+fn mesh_inst_tint(inst: GpuMeshInst) -> vec3<f32> {
+  let w = inst.inst_extra.x;
+  if (w == 0u) {
+    return vec3<f32>(1.0);
+  }
+  return vec3<f32>(f32(w & 0xFFu), f32((w >> 8u) & 0xFFu), f32((w >> 16u) & 0xFFu)) * (1.0 / 127.0);
+}
+
+// Opacity of an instance in 0..1 (byte 3 of `inst_extra.x`; a zero word is opaque).
+fn mesh_inst_opacity(inst: GpuMeshInst) -> f32 {
+  let w = inst.inst_extra.x;
+  return select(f32(w >> 24u) / 255.0, 1.0, w == 0u);
+}
+
+// An instance is tested only when its opacity is above this. Shadow, secondary and probe walks
+// keep the fixed 0.5 (`manifold_assets::inst_tint::INST_OPACITY_SOLID`: no noise in lighting);
+// the G-buffer sets a per-pixel, per-frame value in 0..1 so a primary ray passes a translucent
+// instance with probability 1 - opacity, which the temporal upscaler resolves.
+var<private> walk_opacity_threshold: f32 = 0.5;
 
 struct CellStepOut {
   hit_inside: bool,
@@ -442,14 +467,15 @@ const INST_REJECT_SECONDARY: u32 = INST_FLAG_VIEWMODEL | INST_FLAG_NO_SECONDARY 
 // Whether a ray of `job_kind` tests instance `inst` at all (checked before its bounds, so a skipped
 // instance's BVH is never entered). Primary rays skip shadow-only proxies and NO_PRIMARY (the G-buffer
 // decides the view-model phase itself); shadow rays skip view models and NO_SHADOW; secondary rays skip view
-// models, NO_SECONDARY and SHADOW_ONLY.
+// models, NO_SECONDARY and SHADOW_ONLY. Every kind also skips an instance whose opacity is not
+// above `walk_opacity_threshold`.
 fn inst_passes_filter(inst: GpuMeshInst, job_kind: u32) -> bool {
   let reject = select(
     select(INST_REJECT_SECONDARY, INST_REJECT_SHADOW, job_kind == JOB_KIND_SHADOW),
     INST_REJECT_PRIMARY,
     job_kind == JOB_KIND_PRIMARY,
   );
-  return (inst.inst_info.z & reject) == 0u;
+  return (inst.inst_info.z & reject) == 0u && mesh_inst_opacity(inst) > walk_opacity_threshold;
 }
 
 // Whether a ray of `job_kind` that reaches triangle `tri` at barycentrics `bary` (weights of

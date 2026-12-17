@@ -334,7 +334,7 @@ impl GpuMeshTri {
     }
 }
 
-/// 96-byte cell-local 3D mesh instance referencing a posed BVH in [`MeshGpuFrame`].
+/// 112-byte cell-local 3D mesh instance referencing a posed BVH in [`MeshGpuFrame`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct GpuMeshInst {
@@ -348,6 +348,10 @@ pub struct GpuMeshInst {
     /// `[mesh_id, bvh node count, INST_FLAG_* bits, index of the instance's first triangle in
     /// the frame]` (`inst_info` in WGSL).
     pub meta: [u32; 4],
+    /// Per-instance words (`inst_extra` in WGSL); all zero is the neutral value. `[0]` is the
+    /// packed tint and opacity ([`crate::inst_tint::pack_inst_tint`]; `0` = untinted, opaque);
+    /// `[1..4]` are reserved and must be zero.
+    pub extra: [u32; 4],
 }
 
 /// Triangle count and BVH-to-mesh permutation for one dynamic-tail posed BVH referenced by a
@@ -1638,6 +1642,7 @@ pub fn make_gpu_mesh_inst(
         c2l_row1: [r1[0], r1[1], r1[2], t1],
         c2l_row2: [r2[0], r2[1], r2[2], t2],
         meta: [mesh_id as u32, node_count, flags, first_tri],
+        extra: [0; 4],
     }
 }
 
@@ -1707,6 +1712,7 @@ pub fn make_gpu_mesh_inst_tilted(
         c2l_row1: [rows[1][0], rows[1][1], rows[1][2], t[1]],
         c2l_row2: [rows[2][0], rows[2][1], rows[2][2], t[2]],
         meta: [mesh_id as u32, node_count, flags, first_tri],
+        extra: [0; 4],
     }
 }
 
@@ -1761,6 +1767,7 @@ pub struct CpuMeshHit {
     pub t: f32,
     /// Shading normal in the cell chart, facing the ray.
     pub normal: [f32; 3],
+    /// sRGB-encoded base colour factor of the triangle, times the instance's tint.
     pub albedo: [f32; 3],
     pub rough: f32,
     pub emissive: f32,
@@ -2068,7 +2075,7 @@ fn cpu_ray_instances(
     let mut best: Option<CpuMeshHit> = None;
 
     for (inst_i, inst) in frame.instances.iter().enumerate() {
-        if !keep(inst) {
+        if !keep(inst) || !crate::inst_tint::inst_is_solid(inst) {
             continue;
         }
         if !ray_aabb_intersects(ray_o, ray_d, inst.cell_aabb_min, inst.cell_aabb_max, best_t) {
@@ -2127,7 +2134,7 @@ fn cpu_ray_instances(
                 best = Some(CpuMeshHit {
                     t: t_hit,
                     normal,
-                    albedo: [rgba[0], rgba[1], rgba[2]],
+                    albedo: crate::inst_tint::tinted_rgb(inst, [rgba[0], rgba[1], rgba[2]]),
                     rough,
                     emissive,
                     inst_idx: inst_i as u32,
@@ -3481,6 +3488,7 @@ mod tests {
             c2l_row1: [0.0; 4],
             c2l_row2: [0.0; 4],
             meta: [0; 4],
+            extra: [0; 4],
         };
         assert!(invert_c2l(&singular).is_none());
     }

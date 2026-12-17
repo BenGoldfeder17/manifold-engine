@@ -360,7 +360,7 @@ fn reimport_keeps_material_keys() {
         subsurface: None,
         normal_convention: Some(MeshNormalConvention::DirectX),
         sampled_emitter: None,
-        unknown: Default::default(),
+        ..Default::default()
     });
     catalog_io::write_manifest(&assets_dir, manifest).unwrap();
 

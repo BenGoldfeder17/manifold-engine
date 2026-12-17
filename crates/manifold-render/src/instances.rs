@@ -620,6 +620,7 @@ mod tests {
             c2l_row1: [0.0, 1.0, 0.0, 0.0],
             c2l_row2: [0.0, 0.0, 1.0, 0.0],
             meta: [i as u32, 1, 0, 0],
+            extra: [0; 4],
         });
         let before = bytemuck::cast_slice::<_, u8>(&insts).to_vec();
         let empty = MeshGpuFrame::default();

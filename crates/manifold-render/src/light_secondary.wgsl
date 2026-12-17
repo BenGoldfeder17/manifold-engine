@@ -28,7 +28,8 @@ fn secondary_radiance_styl(
     sec_rad = eval_sky_radiance(d);
   } else if (step.surf == SURF_MESH) {
     let tri = mesh_tris[step.extra];
-    let mc = srgb_to_lin(unpack_rgba8_wgsl(tri.rgba).rgb);
+    let tint = mesh_inst_tint(mesh_insts[min(step.index, max(u.counts.w, 1u) - 1u)]);
+    let mc = srgb_to_lin(min(unpack_rgba8_wgsl(tri.rgba).rgb * tint, vec3<f32>(1.0)));
     let me = (f32((tri.rough_emit >> 16u) & 0xFFFFu) / 65535.0) * 4.0;
     let amb2 = eval_corner_ambient(sec_c, pos.xy) * 1.1;
     sec_rad = mc * (amb2 + me * 1.35);
