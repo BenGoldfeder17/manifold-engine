@@ -821,6 +821,22 @@ impl MeshAsset {
         }
     }
 
+    /// [`MeshAsset::compute_rest_bvh`] for a mesh of a registry: the opacity micro-maps are read
+    /// from the registry's layer lists, so triangles on shared layers get them too.
+    pub(crate) fn compute_rest_bvh_with(
+        &self,
+        src: &crate::opacity_micromap::LayerSource<'_>,
+        cache: &mut crate::opacity_micromap::PyramidCache,
+    ) -> BuiltBvh {
+        if self.is_animated() {
+            build_bvh(&self.posed_triangles(0, 0.0))
+        } else {
+            let mut tris = self.normalized(self.evaluate_raw_tris(None, 0.0));
+            crate::opacity_micromap::fill_micromaps_from(&mut tris, src, cache);
+            build_bvh(&tris)
+        }
+    }
+
     /// Attach skinning data (from the importer, or built in code) and size the mesh again over its
     /// animation, skinning applied. Call after every other `with_*` that changes triangles or
     /// textures, as this recomputes [`MeshAsset::rest_bvh`].

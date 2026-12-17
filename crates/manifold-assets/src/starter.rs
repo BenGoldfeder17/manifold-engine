@@ -716,6 +716,8 @@ pub struct AssetRegistry {
     vfx_revision: u64,
     /// Persistent static-mesh geometry pool and per-registry frame builder state.
     frame_state: crate::frame_cache::FrameStateCell,
+    /// Alpha pyramids of the layers classified last for opacity micro-maps (a speed-up only).
+    omm_pyramids: crate::opacity_micromap::PyramidCache,
 }
 
 /// One mesh to draw this frame. Build it with `..Default::default()` so new fields keep working.
@@ -859,6 +861,7 @@ impl AssetRegistry {
             custom_decals: Vec::new(),
             vfx_revision: 0,
             frame_state: crate::frame_cache::FrameStateCell::default(),
+            omm_pyramids: Default::default(),
         }
     }
 
@@ -904,6 +907,7 @@ impl AssetRegistry {
             custom_decals: Vec::new(),
             vfx_revision: 0,
             frame_state: crate::frame_cache::FrameStateCell::default(),
+            omm_pyramids: Default::default(),
         }
     }
 
@@ -1302,7 +1306,7 @@ impl AssetRegistry {
                 chunk.large_tex_base = shared_bases.1;
                 chunk.huge_tex_base = shared_bases.2;
                 chunk.material_ids = shared_mat_ids.clone();
-                chunk.rest_bvh = chunk.compute_rest_bvh();
+                chunk.rest_bvh = self.registry_rest_bvh(&chunk);
                 let existing = self.mesh_lookup.get(&chunk.id).copied();
                 match existing {
                     Some(i) => {
@@ -1693,9 +1697,15 @@ impl AssetRegistry {
         if pushed_materials {
             self.mesh_materials_revision += 1;
         }
-        if has_own_layers || assigned_ids {
-            // The cached rest pose holds absolute layers and material ids: rebuild it.
-            mesh.rest_bvh = mesh.compute_rest_bvh();
+        let textured_cutout = mesh
+            .parts
+            .iter()
+            .flat_map(|p| p.tris.iter())
+            .any(|t| t.alpha_cutoff > 0.0 && t.tex_layer != crate::NO_MESH_TEX);
+        if has_own_layers || assigned_ids || textured_cutout {
+            // The cached rest pose holds absolute layers, material ids and the opacity micro-maps
+            // of cut-out triangles (read from the registry's layers, own and shared): rebuild it.
+            mesh.rest_bvh = self.registry_rest_bvh(&mesh);
         }
         if replace {
             self.mesh_groups.remove(&mesh.id);
@@ -1714,6 +1724,48 @@ impl AssetRegistry {
             }
         };
         Ok(idx as u16)
+    }
+
+    /// Rest-pose BVH of `mesh` (bases and material ids already assigned) with opacity micro-maps
+    /// read from this registry's layers.
+    fn registry_rest_bvh(&mut self, mesh: &MeshAsset) -> crate::BuiltBvh {
+        let src = crate::opacity_micromap::LayerSource {
+            std: &self.mesh_textures,
+            std_kinds: &self.mesh_texture_kinds,
+            large: &self.large_mesh_textures,
+            large_kinds: &self.large_mesh_texture_kinds,
+        };
+        mesh.compute_rest_bvh_with(&src, &mut self.omm_pyramids)
+    }
+
+    /// Recompute the opacity micro-maps of registered mesh `mesh_id` (and of every chunk when it
+    /// is a split group) from the registry's current layers. Call it after replacing the pixels of
+    /// a layer that cut-out triangles of the mesh use (an entry of
+    /// [`AssetRegistry::mesh_textures`] or [`AssetRegistry::large_mesh_textures`]): the words
+    /// decide cut-outs without a texel fetch, so stale ones draw the old outline. Returns `false`
+    /// for an unknown id.
+    pub fn refresh_mesh_micromaps(&mut self, mesh_id: &str) -> bool {
+        let indices: Vec<usize> = match self.mesh_groups.get(mesh_id) {
+            Some(chunks) => chunks.iter().filter_map(|c| self.mesh_lookup.get(c).copied()).collect(),
+            None => self.mesh_lookup.get(mesh_id).copied().into_iter().collect(),
+        };
+        if indices.is_empty() {
+            return false;
+        }
+        for i in indices {
+            let rebuilt = {
+                let src = crate::opacity_micromap::LayerSource {
+                    std: &self.mesh_textures,
+                    std_kinds: &self.mesh_texture_kinds,
+                    large: &self.large_mesh_textures,
+                    large_kinds: &self.large_mesh_texture_kinds,
+                };
+                self.meshes[i].compute_rest_bvh_with(&src, &mut self.omm_pyramids)
+            };
+            self.meshes[i].rest_bvh = rebuilt;
+            self.invalidate_mesh_geometry(i);
+        }
+        true
     }
 
     /// Shadow proxy for `mesh_id`: with `Some(proxy_id)`, every placement of the mesh that casts
