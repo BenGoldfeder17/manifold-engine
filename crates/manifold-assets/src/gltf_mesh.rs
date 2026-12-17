@@ -1100,6 +1100,9 @@ impl MeshAsset {
     /// The triangles of the result carry opacity micromaps, for static and animated meshes
     /// alike (it is a fixed pose). A static mesh returns a copy of its cached BVH; an animated
     /// mesh builds a new one on every call, so keep the result instead of calling this per frame.
+    /// The animated case reads the mesh's own layers only, so cut-out triangles on shared registry
+    /// layers ([`crate::shared_layer`]) get no micromap there (they still render correctly, with
+    /// the texture read); a static mesh in a registry has them in its cached BVH.
     pub fn rest_pose_bvh(&self) -> BuiltBvh {
         match self.rest_bvh_ref() {
             Some(rest) => rest.clone(),
