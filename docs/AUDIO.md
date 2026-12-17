@@ -50,7 +50,6 @@ could be decoded, or when more than 8 packets and more than a quarter of all aud
 unreadable. Stems cut by a skipped packet can end up with unequal lengths, which `validate`
 reports as usual.
 
-
 An entry in `audio/audio_center.toml` still overrides bus, gain and id (note that an
 `audio_center.toml` replaces the whole built-in catalog, as before; across several assets
 folders the catalogs are merged, see below). A dropped file replaces a
@@ -343,7 +342,9 @@ count of cell crossings. The range assumes the default rolloff (0.35) and a cata
 and `play_sound_event_at` derives it from its `gain` argument alone: a palette sound with
 `rolloff = 0.1` or a larger catalog gain is still audible past it and would be cut short (the
 palette's own `max_distance` is not consulted), so play such a sound with
-`play_sfx_at_range(cell, pos, slug, gain, max_dist)` and the range you want. Built-in cues
+`play_sfx_at_range(cell, pos, slug, gain, max_dist)` and the range you want. A sound registered
+from code with its own gain or rolloff (`register_sound_with`, under *Sounds made in code*) needs
+no explicit range: the session uses its options. Built-in cues
 (footsteps, alerts, impacts), emitters and zone / proximity bindings keep their reach of
 10 portal steps. Where portals make a place appear more than once, the sound is heard from the
 appearance reached first through nearer squares, which can be farther than the nearest
@@ -442,9 +443,47 @@ s.add_audio_emitter(AudioEmitterDef {                           // a looping pur
   `samples_right` is a mono clip. Every clip is still held decoded, as 32-bit floats, for its
   whole length (a 30 s stereo bed at 44.1 kHz is about 10.6 MB); there are no compressed or
   streamed clips. `AudioCenter::inspect().loaded_pcm_bytes` is the total.
-- **The entry.** Gain 1 (scale it with the gain you play it at), no pitch variation, category
+- **The entry.** Gain 1 (scale it with the gain you play it at), no pitch variation and the
+  default distance rolloff (0.35) unless the options below set them, category `"game"`,
+  `ref_distance` 2.5 (not read by the mixer), an empty `path`, the clip's duration.
+- **Gain, pitch variation and rolloff.** `register_sound_with` takes a `SoundOptions` instead of
+  bus and looping:
 
-  `"game"`, `ref_distance` 2.5, an empty `path`, the clip's duration.
+  ```rust
+  use manifold_audio::{AudioBus, SoundOptions};
+  let opts = SoundOptions::new(AudioBus::Sfx, false)
+      .with_gain(0.7)            // the entry's gain, times the gain of every play (>= 0, default 1)
+      .with_pitch_variance(0.08) // each one-shot plays at a random rate of 1 +/- 0.08 (0..=0.9)
+      .with_rolloff(0.1);        // 1 / (1 + 0.1 d^2) with distance d in cells (>= 0; default 0.35)
+  s.register_sound_with("axe_chop", clip, opts)?; // Err(reason) when refused, also in setup_warnings
+  ```
+
+  The pitch variation is deterministic (the mixer's own seeded random numbers), applies to
+  one-shots only (not to the ambience deck, score layers or emitters), and the mixer keeps the
+  resulting rate within `0.75..=1.35`. The rolloff is used by every positional play of the sound
+  (`play_sfx_at`, `play_sound_event_at`, `AudioCenter::play_sfx` with a distance, palette entries
+  that name the clip and set no `rolloff` of their own) and by emitters of it; rolloff 0 does not
+  fade with distance. The session's hearing range follows the options too: a sound registered
+  with rolloff 0.1 at gain 1 is heard about 50 cells away instead of 27
+  (`session.sound_hearing_range(slug, gain)`; `manifold_audio::audible_distance_with(gain,
+  rolloff)` is the formula, still capped at `MAX_SFX_RANGE`). Out-of-range options (a negative,
+  NaN or infinite gain or rolloff, a variance outside `0..=0.9`) refuse the sound, naming the
+  option. `AudioCenter::register_sound_with(slug, clip, &options) -> Result<u16, String>` is the
+  same on the Audio Center (it does not add the reason to `runtime_warnings()`), and
+  `AudioCenter::sound_rolloff(slug)` reads the rolloff back. Registering the slug again, or the
+  game's own `register_entry` for it, replaces every option (back to the default rolloff when
+  none is given). The rolloff is not a catalog field, so it is not written to
+  `audio_center.toml`.
+- **Inspecting registrations.** `session.sound_registrations()` lists every sound the session
+  registered, one `SoundRegistration` per slug in the order of first registration: `slug`,
+  `options`, `frames`, `channels`, `sample_rate`, `duration_secs` and `queued` (true until an
+  audio sync, or a `LevelManager` at the end of its tick, takes it); `sound_registration(slug)`
+  finds one. No `AudioCenter` is needed, so a test can check a game's sounds right after
+  `on_level_loaded`. The list (no samples) survives `replace_world`, `LevelManager` level loads,
+  reloads, respawns and checkpoint restores. A session the game builds itself with
+  `GameSession::new` starts with an empty list while the Audio Center still holds the earlier
+  sounds; their hearing range then falls back to the default rolloff until they are registered
+  again.
 - **How long it lasts.** The Audio Center outlives sessions: a registered sound stays across level
   loads, checkpoints, respawns and `GameSession::replace_world` (registrations are not part of
   checkpoints; `replace_world` carries the sounds still queued into the new session, so

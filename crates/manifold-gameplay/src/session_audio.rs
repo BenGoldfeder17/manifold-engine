@@ -9,7 +9,9 @@
 //! is consumed and no simulation state is changed.
 
 use crate::{GameEvent, GameSession, PositionalSfx};
-use manifold_audio::{AudioBus, AudioCenter, AudioClip, AudioEngine, BindingCondition, BindingSignal, EmitterFrame};
+use manifold_audio::{
+    AudioBus, AudioCenter, AudioClip, AudioEngine, BindingCondition, BindingSignal, EmitterFrame, SoundOptions,
+};
 use manifold_core::topo::{pass_sight, unfold};
 use manifold_core::view::{SoundAt, SoundKind, hear};
 use manifold_core::world::CellId;
@@ -87,8 +89,51 @@ pub(crate) struct HeardEvent {
 pub(crate) struct PendingSound {
     slug: String,
     clip: AudioClip,
-    bus: AudioBus,
-    looping: bool,
+    options: SoundOptions,
+}
+
+/// What a session knows about a sound it registered ([`GameSession::register_sound`] /
+/// [`GameSession::register_sound_with`]): the options and the clip's format, without its
+/// samples. Read it with [`GameSession::sound_registrations`]; no `AudioCenter` is needed.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct SoundRegistration {
+    pub slug: String,
+    /// Bus, looping, entry gain, pitch variation and rolloff the sound was registered with.
+    pub options: SoundOptions,
+    /// Length of the clip in frames.
+    pub frames: usize,
+    /// 1 (mono) or 2 (stereo).
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub duration_secs: f32,
+    /// True while the sound waits in this session's queue: until an audio sync registers it
+    /// with the Audio Center, or a `LevelManager` takes it at the end of its tick to register
+    /// at its next sync. After `replace_world` the new session lists a carried sound that is
+    /// still waiting as queued.
+    pub queued: bool,
+}
+
+impl SoundRegistration {
+    fn of(sound: &PendingSound) -> Self {
+        Self {
+            slug: sound.slug.clone(),
+            options: sound.options.clone(),
+            frames: sound.clip.len_frames(),
+            channels: sound.clip.channels(),
+            sample_rate: sound.clip.sample_rate,
+            duration_secs: sound.clip.duration_secs(),
+            queued: true,
+        }
+    }
+}
+
+/// Record `reg` in `list`, replacing the record of the same slug in place (one per slug).
+fn record_registration(list: &mut Vec<SoundRegistration>, reg: SoundRegistration) {
+    match list.iter_mut().find(|r| r.slug == reg.slug) {
+        Some(r) => *r = reg,
+        None => list.push(reg),
+    }
 }
 
 /// Audio state the session keeps for the Audio Center ([`GameSession::audio`]).
@@ -104,12 +149,18 @@ pub struct SessionAudio {
     emitters: Vec<AudioEmitterDef>,
     /// Sounds made in memory for the next sync to register (one per slug; not checkpointed).
     pending_sounds: Vec<PendingSound>,
+    /// One record per slug this session (or one it took over from) registered, in the order of
+    /// first registration (not checkpointed; a restore in place keeps the live list).
+    registrations: Vec<SoundRegistration>,
 }
 
 impl SessionAudio {
     /// Take the sounds waiting to be registered (the level manager keeps them across a level
-    /// change).
+    /// change). Their records stay, no longer `queued`.
     pub(crate) fn take_pending_sounds(&mut self) -> Vec<PendingSound> {
+        for r in &mut self.registrations {
+            r.queued = false;
+        }
         std::mem::take(&mut self.pending_sounds)
     }
 
@@ -117,8 +168,29 @@ impl SessionAudio {
     /// (`GameSession::replace_world` carries the old session's queue into the new one).
     pub(crate) fn queue_pending_sounds(&mut self, sounds: Vec<PendingSound>) {
         for s in sounds {
-            queue_pending_sound(&mut self.pending_sounds, s);
+            self.queue_pending_sound(s);
         }
+    }
+
+    /// Queue one sound and record it (replacing the queued sound and the record of its slug).
+    fn queue_pending_sound(&mut self, sound: PendingSound) {
+        record_registration(&mut self.registrations, SoundRegistration::of(&sound));
+        queue_pending_sound(&mut self.pending_sounds, sound);
+    }
+
+    /// Records carried from another session: each is added unless this session already has one
+    /// for its slug.
+    fn inherit_registrations(&mut self, carried: &[SoundRegistration]) {
+        for r in carried {
+            if !self.registrations.iter().any(|own| own.slug == r.slug) {
+                self.registrations.push(r.clone());
+            }
+        }
+    }
+
+    /// The record of the sound registered as `slug`, if this session knows one.
+    fn registration(&self, slug: &str) -> Option<&SoundRegistration> {
+        self.registrations.iter().find(|r| r.slug == slug)
     }
 
     /// The part of the session's audio a checkpoint keeps: runtime emitters and the combat
@@ -138,6 +210,8 @@ pub(crate) struct AudioOutbox {
     commands: Vec<AudioCommand>,
     events: Vec<HeardEvent>,
     sounds: Vec<PendingSound>,
+    /// Records of the sounds already handed to the Audio Center.
+    registrations: Vec<SoundRegistration>,
 }
 
 impl GameSession {
@@ -153,6 +227,7 @@ impl GameSession {
             commands: std::mem::take(&mut self.audio.commands),
             events: std::mem::take(&mut self.audio.events),
             sounds: self.audio.take_pending_sounds(),
+            registrations: std::mem::take(&mut self.audio.registrations),
         }
     }
 
@@ -168,7 +243,7 @@ impl GameSession {
             carried.append(own);
             *own = carried;
         }
-        let AudioOutbox { music, ambience, sfx, positional_sfx, commands, events, sounds } = outbox;
+        let AudioOutbox { music, ambience, sfx, positional_sfx, commands, events, sounds, registrations } = outbox;
         self.queued_music = self.queued_music.take().or(music);
         self.queued_ambience = self.queued_ambience.take().or(ambience);
         put_in_front(&mut self.queued_sfx, sfx);
@@ -176,8 +251,48 @@ impl GameSession {
         put_in_front(&mut self.audio.commands, commands);
         put_in_front(&mut self.audio.events, events);
         let own = self.audio.take_pending_sounds();
+        // The carried records come first (the still queued ones are recorded again as queued),
+        // then this session's own, in the order the sounds were first registered.
+        let own_records = std::mem::replace(&mut self.audio.registrations, registrations);
         self.audio.queue_pending_sounds(sounds);
+        for r in own_records {
+            record_registration(&mut self.audio.registrations, r);
+        }
         self.audio.queue_pending_sounds(own);
+    }
+
+    /// Take over the sound records of the session this one replaces (a level load, reload or
+    /// checkpoint restore of a `LevelManager`): the Audio Center still holds those sounds, so
+    /// their options keep applying to hearing ranges and emitters here.
+    pub(crate) fn inherit_sound_registrations(&mut self, old: &GameSession) {
+        self.audio.inherit_registrations(&old.audio.registrations);
+    }
+
+    /// The sounds this session registered from memory, one record per slug in the order of
+    /// first registration: options, length, channels and whether the sound is still waiting for
+    /// an audio sync. The list survives [`GameSession::replace_world`], `LevelManager` level
+    /// loads and checkpoint restores; a session the game builds itself with
+    /// [`GameSession::new`] starts with an empty list (the Audio Center may still hold sounds
+    /// an earlier session registered: register them again, for example in `on_level_loaded`).
+    pub fn sound_registrations(&self) -> &[SoundRegistration] {
+        &self.audio.registrations
+    }
+
+    /// The record of the sound registered as `slug` ([`GameSession::sound_registrations`]).
+    pub fn sound_registration(&self, slug: &str) -> Option<&SoundRegistration> {
+        self.audio.registration(slug)
+    }
+
+    /// How far a positional play of `name` at `gain` carries, in cells (at most
+    /// [`crate::MAX_SFX_RANGE`]): `manifold_audio::audible_distance(gain)` for a sound this
+    /// session did not register, and for one it did, the distance at which its entry gain and
+    /// rolloff ([`SoundOptions`]) make it inaudible.
+    pub fn sound_hearing_range(&self, name: &str, gain: f32) -> f32 {
+        let range = match self.audio.registration(name) {
+            Some(r) => manifold_audio::audible_distance_with(gain * r.options.gain, r.options.effective_rolloff()),
+            None => manifold_audio::audible_distance(gain),
+        };
+        range.min(crate::MAX_SFX_RANGE)
     }
 }
 
@@ -284,8 +399,9 @@ impl GameSession {
     /// attenuated relative to the listener ([`GameSession::listener_pose`]: view 0's game
     /// camera, else the player) through portals. Heard as far as it is audible, as for
     /// [`GameSession::play_sfx_at`]: within `manifold_audio::audible_distance(gain)` cells, at
-    /// most [`crate::MAX_SFX_RANGE`], in straight-line distance. Returns false (and queues
-    /// nothing) when the listener cannot hear the spot.
+    /// most [`crate::MAX_SFX_RANGE`], in straight-line distance (for a sound registered with its
+    /// own gain or rolloff, as far as those carry it: [`GameSession::sound_hearing_range`]).
+    /// Returns false (and queues nothing) when the listener cannot hear the spot.
     pub fn play_sound_event_at(&mut self, cell: CellId, pos: [f32; 3], name: &str, gain: f32) -> bool {
         self.play_sound_event_at_pitched(cell, pos, name, gain, 1.0)
     }
@@ -304,7 +420,7 @@ impl GameSession {
             return false;
         }
         let at = SoundAt { kind: SoundKind::ImpactKnock, cell, pos: [pos[0], pos[1]], gain };
-        let range = manifold_audio::audible_distance(gain).min(crate::MAX_SFX_RANGE);
+        let range = self.sound_hearing_range(name, gain);
         let Some(cue) = manifold_core::view::hear_within(&self.world, &self.listener_pose(), &at, range) else {
             return false;
         };
@@ -348,7 +464,9 @@ impl GameSession {
     /// Make a sound made in memory (synthesised or embedded) playable by `slug`, like any clip:
     /// [`GameSession::play_sfx_at`], [`GameSession::play_sound_event`] and its variants,
     /// emitters ([`AudioEmitterDef::sound`]). It plays on `bus` at gain 1 with no pitch
-    /// variation, looping when `looping` (for emitters and ambience). The Audio Center gives it
+    /// variation and the default distance rolloff, looping when `looping` (for emitters and
+    /// ambience); [`GameSession::register_sound_with`] sets gain, pitch variation and rolloff
+    /// and returns whether the sound was accepted. The Audio Center gives it
     /// a clip id (`AudioCenter::register_sound`): one above the highest in use for a new slug;
     /// an existing slug, built-in or file clips included, keeps its id and gets the new clip.
     ///
@@ -373,23 +491,29 @@ impl GameSession {
     /// game reloads it afterwards (`AudioCenter::load_palette_toml` / `load_score_toml` through
     /// `AudioEngine::with_center`).
     pub fn register_sound(&mut self, slug: &str, clip: AudioClip, bus: AudioBus, looping: bool) {
-        let why = if slug.is_empty() {
-            Some("the slug is empty")
-        } else if clip.is_empty() {
-            Some("the clip has no samples")
-        } else if clip.sample_rate == 0 {
-            Some("the clip's sample rate is 0")
-        } else if !clip.samples_left.iter().chain(&clip.samples_right).all(|s| s.is_finite()) {
-            Some("the clip has a non-finite sample")
-        } else {
-            None
-        };
-        if let Some(why) = why {
-            self.setup_warnings.push(format!("sound '{slug}' not registered: {why}"));
-            return;
+        // A refusal is already in `setup_warnings`.
+        let _ = self.register_sound_with(slug, clip, SoundOptions::new(bus, looping));
+    }
+
+    /// [`GameSession::register_sound`] with options (`manifold_audio::SoundOptions`): the
+    /// entry's gain (multiplied with the gain of every play), a random pitch variation per
+    /// one-shot play, and the distance rolloff of positional plays, which
+    /// [`GameSession::play_sfx_at`], [`GameSession::play_sound_event_at`] and emitters of this
+    /// sound then use for their hearing range and attenuation
+    /// ([`GameSession::sound_hearing_range`]).
+    ///
+    /// Returns `Err` with the reason when the sound is refused (what `register_sound` refuses,
+    /// or an option out of range); the same text goes to `setup_warnings`. On `Ok` the sound is
+    /// queued and listed in [`GameSession::sound_registrations`] at once, with
+    /// `queued == true` until the next audio sync registers it.
+    pub fn register_sound_with(&mut self, slug: &str, clip: AudioClip, options: SoundOptions) -> Result<(), String> {
+        if let Err(why) = options.check_sound(slug, &clip) {
+            let msg = format!("sound '{slug}' not registered: {why}");
+            self.setup_warnings.push(msg.clone());
+            return Err(msg);
         }
-        let sound = PendingSound { slug: slug.to_string(), clip, bus, looping };
-        queue_pending_sound(&mut self.audio.pending_sounds, sound);
+        self.audio.queue_pending_sound(PendingSound { slug: slug.to_string(), clip, options });
+        Ok(())
     }
 
     /// Record the frame's game events for the audio and update the built-in parameters.
@@ -579,8 +703,13 @@ impl GameSession {
                 } else {
                     None
                 };
+                // A sound this session registered with its own rolloff keeps it here.
+                let rolloff = self
+                    .audio
+                    .registration(&e.sound)
+                    .map_or(manifold_audio::DEFAULT_ROLLOFF, |r| r.options.effective_rolloff());
                 let (gain, pan) = match cue {
-                    Some(c) if c.distance <= e.radius => (e.gain / (1.0 + 0.35 * c.distance * c.distance), c.pan),
+                    Some(c) if c.distance <= e.radius => (e.gain / (1.0 + rolloff * c.distance * c.distance), c.pan),
                     Some(c) => (0.0, c.pan),
                     None => (0.0, 0.0),
                 };
@@ -717,7 +846,9 @@ pub(crate) fn queue_pending_sound(queue: &mut Vec<PendingSound>, sound: PendingS
 /// of the Audio Center).
 pub(crate) fn register_pending_sounds(ac: &mut AudioCenter, sounds: Vec<PendingSound>) {
     for s in sounds {
-        ac.register_sound(&s.slug, s.clip, s.bus, s.looping);
+        if let Err(msg) = ac.register_sound_with(&s.slug, s.clip, &s.options) {
+            ac.report_runtime_warning(msg);
+        }
     }
 }
 

@@ -43,6 +43,9 @@ pub struct AudioAssetEntry {
     pub default_gain: f32,
     pub looping: bool,
     pub pitch_variance: f32,
+    /// Kept for catalog files; the mixer does not read it. Distance attenuation uses
+    /// `crate::DEFAULT_ROLLOFF`, a palette entry's `rolloff`, or the rolloff a sound was
+    /// registered with (`crate::SoundOptions::rolloff`).
     pub ref_distance: f32,
     pub duration_secs: f32,
     pub description: String,

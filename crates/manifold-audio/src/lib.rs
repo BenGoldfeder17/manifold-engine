@@ -24,6 +24,7 @@ mod emitters;
 mod ogg_stream;
 pub mod palette;
 pub mod score;
+mod sound_options;
 pub mod tools;
 
 pub use authoring::{AudioValidation, PALETTE_TEMPLATE, RenderStats, SCORE_TEMPLATE, TimelineRender};
@@ -40,6 +41,7 @@ pub use score::{
     ScoreFile, ScoreSettings, StateDef, StingerDef, SyncPoint, TimelineCue, TimelineFile, TrackMeta, TransitionDef,
     stock_score,
 };
+pub use sound_options::{MAX_PITCH_VARIANCE, SoundOptions, audible_distance_with};
 pub use tools::{
     AudioCutOptions, AudioCutSegment, AudioLoopOptions, cut_audio_by_loudness, decode_audio_file,
     decode_audio_file_report, encode_clip_wav, make_seamless_loop,
@@ -162,11 +164,12 @@ impl AudioClip {
 /// Voices quieter than this after distance attenuation are not played.
 pub const MIN_AUDIBLE_GAIN: f32 = 0.004;
 
-/// Distance attenuation of built-in cues: `1 / (1 + 0.35 d^2)` (`d` in cells).
-const ROLLOFF: f32 = 0.35;
+/// Distance attenuation of built-in cues, and of every clip without a rolloff of its own
+/// ([`SoundOptions::rolloff`]): `1 / (1 + 0.35 d^2)` (`d` in cells).
+pub const DEFAULT_ROLLOFF: f32 = 0.35;
 
-fn distance_attenuation(d: f32) -> f32 {
-    1.0 / (1.0 + ROLLOFF * d * d)
+fn distance_attenuation(d: f32, rolloff: f32) -> f32 {
+    1.0 / (1.0 + rolloff * d * d)
 }
 
 /// Distance (cells) beyond which a sound of `gain` is inaudible:
@@ -176,11 +179,9 @@ fn distance_attenuation(d: f32) -> f32 {
 /// (gain 1 reaches about 27 cells, gain 4 about 53). A palette sound with a smaller `rolloff`
 /// or a larger entry gain stays audible farther than this, so a range derived from it can cut
 /// such a sound early: give those sounds an explicit range (`GameSession::play_sfx_at_range`).
+/// [`audible_distance_with`] is the same for another rolloff.
 pub fn audible_distance(gain: f32) -> f32 {
-    if gain.is_nan() || gain <= MIN_AUDIBLE_GAIN {
-        return 0.0;
-    }
-    ((gain / MIN_AUDIBLE_GAIN - 1.0) / ROLLOFF).sqrt()
+    audible_distance_with(gain, DEFAULT_ROLLOFF)
 }
 
 /// A playback-rate multiplier as the mixer uses it: clamped to `0.25..=4.0`, NaN -> `1.0`.
@@ -412,6 +413,9 @@ pub struct AudioCenter {
     slug_to_entry: HashMap<String, usize>,
     id_to_entry: HashMap<u16, usize>,
     clips: HashMap<u16, Arc<AudioClip>>,
+    /// Distance rolloff of the clips registered with one ([`SoundOptions::rolloff`]), by clip
+    /// id; every other clip uses [`DEFAULT_ROLLOFF`]. Looked up, never iterated.
+    clip_rolloff: HashMap<u16, f32>,
     load_errors: Vec<String>,
     /// Files that loaded with a decoder warning (see [`AudioCenter::load_warnings`]).
     load_warnings: Vec<String>,
@@ -460,6 +464,7 @@ impl AudioCenter {
             slug_to_entry: HashMap::new(),
             id_to_entry: HashMap::new(),
             clips: HashMap::new(),
+            clip_rolloff: HashMap::new(),
             load_errors: Vec::new(),
             load_warnings: Vec::new(),
             director: Director::empty(sample_rate.max(8_000) as f32),
@@ -840,13 +845,19 @@ impl AudioCenter {
         self.entries.clear();
         self.slug_to_entry.clear();
         self.id_to_entry.clear();
+        self.clip_rolloff.clear();
         for e in &catalog.entries {
             self.register_entry(e.clone());
         }
     }
 
+    /// Register, or replace by slug, a catalog entry. The entry's clip uses the default distance
+    /// rolloff afterwards (a rolloff set by [`AudioCenter::register_sound_with`] for that slug
+    /// or clip id is forgotten).
     pub fn register_entry(&mut self, entry: AudioAssetEntry) {
+        self.clip_rolloff.remove(&entry.clip_id);
         if let Some(&idx) = self.slug_to_entry.get(&entry.id) {
+            self.clip_rolloff.remove(&self.entries[idx].clip_id);
             self.id_to_entry.insert(entry.clip_id, idx);
             self.entries[idx] = entry;
         } else {
@@ -912,9 +923,11 @@ impl AudioCenter {
     /// above the highest clip id in use (or, when that would be `u16::MAX`, the first free id at
     /// or above 500); an existing slug keeps its id and gets the new clip, bus and `looping`
     /// (this also replaces a built-in or file clip of that slug). The entry plays at gain 1 with
-    /// no pitch variation, category `"game"`. Returns the clip id, or `u16::MAX` when nothing was
-    /// registered: an empty slug, a clip with no samples, a sample rate of 0, a non-finite sample,
-    /// or no free id; a runtime warning ([`AudioCenter::runtime_warnings`]) names the slug.
+    /// no pitch variation and the default distance rolloff, category `"game"`
+    /// ([`AudioCenter::register_sound_with`] sets those). Returns the clip id, or `u16::MAX` when
+    /// nothing was registered: an empty slug, a clip with no samples, a sample rate of 0, a
+    /// non-finite sample, or no free id; a runtime warning ([`AudioCenter::runtime_warnings`])
+    /// names the slug.
     ///
     /// The game's own `register_clip`, `register_entry` or `load_clip_file` on that id or slug
     /// replace the sound, and `apply_catalog` drops every registered sound (register again after
@@ -923,10 +936,25 @@ impl AudioCenter {
     /// (palette) or `AudioCenter::load_score_toml` (score) through `AudioEngine::with_center`
     /// after the sound is registered.
     pub fn register_sound(&mut self, slug: &str, clip: AudioClip, bus: AudioBus, looping: bool) -> u16 {
-        if let Some(why) = Self::unplayable_sound(slug, &clip) {
-            self.report_runtime_warning(format!("sound '{slug}' not registered: {why}"));
-            return u16::MAX;
+        match self.register_sound_with(slug, clip, &SoundOptions::new(bus, looping)) {
+            Ok(id) => id,
+            Err(msg) => {
+                self.report_runtime_warning(msg);
+                u16::MAX
+            }
         }
+    }
+
+    /// [`AudioCenter::register_sound`] with options ([`SoundOptions`]): the entry's gain, a
+    /// random pitch variation per one-shot play, and the distance rolloff of positional plays
+    /// of this sound (`play_sfx` with a distance, `GameSession::play_sfx_at`, palette entries
+    /// without a `rolloff` of their own). Returns the clip id, or the reason nothing was
+    /// registered (`sound '<slug>' not registered: ...`: what `register_sound` refuses, an
+    /// option out of range, or no free clip id); nothing is added to the runtime warnings.
+    /// Registering a slug again replaces its clip and every option.
+    pub fn register_sound_with(&mut self, slug: &str, clip: AudioClip, options: &SoundOptions) -> Result<u16, String> {
+        let refused = |why: &str| format!("sound '{slug}' not registered: {why}");
+        options.check_sound(slug, &clip).map_err(|why| refused(&why))?;
         let id = match self.clip_id(slug) {
             Some(id) => id,
             None => {
@@ -935,8 +963,7 @@ impl AudioCenter {
                 let max = self.id_to_entry.keys().chain(self.clips.keys()).copied().max().unwrap_or(0);
                 let id = max.checked_add(1).filter(|&id| id < u16::MAX).unwrap_or_else(|| self.next_free_clip_id());
                 if self.id_to_entry.contains_key(&id) || self.clips.contains_key(&id) {
-                    self.report_runtime_warning(format!("sound '{slug}' not registered: no free clip id"));
-                    return u16::MAX;
+                    return Err(refused("no free clip id"));
                 }
                 id
             }
@@ -944,41 +971,39 @@ impl AudioCenter {
         // `u16::MAX` is the "no clip" id (and what `next_free_clip_id` returns when 500..65534
         // are all taken): never handed out.
         if id == u16::MAX {
-            self.report_runtime_warning(format!("sound '{slug}' not registered: no free clip id"));
-            return u16::MAX;
+            return Err(refused("no free clip id"));
         }
         let duration_secs = clip.duration_secs();
         self.register_clip(id, clip);
         self.register_entry(AudioAssetEntry {
             clip_id: id,
             id: slug.to_string(),
-            bus,
+            bus: options.bus,
             category: "game".to_string(),
             path: String::new(),
-            default_gain: 1.0,
-            looping,
-            pitch_variance: 0.0,
+            default_gain: options.gain,
+            looping: options.looping,
+            pitch_variance: options.pitch_variance,
+            // Not read by the mixer; the rolloff is kept per clip id.
             ref_distance: 2.5,
             duration_secs,
             description: format!("Sound '{slug}' registered from memory"),
         });
-        id
+        if let Some(rolloff) = options.rolloff {
+            self.clip_rolloff.insert(id, rolloff);
+        }
+        Ok(id)
     }
 
-    /// Why `register_sound` refuses `clip` under `slug`, if it does. A zero rate gives a
-    /// meaningless duration and a non-finite sample turns the whole mix into NaN.
-    fn unplayable_sound(slug: &str, clip: &AudioClip) -> Option<&'static str> {
-        if slug.is_empty() {
-            Some("the slug is empty")
-        } else if clip.is_empty() {
-            Some("the clip has no samples")
-        } else if clip.sample_rate == 0 {
-            Some("the clip's sample rate is 0")
-        } else if !clip.samples_left.iter().chain(&clip.samples_right).all(|s| s.is_finite()) {
-            Some("the clip has a non-finite sample")
-        } else {
-            None
-        }
+    /// Distance rolloff of positional plays of clip `slug`: the one it was registered with
+    /// ([`SoundOptions::rolloff`]), else [`DEFAULT_ROLLOFF`] (also for an unknown slug).
+    pub fn sound_rolloff(&self, slug: &str) -> f32 {
+        self.clip_id(slug).map_or(DEFAULT_ROLLOFF, |id| self.clip_rolloff_of(id))
+    }
+
+    /// Distance rolloff of clip `id` (see [`AudioCenter::sound_rolloff`]).
+    pub(crate) fn clip_rolloff_of(&self, id: u16) -> f32 {
+        self.clip_rolloff.get(&id).copied().unwrap_or(DEFAULT_ROLLOFF)
     }
 
     /// Decode the `.wav` / `.ogg` file at `path` and store it under clip id `id`. An Ogg Vorbis
@@ -1217,7 +1242,11 @@ impl AudioCenter {
         if !cue.gain.is_finite() || (bus != AudioBus::Ui && !cue.distance.is_finite()) {
             return;
         }
-        let atten = if bus == AudioBus::Ui { 1.0 } else { distance_attenuation(cue.distance) };
+        let rolloff = match cue.kind {
+            SoundKind::AssetClip(id) => self.clip_rolloff_of(id),
+            _ => DEFAULT_ROLLOFF,
+        };
+        let atten = if bus == AudioBus::Ui { 1.0 } else { distance_attenuation(cue.distance, rolloff) };
         let eff_gain = (cue.gain * atten).clamp(0.0, 1.5);
         if !eff_gain.is_finite() || eff_gain < MIN_AUDIBLE_GAIN {
             return;
