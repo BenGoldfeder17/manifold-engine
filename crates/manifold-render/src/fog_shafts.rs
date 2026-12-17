@@ -89,7 +89,7 @@ pub(crate) fn config_wants(config: &crate::RenderConfig) -> bool {
 /// pass cuts the direct sun at the same height).
 fn sun_is_up(dir: [f32; 3]) -> bool {
     let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
-    len > 1.0e-6 && dir[2] / len > 0.01
+    len > 1.0e-6 && dir[2] / len > crate::environment::DIRECT_LIGHT_MIN_Z
 }
 
 fn shaft_texture(

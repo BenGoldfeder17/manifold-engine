@@ -7,7 +7,11 @@ use super::scene::{
     RefScene, RefSky, RefSun, RefTextures,
 };
 use crate::atmosphere::{Atmosphere, AtmosphereParams};
-use crate::environment::SkyFrameInfo;
+use crate::env::GRADIENT_SUN_RADIUS_MAX;
+use crate::environment::{
+    DIRECT_LIGHT_MIN_Z, PHYSICAL_SUN_RADIUS_MAX, SkyFrameInfo, SunOverride, physical_direct_light, physical_sun_dir,
+    physical_sun_lux, physical_sun_radius,
+};
 use crate::fixtures::Fixture;
 use crate::light_profiles::{
     GpuLightProfile, LIGHT_PROFILE_FLAG_SCENE_TINT, LIGHT_PROFILE_FLAG_TWO_SIDED, LightProfile, MAX_LIGHT_PROFILES,
@@ -214,11 +218,11 @@ pub fn ref_sun_from_sky_frame(info: &SkyFrameInfo) -> Option<RefSun> {
         return None;
     }
     let dir_root = [info.sun_dir[0] / len, info.sun_dir[1] / len, info.sun_dir[2] / len];
-    if dir_root[2] <= 0.0 {
+    if dir_root[2] <= DIRECT_LIGHT_MIN_Z {
         return None;
     }
     let r = if info.sun_radius.is_finite() && info.sun_radius > 0.0 {
-        info.sun_radius.clamp(1.0e-4, 0.1)
+        info.sun_radius.clamp(1.0e-4, GRADIENT_SUN_RADIUS_MAX)
     } else {
         SkySettings::default().sun_angular_radius
     };
@@ -228,53 +232,54 @@ pub fn ref_sun_from_sky_frame(info: &SkyFrameInfo) -> Option<RefSun> {
     Some(RefSun { dir_root, angular_radius: r, radiance: info.sun_radiance })
 }
 
-/// Translate [`SkySettings`] into an analytic [`RefSun`] matching what the renderer lights the
-/// scene's direct light with: `env.rs::sun_block` (for `SkyModel::Gradient`) or
-/// `Atmosphere::sun` (for `SkyModel::Physical`), with the moon in the direct-light slot once the
-/// sun gives none (`SkySettings::moon`, `SkyModel::Physical` only: below the horizon or at zero
-/// lux), and the direct light dimmed by the cloud in front of it (`SkySettings::clouds`,
-/// `shade_sun`; `SkyModel::Gradient` and `SkyModel::Physical`).
+/// Translate [`SkySettings`] into an analytic [`RefSun`]: the direct light the renderer writes for
+/// the same settings. For `SkyModel::Gradient` that is `env.rs::sun_block`; for
+/// `SkyModel::Physical` it is `Atmosphere::sun`, with the moon (`SkySettings::moon`) in the slot
+/// once the sun gives none (no light left, or the sun no higher than `z = 0.01`), through the
+/// renderer's own [`crate::environment::physical_direct_light`] and its input rules (a zero or
+/// non-finite `sun_dir` is the default direction, a negative or non-finite lux the default lux,
+/// the radius is clamped to `1e-4..=0.2` and a non-finite one is the real sun's). The light is
+/// then dimmed by the cloud in front of it (`SkySettings::clouds`, `shade_sun`).
 ///
-/// Returns `None` when `!sky.enabled`, or when there is no direct light: the sun direction is on
-/// or below the horizon (`z <= 0`) or `sun_illuminance_lux` is non-finite or `<= 0` (and, with
-/// `SkyModel::Physical`, no moon is up to take over). A non-finite or `<= 0` angular radius falls
-/// back to `SkySettings::default().sun_angular_radius` (as `env.rs::sun_block` does).
+/// Returns `None` when `!sky.enabled` or when nothing lights the scene: lux `0`, a direct light
+/// (sun or moon) at or below `z = 0.01` (the light shaders drop it, as does the renderer's
+/// uniform in [`ref_sun_from_sky_frame`]), or a cloud that hides it entirely. With
+/// `SkyModel::Gradient` a non-finite or `<= 0` angular radius is
+/// `SkySettings::default().sun_angular_radius` and the radius is clamped to `1e-4..=0.5`, as
+/// `env.rs::sun_block` does.
 pub fn ref_sun_from_settings(sky: &SkySettings) -> Option<RefSun> {
     if !sky.enabled {
         return None;
     }
-    let dir = sanitize_sun_dir(sky.sun_dir);
-    let lux_ok = sky.sun_illuminance_lux.is_finite() && sky.sun_illuminance_lux > 0.0;
     let def = SkySettings::default();
-    let r = if sky.sun_angular_radius.is_finite() && sky.sun_angular_radius > 0.0 {
-        sky.sun_angular_radius
-    } else {
-        def.sun_angular_radius
-    };
     let sun = if sky.model == SkyModel::Physical {
         let atm = Atmosphere::new(AtmosphereParams::from_sky(sky));
-        let radius = r.clamp(1.0e-4, 0.1);
-        let sun = (dir[2] > 0.0 && lux_ok)
-            .then(|| atm.sun(dir, sky.sun_illuminance_lux, radius))
-            .filter(|s| s.illuminance_lux > 0.0 && s.radiance.iter().all(|v| v.is_finite() && *v >= 0.0))
-            .map(|s| RefSun { dir_root: s.dir, angular_radius: radius, radiance: s.radiance });
-        // One direct light: the moon takes the slot once the sun gives none (`Environment::apply`).
-        sun.or_else(|| {
-            let (m, moon_radius) = crate::night_sky::moon_direct(&atm, &sky.moon)?;
-            m.radiance.iter().all(|v| v.is_finite() && *v >= 0.0).then_some(RefSun {
-                dir_root: m.dir,
-                angular_radius: moon_radius.min(0.1),
-                radiance: m.radiance,
-            })
-        })?
-    } else {
-        if dir[2] <= 0.0 || !lux_ok {
-            return None;
+        let (dir, _) = physical_sun_dir(sky.sun_dir);
+        let lux = physical_sun_lux(sky.sun_illuminance_lux);
+        let radius = physical_sun_radius(sky.sun_angular_radius);
+        match physical_direct_light(&atm, &sky.moon, dir, lux, radius) {
+            SunOverride::Given { dir, radiance, radius, .. } => {
+                RefSun { dir_root: dir, angular_radius: radius, radiance }
+            }
+            _ => return None,
         }
+    } else {
+        let dir = sanitize_sun_dir(sky.sun_dir);
+        let r = if sky.sun_angular_radius.is_finite() && sky.sun_angular_radius > 0.0 {
+            sky.sun_angular_radius.clamp(1.0e-4, GRADIENT_SUN_RADIUS_MAX)
+        } else {
+            def.sun_angular_radius
+        };
         let col_srgb = if sky.sun_color.iter().all(|v| v.is_finite()) { sky.sun_color } else { def.sun_color };
         let lin = srgb_pow22(col_srgb);
-        RefSun::from_illuminance(dir, r, sky.sun_illuminance_lux, lin)
+        RefSun::from_illuminance(dir, r, physical_sun_lux(sky.sun_illuminance_lux), lin)
     };
+    if sun.dir_root[2] <= DIRECT_LIGHT_MIN_Z
+        || sun.radiance == [0.0; 3]
+        || !sun.radiance.iter().all(|v| v.is_finite() && *v >= 0.0)
+    {
+        return None;
+    }
     // A cloud in front of the direct light dims it, the disc and the lux alike.
     let shade = crate::clouds::light_shade(&sky.clouds, sun.dir_root);
     if shade < 1.0 {
@@ -706,21 +711,23 @@ pub fn ref_scene_from_pose_with_sun<'a>(
     }
 
     let mut warnings = Vec::new();
-    if sun_override.is_none()
-        && pose.sky.enabled
-        && pose.sky.sun_illuminance_lux.is_finite()
-        && pose.sky.sun_illuminance_lux > 0.0
-    {
+    if sun_override.is_none() && pose.sky.enabled && physical_sun_lux(pose.sky.sun_illuminance_lux) > 0.0 {
         let dir = sanitize_sun_dir(pose.sky.sun_dir);
         if dir[2] > 0.0 {
-            if !pose.sky.sun_angular_radius.is_finite() || pose.sky.sun_angular_radius <= 0.0 {
+            // The renderer clamps or replaces an out-of-range radius, and so does the reference sun.
+            let r = pose.sky.sun_angular_radius;
+            let (used, max) = if pose.sky.model == SkyModel::Physical {
+                (physical_sun_radius(r), PHYSICAL_SUN_RADIUS_MAX)
+            } else if r.is_finite() && r > 0.0 {
+                (r.clamp(1.0e-4, GRADIENT_SUN_RADIUS_MAX), GRADIENT_SUN_RADIUS_MAX)
+            } else {
+                (SkySettings::default().sun_angular_radius, GRADIENT_SUN_RADIUS_MAX)
+            };
+            if used != r {
                 warnings.push(format!(
-                    "sky.sun_angular_radius {} replaced with default {}",
-                    pose.sky.sun_angular_radius,
+                    "sky.sun_angular_radius {r} replaced with {used} (the renderer uses 1e-4..={max}, and the real sun's {} when it is not finite)",
                     SkySettings::default().sun_angular_radius
                 ));
-            } else if pose.sky.sun_angular_radius > 0.1 {
-                return Err(format!("sky.sun_angular_radius must be in (0, 0.1], got {}", pose.sky.sun_angular_radius));
             }
         }
     }
