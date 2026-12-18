@@ -871,7 +871,9 @@ Each gives the advice the engine's documentation gives.
   systems. For a package use `cargo fmt -p <package> -- --check`.
 - **GPU tests:** set `MANIFOLD_REQUIRE_GPU=1` on a machine that has a GPU. A GPU test that would
   skip because there is no adapter or the device request failed then fails with the reason
-  instead of printing `skipping ...` and passing. Use the helpers of `manifold_render::test_support`
+  instead of printing `skipping ...` and passing. Before pushing a new GPU test, also run the
+  suite once with `MANIFOLD_NO_GPU=1`, which hides the GPU the way a CI runner without one does:
+  every GPU test must then skip and pass. Use the helpers of `manifold_render::test_support`
   (`gpu_context_or_skip`, `gpu_unavailable`, `cli_failure_is_skip`); do not print your own
   `skipping` line. A device that works but lacks a capability the test needs (timestamp
   queries, 1,024-texel layers, physical shading) still prints `skipping` through `skip_unsupported`

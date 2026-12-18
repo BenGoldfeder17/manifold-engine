@@ -78,6 +78,7 @@ pub use device::{
     required_limits, texture_layers_to_request,
 };
 pub use device::{GPU_TIMESTAMPS_ENV, OPTIONAL_FEATURES, features_to_request, required_features};
+pub use device::{NO_GPU_ENV, no_gpu_from_value};
 pub use env::{
     DEFAULT_PHYSICAL_EV100, EV100_UNITY, EnvUniforms, MIN_PRIMARY_RANGE, MIN_SUN_SHADOW_REACH, PHYSICAL_MAX_RAY_STEPS,
     PHYSICAL_PRIMARY_RANGE, STYL_TO_NITS, STYLISED_PRIMARY_RANGE, SUN_SHADOW_REACH, ev100_to_exposure, gradient_sky_sh,

@@ -164,6 +164,17 @@ pub fn required_features(adapter: &wgpu::Adapter) -> wgpu::Features {
 /// Environment variable that chooses the [`SoftwareGpuPolicy`]: `allow` or `force`.
 pub const SOFTWARE_GPU_ENV: &str = "MANIFOLD_SOFTWARE_GPU";
 
+/// Environment variable that hides every GPU from [`request_adapter`] when set to `1`, so the
+/// call fails as it does on a machine without a hardware GPU. A test aid: `MANIFOLD_NO_GPU=1
+/// cargo test --workspace` on a machine that has a GPU shows what a CI runner without one sees,
+/// so a GPU test that fails there instead of skipping is found before it is pushed.
+pub const NO_GPU_ENV: &str = "MANIFOLD_NO_GPU";
+
+/// Whether a [`NO_GPU_ENV`] value hides the GPU: only `1` (surrounding white space ignored) does.
+pub fn no_gpu_from_value(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
 /// What to do with a software (CPU) adapter such as the Microsoft Basic Render Driver or
 /// llvmpipe. The ray tracer needs minutes per frame there even at 160x90, and some drivers lose
 /// the device outright, so by default a machine without a hardware GPU gets an error.
@@ -210,11 +221,15 @@ pub fn check_adapter_kind(name: &str, device_type: wgpu::DeviceType, policy: Sof
 
 /// Pick the adapter the engine renders with: the fastest hardware GPU `instance` offers (one
 /// that can present to `surface` when given). Software adapters follow
-/// [`SoftwareGpuPolicy::from_env`]; using one prints a warning.
+/// [`SoftwareGpuPolicy::from_env`]; using one prints a warning. With [`NO_GPU_ENV`] set to `1`
+/// it finds no adapter at all.
 pub fn request_adapter(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
 ) -> Result<wgpu::Adapter, String> {
+    if no_gpu_from_value(std::env::var(NO_GPU_ENV).ok().as_deref()) {
+        return Err(format!("no GPU adapter found: {NO_GPU_ENV}=1 hides every adapter"));
+    }
     request_adapter_with_policy(instance, surface, SoftwareGpuPolicy::from_env())
 }
 
@@ -320,6 +335,24 @@ fn create_headless_context_with_caps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only `1` hides the GPU, and the error a hidden GPU gives is one the tests' skip helpers
+    /// recognise as "no GPU" (`test_support::NO_GPU_MESSAGES`), so `MANIFOLD_NO_GPU=1` reproduces a
+    /// CI runner without a GPU.
+    #[test]
+    fn no_gpu_switch_hides_the_gpu_only_for_the_value_one() {
+        assert!(!no_gpu_from_value(None));
+        assert!(!no_gpu_from_value(Some("")));
+        assert!(!no_gpu_from_value(Some("0")));
+        assert!(!no_gpu_from_value(Some("true")));
+        assert!(no_gpu_from_value(Some("1")));
+        assert!(no_gpu_from_value(Some(" 1 ")));
+        let hidden = format!(
+            "no usable GPU adapter for backend {:?}: no GPU adapter found: {NO_GPU_ENV}=1 hides every adapter",
+            BackendPreference::Auto
+        );
+        assert!(crate::test_support::cli_stderr_means_no_gpu(&hidden));
+    }
 
     #[test]
     fn software_gpu_policy_parses_allow_and_force_and_refuses_anything_else() {
