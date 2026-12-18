@@ -65,7 +65,7 @@ fn usage_mentions_the_new_flags() {
 #[test]
 fn bench_runs_a_fixture() {
     if let Err(err) = manifold_render::create_headless_context(manifold_render::BackendPreference::Auto) {
-        eprintln!("skipping bench_runs_a_fixture: {err}");
+        manifold_render::test_support::gpu_unavailable("bench_runs_a_fixture", &err);
         return;
     }
     let (ok, out, err) = run(&[
@@ -96,7 +96,7 @@ fn bench_runs_a_fixture() {
 #[test]
 fn agree_runs_every_fixture() {
     if let Err(err) = manifold_render::create_headless_context(manifold_render::BackendPreference::Auto) {
-        eprintln!("skipping agree_runs_every_fixture: {err}");
+        manifold_render::test_support::gpu_unavailable("agree_runs_every_fixture", &err);
         return;
     }
     let (ok, out, err) = run(&["agree", "--fixture", "all"]);

@@ -86,7 +86,7 @@ fn the_game_knows_the_active_model_from_its_first_step() {
     let ctx = match create_headless_context(stylised.backend) {
         Ok(ctx) => ctx,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     };

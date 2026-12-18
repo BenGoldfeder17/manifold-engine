@@ -732,3 +732,218 @@ fn issue_106_a_cloud_in_front_of_the_sun_dims_it() {
         assert!((unshaded / open_lux - 1.0).abs() < 0.05, "{model:?}: {unshaded} against {open_lux}");
     }
 }
+
+// Issue #105/#106 follow-up: the CPU reference's sun (`ref_sun_from_settings`) is the direct light
+// the renderer writes: the moon in the slot after sunset, and the cloud-dimmed sun or moon.
+
+/// The direct light the renderer wrote for `sky`, as the reference reads it, against what
+/// `ref_sun_from_settings` says. Returns the reference's sun.
+fn assert_reference_sun_matches(sky: &SkySettings, what: &str) -> Option<crate::reference::RefSun> {
+    let mut cache = SkyCache::default();
+    let _ = apply(&mut cache, sky);
+    let renderer = crate::reference::ref_sun_from_sky_frame(&cache.last_info().expect("a frame"));
+    let reference = crate::reference::ref_sun_from_settings(sky);
+    match (renderer, reference) {
+        (None, None) => {}
+        (Some(r), Some(c)) => {
+            for k in 0..3 {
+                assert!((r.dir_root[k] - c.dir_root[k]).abs() < 1.0e-5, "{what}: direction {r:?} against {c:?}");
+                let (a, b) = (r.radiance[k], c.radiance[k]);
+                assert!((a - b).abs() <= 1.0e-4 * a.abs().max(b.abs()), "{what}: radiance {r:?} against {c:?}");
+            }
+            assert!((r.angular_radius - c.angular_radius).abs() < 1.0e-6, "{what}: radius {r:?} against {c:?}");
+        }
+        (r, c) => panic!("{what}: the renderer's sun is {r:?}, the reference's is {c:?}"),
+    }
+    reference
+}
+
+#[test]
+fn reference_sun_matches_the_renderer_by_day() {
+    for model in [SkyModel::Physical, SkyModel::Gradient] {
+        for el in [10.0, 35.0, 80.0] {
+            let mut sky = physical_sky(el);
+            sky.model = model;
+            let sun = assert_reference_sun_matches(&sky, &format!("{model:?} {el} degrees"));
+            assert!(sun.is_some_and(|s| s.radiance[1] > 0.0), "{model:?} {el}: a daytime sun");
+        }
+    }
+}
+
+#[test]
+fn reference_sun_matches_the_renderer_under_clouds() {
+    for model in [SkyModel::Physical, SkyModel::Gradient] {
+        for coverage in [0.0, 0.5, 1.0] {
+            let mut dimmed = 0;
+            let mut clear = None;
+            let mut darkest = f32::MAX;
+            for az in (0..360).step_by(15) {
+                let mut sky = cloudy(model, coverage);
+                sky.sun_dir = dir_from_el_az(40.0, az as f32);
+                let what = format!("{model:?} coverage {coverage} azimuth {az}");
+                let sun =
+                    assert_reference_sun_matches(&sky, &what).expect("the sun is up and the clouds let some through");
+                let shade = crate::clouds::light_shade(&sky.clouds, sky.sun_dir);
+                darkest = darkest.min(shade);
+                let mut open = sky;
+                open.clouds.shade_sun = false;
+                let full = crate::reference::ref_sun_from_settings(&open).unwrap();
+                let ratio = sun.radiance[1] / full.radiance[1];
+                assert!((ratio - shade).abs() < 1.0e-4, "{what}: the reference sun is dimmed by {ratio}, not {shade}");
+                if shade < 0.999 {
+                    dimmed += 1;
+                } else {
+                    clear = Some(az);
+                }
+            }
+            match coverage {
+                0.0 => assert_eq!(dimmed, 0, "{model:?}: no coverage, no dimming"),
+                1.0 => assert!(darkest < 0.3, "{model:?}: an overcast sky dims the sun to {darkest}"),
+                _ => assert!(dimmed > 0 && clear.is_some(), "{model:?}: half cover dims some directions ({dimmed})"),
+            }
+        }
+    }
+}
+
+#[test]
+fn reference_sun_matches_the_renderer_in_twilight() {
+    for el in [8.0, 2.0, 0.8, 0.5, -0.5, -4.0, -8.0] {
+        let sky = physical_sky(el);
+        let sun = assert_reference_sun_matches(&sky, &format!("twilight {el} degrees"));
+        assert_eq!(sun.is_some(), el > 0.6, "{el}: the sun is the direct light only above z = 0.01 (0.573 degrees)");
+    }
+}
+
+#[test]
+fn reference_sun_matches_the_renderer_at_night_with_a_moon() {
+    // The moon takes the slot once the sun is down ...
+    for (sun_el, moon_el) in [(-8.0, 50.0), (-40.0, 20.0), (-1.0, 70.0)] {
+        let sky = moonlit(sun_el, moon_el);
+        let moon = assert_reference_sun_matches(&sky, &format!("moon {moon_el}, sun {sun_el}")).expect("moonlight");
+        let want = dir_from_el_az(moon_el, 140.0);
+        for k in 0..3 {
+            assert!((moon.dir_root[k] - want[k]).abs() < 1.0e-5, "the reference sun is the moon: {moon:?}");
+        }
+        assert!((moon.angular_radius - 0.0045).abs() < 1.0e-6, "{moon:?}");
+    }
+    // ... and the moon under a cloud is dimmed like the sun is.
+    let mut clouded = moonlit(-8.0, 50.0);
+    clouded.clouds.coverage = 1.0;
+    let mut dimmed = 0;
+    for az in (0..360).step_by(20) {
+        clouded.moon.dir = dir_from_el_az(50.0, az as f32);
+        let moon = assert_reference_sun_matches(&clouded, &format!("clouded moon, azimuth {az}"));
+        let open =
+            SkySettings { clouds: manifold_core::world::CloudLayer { shade_sun: false, ..clouded.clouds }, ..clouded };
+        if let (Some(m), Some(o)) = (moon, crate::reference::ref_sun_from_settings(&open)) {
+            dimmed += usize::from(m.radiance[1] < 0.9 * o.radiance[1]);
+        }
+    }
+    assert!(dimmed > 0, "some moon directions lie behind cloud");
+    // A moon that is off, or below the horizon, leaves no direct light; by day the sun wins.
+    let mut off = moonlit(-8.0, 50.0);
+    off.moon.enabled = false;
+    assert!(assert_reference_sun_matches(&off, "moon off").is_none());
+    assert!(assert_reference_sun_matches(&moonlit(-8.0, -10.0), "moon below the horizon").is_none());
+    let day = assert_reference_sun_matches(&moonlit(35.0, 50.0), "sun and moon up").unwrap();
+    let sun_only = assert_reference_sun_matches(&physical_sky(35.0), "sun").unwrap();
+    assert_eq!(day.dir_root, sun_only.dir_root);
+}
+
+// The reference sun and the renderer's direct light also agree where the renderer's own rules
+// differ from a plain reading of the settings: the sun height at which the moon takes over and
+// the shaders drop the sun, the clamp of the angular radius, and settings that are not usable.
+
+#[test]
+fn reference_sun_hands_over_to_the_moon_at_the_renderers_sun_height() {
+    // `environment.rs`: the moon takes the slot when the sun's z is at or below 0.01, which is a
+    // sun 0.573 degrees up; the sun itself is the light just above it.
+    let low = 0.5f32.to_radians().sin();
+    assert!(low < crate::environment::DIRECT_LIGHT_MIN_Z, "0.5 degrees is inside the band");
+    for sun_el in [0.3, 0.5] {
+        let moon = assert_reference_sun_matches(&moonlit(sun_el, 50.0), &format!("moon, sun at {sun_el} degrees"))
+            .expect("moonlight");
+        let want = dir_from_el_az(50.0, 140.0);
+        for k in 0..3 {
+            assert!((moon.dir_root[k] - want[k]).abs() < 1.0e-5, "{sun_el}: the light is the moon: {moon:?}");
+        }
+    }
+    let sun = assert_reference_sun_matches(&moonlit(0.7, 50.0), "moon, sun at 0.7 degrees").expect("the sun");
+    assert!((sun.dir_root[2] - 0.7f32.to_radians().sin()).abs() < 1.0e-5, "the sun above the band: {sun:?}");
+}
+
+#[test]
+fn reference_sun_drops_a_sun_the_shaders_drop() {
+    // A sun with z in (0, 0.01] and no moon: the uniforms carry it, the light shaders do not use it.
+    for model in [SkyModel::Physical, SkyModel::Gradient] {
+        for el in [0.3, 0.5] {
+            let mut sky = physical_sky(el);
+            sky.model = model;
+            let mut cache = SkyCache::default();
+            let u = apply(&mut cache, &sky);
+            assert!(u.sun_dir_radius[2] > 0.0 && u.sun_dir_radius[2] <= 0.01, "{model:?} {el}: {:?}", u.sun_dir_radius);
+            let sun = assert_reference_sun_matches(&sky, &format!("{model:?} sun at {el} degrees"));
+            assert!(sun.is_none(), "{model:?} {el}: the reference lights with a sun the shaders drop: {sun:?}");
+        }
+        let mut sky = physical_sky(0.8);
+        sky.model = model;
+        assert!(assert_reference_sun_matches(&sky, "just above the band").is_some());
+    }
+}
+
+#[test]
+fn reference_sun_uses_the_renderers_radius_clamps() {
+    // Physical shading clamps to [1e-4, 0.2] (non-finite: 0.00465); the gradient sun block to
+    // [1e-4, 0.5] (non-positive or non-finite: 0.00465).
+    let cases = [
+        (SkyModel::Physical, 0.15, 0.15),
+        (SkyModel::Physical, 0.5, 0.2),
+        (SkyModel::Physical, -1.0, 1.0e-4),
+        (SkyModel::Physical, f32::NAN, 0.00465),
+        (SkyModel::Gradient, 0.15, 0.15),
+        (SkyModel::Gradient, 0.3, 0.3),
+        (SkyModel::Gradient, 0.9, 0.5),
+        (SkyModel::Gradient, -1.0, 0.00465),
+        (SkyModel::Gradient, f32::NAN, 0.00465),
+    ];
+    for (model, radius, want) in cases {
+        let mut sky = physical_sky(40.0);
+        sky.model = model;
+        sky.sun_angular_radius = radius;
+        let sun = assert_reference_sun_matches(&sky, &format!("{model:?} radius {radius}")).expect("a sun");
+        assert!((sun.angular_radius - want).abs() <= 1.0e-6, "{model:?} radius {radius}: {}", sun.angular_radius);
+    }
+    // The moon's radius too (the moon is clamped like the sun).
+    let mut moon = moonlit(-10.0, 50.0);
+    moon.moon.angular_radius = 0.15;
+    let light = assert_reference_sun_matches(&moon, "wide moon").expect("moonlight");
+    assert!((light.angular_radius - 0.15).abs() <= 1.0e-6, "{}", light.angular_radius);
+}
+
+#[test]
+fn reference_sun_substitutes_the_defaults_the_renderer_does() {
+    // A negative or non-finite lux is the default lux in the renderer, not "no sun"; zero is off.
+    for model in [SkyModel::Physical, SkyModel::Gradient] {
+        for lux in [-5.0, f32::NAN, f32::INFINITY] {
+            let mut sky = physical_sky(40.0);
+            sky.model = model;
+            sky.sun_illuminance_lux = lux;
+            let sun = assert_reference_sun_matches(&sky, &format!("{model:?} lux {lux}"));
+            assert!(sun.is_some_and(|s| s.illuminance() > 10_000.0), "{model:?} lux {lux}: {sun:?}");
+        }
+        let mut off = physical_sky(40.0);
+        off.model = model;
+        off.sun_illuminance_lux = 0.0;
+        assert!(assert_reference_sun_matches(&off, "zero lux").is_none());
+    }
+    // A zero or non-finite sun direction: the physical model takes the default direction, the
+    // gradient sun block straight up (non-finite: the default direction).
+    for model in [SkyModel::Physical, SkyModel::Gradient] {
+        for dir in [[0.0; 3], [f32::NAN, 0.0, 1.0]] {
+            let mut sky = physical_sky(40.0);
+            sky.model = model;
+            sky.sun_dir = dir;
+            let _ = assert_reference_sun_matches(&sky, &format!("{model:?} sun_dir {dir:?}"));
+        }
+    }
+}

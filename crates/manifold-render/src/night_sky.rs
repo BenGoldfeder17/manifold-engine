@@ -108,7 +108,11 @@ impl NightKey {
 /// horizon.
 pub(crate) fn moon_direct(atm: &Atmosphere, moon: &MoonSettings) -> Option<(PhysicalSun, f32)> {
     let key = moon_key(moon)?;
-    let radius = if moon.angular_radius.is_finite() { moon.angular_radius.clamp(1.0e-4, 0.2) } else { 0.0045 };
+    let radius = if moon.angular_radius.is_finite() {
+        moon.angular_radius.clamp(1.0e-4, crate::environment::PHYSICAL_SUN_RADIUS_MAX)
+    } else {
+        0.0045
+    };
     let mut s = atm.sun(key.dir, key.lux, radius);
     if s.illuminance_lux <= 0.0 {
         return None;

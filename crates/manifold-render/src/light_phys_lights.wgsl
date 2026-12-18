@@ -408,12 +408,15 @@ fn phys_dynamic_lights(
   rough: f32,
   t: f32,
   include_shadowed: bool,
-  // Thin-sheet translucency (0..1): a light behind the surface adds this share of its diffuse.
+  // Thin-sheet translucency (0..1): a light in front adds `1 - trans` of its diffuse and specular,
+  // a light behind the surface adds `trans` of its irradiance over pi to `through`.
   trans: f32,
   // Subsurface class (0 = none): the diffuse response of a light in front (`subsurface_response`).
   sss: u32,
   // Receiver-to-light distance floor in cells (0 = none; `VIEW_MODEL_MIN_LIGHT_DIST` for view models).
   min_dist_cells: f32,
+  // Light from behind a translucent sheet (see `trans`); the caller adds it (`pp_add_through`).
+  through: ptr<function, vec3<f32>>,
 ) -> LightAcc {
   var acc = LightAcc(vec3<f32>(0.0), vec3<f32>(0.0));
   let min_d2 = MIN_LIGHT_DIST_M * MIN_LIGHT_DIST_M;
@@ -428,7 +431,7 @@ fn phys_dynamic_lights(
       let d_m = t * METRES_PER_CELL;
       let win = point_window(t, max(u.sky_horizon.w, 1.0));
       let intensity = u.flash_color_cd.rgb * max(u.flash_color_cd.w, 0.0);
-      let irr = intensity * (cone * win / max(d_m * d_m, floor_d2));
+      let irr = intensity * (cone * win / max(d_m * d_m, floor_d2)) * (1.0 - trans);
       let ndl = max(dot(shade_n, view_dir), 0.0);
       acc.diff = acc.diff + irr * (subsurface_response(ndl, sss) / PI);
       acc.spec = acc.spec + irr * brdf_spec(shade_n, view_dir, view_dir, f0, rough);
@@ -452,8 +455,8 @@ fn phys_dynamic_lights(
     let ldir = lv / dist;
     let ndl_raw = dot(shade_n, ldir);
     let ndl = max(ndl_raw, 0.0);
-    let through = ndl_raw < 0.0 && trans > 0.0;
-    if (ndl <= 0.0 && !through) { continue; }
+    let behind = ndl_raw < 0.0 && trans > 0.0;
+    if (ndl <= 0.0 && !behind) { continue; }
     let shape = dl.cell_flags.y & LIGHT_FLAG_SHAPE_MASK;
     let has_emit_cos = shape == LIGHT_SHAPE_RECT || shape == LIGHT_SHAPE_DISC;
     let n_len2 = dot(dl.spot_dir_cos.xyz, dl.spot_dir_cos.xyz);
@@ -474,12 +477,13 @@ fn phys_dynamic_lights(
     // `unified_light_irradiance` divides by max(d^2, MIN_LIGHT_DIST_M^2); raise that floor.
     let d2_m = max(dist * dist * (METRES_PER_CELL * METRES_PER_CELL), min_d2);
     let irr_f = irr * (d2_m / max(d2_m, floor_d2));
-    if (through) {
-      acc.diff = acc.diff + irr_f * (trans * -ndl_raw / PI);
+    if (behind) {
+      *through = *through + irr_f * (trans * -ndl_raw / PI);
       continue;
     }
-    acc.diff = acc.diff + irr_f * (subsurface_response(ndl, sss) / PI);
-    acc.spec = acc.spec + irr_f * brdf_spec(shade_n, view_dir, ldir, f0, rough);
+    let irr_front = irr_f * (1.0 - trans);
+    acc.diff = acc.diff + irr_front * (subsurface_response(ndl, sss) / PI);
+    acc.spec = acc.spec + irr_front * brdf_spec(shade_n, view_dir, ldir, f0, rough);
   }
   return acc;
 }

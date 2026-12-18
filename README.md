@@ -167,6 +167,7 @@ manifold-engine/
 ├── AGENTS.md                         # Instructions & verification playbook for LLM coding agents
 ├── CLAUDE.md                         # Entry pointer to AGENTS.md
 ├── docs/ARCHITECTURE.md              # Deep technical contracts, math, shaders & upscaler notes
+├── docs/UPGRADING.md                 # Upgrade notes: compile breaks, changed defaults and looks, known limits
 ├── docs/AUDIO.md                     # Game author's guide to scores, sound palettes & emitters
 ├── assets/                           # 837-file Starter Content Pack (.glb, .toml, .png, .wav)
 │   ├── meshes/                       # 200 multi-genre 3D glTF 2.0 .glb models (24 articulated NPCs/creatures)

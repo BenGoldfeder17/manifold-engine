@@ -21,7 +21,9 @@ impl GameSession {
     /// from the floor to the agent's head, low ones included, because
     /// `PhysicsWorld::separate_npc_from_blockers` stops an NPC at every such body that is not
     /// wholly below its feet or above its head: an agent moved against
-    /// `PhysicsWorld::npc_blockers` is not sent into one, however low. A goal on a body is not
+    /// `PhysicsWorld::npc_blockers` is not sent into one, however low or thin (except on the
+    /// short legs from `from` to the first grid node and from the last one to `to`, which
+    /// `find_path` tests only at the node). A goal on a body is not
     /// reached: target a free spot beside it, or set `NavOptions::allow_partial`.
     ///
     /// The poses' yaw and mirror are not used. For other obstacle rules call `find_path`

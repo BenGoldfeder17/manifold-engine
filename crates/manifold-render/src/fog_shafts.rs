@@ -7,8 +7,12 @@
 //! sun (or moon) above the horizon, ray quality `High` or `Ultra`, and
 //! [`crate::RenderConfig::fog_shafts`]. Otherwise the resolve pass is handed a single white texel
 //! and applies fog exactly as it did before this pass existed. Its GPU time is counted in
-//! `PassId::Probe`. Its pipeline is compiled the first time a frame needs the pass, not when the
-//! physical pipelines are prepared, so a renderer that never shows shafts never compiles it.
+//! `PassId::Probe`. Its pipeline (the whole physical light shader a second time) is compiled
+//! with the other physical pipelines in [`crate::Renderer::prepare_physical`] when the settings
+//! mean the pass will be used ([`config_wants`]: physical shading, [`crate::RenderConfig::fog_shafts`]
+//! and ray quality `High` or `Ultra`), so the first frame with fog does not hitch; otherwise it is
+//! compiled the first time a frame needs the pass, and a renderer that never shows shafts (stylised
+//! shading, `Low` quality, `fog_shafts` off) never compiles it.
 //!
 //! Besides surfaces, it traces the pixels the light pass fogs itself: far misses (out to the view
 //! range) and sky below the horizon past an open world's edge; the resolve pass then takes the
@@ -70,11 +74,22 @@ fn fog_shaft_size(render_size: (u32, u32)) -> (u32, u32) {
     (render_size.0.max(1).div_ceil(FOG_SHAFT_BLOCK), render_size.1.max(1).div_ceil(FOG_SHAFT_BLOCK))
 }
 
+/// Whether `config` alone means the pass is used by frames that have fog with a sun glow: physical
+/// shading, [`crate::RenderConfig::fog_shafts`], ray quality `High` or `Ultra`, no debug view
+/// (the part of [`FogShafts::wanted`] that does not depend on the scene). The pipeline is built
+/// ahead of the first frame when this holds.
+pub(crate) fn config_wants(config: &crate::RenderConfig) -> bool {
+    config.shading == ShadingModel::Physical
+        && config.fog_shafts
+        && matches!(config.quality, RayQuality::High | RayQuality::Ultra)
+        && config.debug_view == DebugView::None
+}
+
 /// The shader's test for a direct light that can cast shafts: `sun_root().z > 0.01` (the light
 /// pass cuts the direct sun at the same height).
 fn sun_is_up(dir: [f32; 3]) -> bool {
     let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
-    len > 1.0e-6 && dir[2] / len > 0.01
+    len > 1.0e-6 && dir[2] / len > crate::environment::DIRECT_LIGHT_MIN_Z
 }
 
 fn shaft_texture(
@@ -308,6 +323,13 @@ impl FogShafts {
 }
 
 impl crate::Renderer {
+    /// Whether the fog-shafts pipeline is compiled (by [`crate::Renderer::prepare_physical`] when
+    /// the settings mean the pass will be used, else by the first frame that runs it).
+    #[doc(hidden)]
+    pub fn fog_shafts_pipeline_ready(&self) -> bool {
+        self.fog_shafts.pipelines.is_some()
+    }
+
     /// Whether the fog-shafts pass ran in the last frame (physical shading, fog with a sun glow,
     /// the sun or moon up, quality `High` or `Ultra`, and `RenderConfig::fog_shafts`).
     #[doc(hidden)]

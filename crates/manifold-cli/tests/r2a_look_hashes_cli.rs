@@ -48,13 +48,7 @@ fn one_fixture_to_a_file() {
         .expect("run manifold");
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
-        let lower = stderr.to_ascii_lowercase();
-        if lower.contains("no usable gpu adapter")
-            || lower.contains("adapter")
-            || lower.contains("software")
-            || lower.contains("gpu")
-        {
-            eprintln!("skipping one_fixture_to_a_file: {stderr}");
+        if manifold_render::test_support::cli_failure_is_skip("one_fixture_to_a_file", &stderr) {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }

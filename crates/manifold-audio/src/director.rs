@@ -6,7 +6,8 @@
 //! (stems live in fixed arrays, states / clips / parameters are referenced by index). Name
 //! lookups, clip resolution and boundary computation run on the game thread when a request is
 //! made; the callback only compares the frame counter with precomputed frames and moves
-//! prebuilt values.
+//! prebuilt values. The exception is a stem whose clip is kept compressed
+//! ([`crate::VorbisClip`]): reading it decodes a block when it reaches one, which allocates.
 
 use crate::compressed::StoredClip;
 use crate::score::{

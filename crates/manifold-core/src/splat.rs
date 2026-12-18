@@ -12,8 +12,11 @@ use crate::gpu::{GpuCell, unpack_uv_origin};
 use crate::world::Cell;
 use serde::{Deserialize, Serialize};
 
-/// Noise seeds of the two splat layers (WGSL `SPLAT_SEED_A` / `SPLAT_SEED_B`).
-const SEEDS: [u32; 2] = [0x0053_504C, 0x0053_504D];
+/// Seed of the border noise of splat layers (WGSL `SPLAT_SEED`): a layer of material `m` uses
+/// `SEED + 2 m` (its second octave `^ 0x9E37`), so the noise belongs to the material and not to
+/// the layer slot. A material that sits in layer 0 of one cell and layer 1 of its neighbour then
+/// meets itself across their shared edge.
+const SEED: u32 = 0x0053_5000;
 
 /// Seed of the material heights (WGSL `SPLAT_HEIGHT_SEED`): material `m` uses `SEED + 2 m` and
 /// `SEED + 2 m + 1` for its two octaves.
@@ -46,7 +49,17 @@ fn is_zero(v: &f32) -> bool {
 /// cell grid, and is irregular. Layer 0 lies over the cell's `floor_mat` and layer 1 over both:
 /// with layer weights `a` and `b` the floor is `(1 - a)(1 - b)` `floor_mat`, `a (1 - b)`
 /// `mats[0]` and `b` `mats[1]`. Neighbouring cells that give a shared corner the same weight
-/// meet without a jump. A layer whose four weights are 0 is unused.
+/// meet without a jump when they stack their materials in the same order, whichever slot a
+/// material sits in (the border noise is seeded by the layer's material, not its slot):
+/// `paint_floor_splat` always stacks two painted materials in the same order on both sides. Two
+/// cells that hold the same two materials in opposite orders (only hand-built or loaded
+/// `floor_splat` values can) do not meet, because layer 1 lies over layer 0. The other exception
+/// is the three-material limit: a cell
+/// holds two layers, and when a third material is painted each cell drops the lighter of its two
+/// by its own corner weights, so neighbours can drop different materials and the dropped one,
+/// where it still has weight on the shared edge, ends there in a seam on the cell grid. Keep to
+/// two painted materials per cell (plus `floor_mat`) where borders must be seamless. A layer
+/// whose four weights are 0 is unused.
 ///
 /// Layer 1 may instead be a straight line layer ([`FloorLine`], `line`): a road's edge or a
 /// strip narrower than a cell (a trail, a creek bed), always on top of layer 0. `sharpness`,
@@ -301,13 +314,14 @@ fn world_vnoise(w: [f32; 2], spacing: f32, seed: u32) -> f32 {
 /// which height-based splat blending compares ([`FloorSplat::height_blend`]; WGSL
 /// `floor_mat_height`). Two octaves of value noise, 0.5 m and 12.5 cm apart, seeded by the
 /// material id: every material has its own field, continuous across cells and repeating every
-/// 256 cells. It is not read from image overrides, so CPU queries match the screen exactly.
+/// 256 cells. It is not read from image overrides, so CPU queries match the screen to float rounding.
 pub fn floor_material_height(mat: u8, w: [f32; 2]) -> f32 {
     let seed = HEIGHT_SEED + 2 * mat as u32;
     0.65 * world_vnoise(w, 0.25, seed) + 0.35 * world_vnoise(w, 0.0625, seed + 1)
 }
 
-/// Weight `0..=1` of one splat layer at cell-local `p` (WGSL `splat_layer_t`). `dh` is the
+/// Weight `0..=1` of one splat layer at cell-local `p` (WGSL `splat_layer_t`); `seed` is the
+/// noise seed of the layer's material (`SEED + 2 m`). `dh` is the
 /// height-blend strength times the height of the layer's material less the height under it.
 fn layer_t(g: &GpuCell, word: u32, p: [f32; 2], seed: u32, dh: f32) -> f32 {
     if word == 0 {
@@ -368,14 +382,14 @@ pub fn unpack_floor_weights(g: &GpuCell, p: [f32; 2]) -> [(u8, f32); 3] {
             h_a = floor_material_height(ma, wuv);
             dha = strength * (h_a - h_base);
         }
-        let ta = layer_t(g, y, p, SEEDS[0], dha);
+        let ta = layer_t(g, y, p, SEED + 2 * ma as u32, dha);
         let tb = if x & 0x100 != 0 {
             let mut dhb = 0.0;
             if strength > 0.0 {
                 // Layer 1 lies over floor_mat and layer 0 as mixed so far.
                 dhb = strength * (floor_material_height(mb, wuv) - (h_base * (1.0 - ta) + h_a * ta));
             }
-            layer_t(g, z, p, SEEDS[1], dhb)
+            layer_t(g, z, p, SEED + 2 * mb as u32, dhb)
         } else {
             unpack_line_t(z, p)
         };
@@ -416,8 +430,10 @@ impl Cell {
 
     /// The floor materials drawn at cell-local floor point `p` (`0..1` on both axes) with their
     /// weights, which sum to 1: `floor_mat` first, then the splat's two layers
-    /// (`Cell::floor_splat`) or the floor blend's material (`Cell::floor_blend`). Exactly what
-    /// primary rays draw (the same quantised values and the same noise as the shader). Use it for
+    /// (`Cell::floor_splat`) or the floor blend's material (`Cell::floor_blend`). What
+    /// primary rays draw, to float rounding: the same quantised values and the same noise as the
+    /// shader, but the GPU evaluates `cos`, `smoothstep` and the rest in its own arithmetic, so
+    /// within a hair of a border the answer can differ from the pixel. Use it for
     /// footstep sounds, tracks or any game logic that should follow the visible ground;
     /// the engine's own physics and footsteps use `floor_mat`.
     pub fn floor_material_weights(&self, p: [f32; 2]) -> [(u8, f32); 3] {

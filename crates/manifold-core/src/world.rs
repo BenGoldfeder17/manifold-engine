@@ -931,6 +931,20 @@ pub enum LightUnits {
     /// Luminous intensity in candela (cd = lm/sr); `color` is linear RGB.
     Candela = 1,
     /// Total luminous flux in lumens (lm), converted to axial candela per shape; `color` is linear RGB.
+    /// A point or sphere gives `lm / 4 pi` cd, a one-sided rect or disc `lm / pi`, a two-sided one
+    /// `lm / 2 pi`.
+    ///
+    /// The divisor is the shape's whatever the cone, so a spot light keeps the candela of the
+    /// unspotted light it is cut from: narrowing the cone darkens the scene around the beam but
+    /// not the beam, and the beam carries only part of the stated lumens. A spot (`spot_cos` =
+    /// `c > 0.01`) ramps up from `c` to `c2 = min(c + 0.12, 0.999)` (a smoothstep in the cosine
+    /// from the spot axis; a rect or disc is a spot about its normal). Far from the source:
+    /// - point or sphere: the beam carries `(2 - c - c2) / 4` of the lumens, and a beam of flux
+    ///   `F` needs `F / (pi (2 - c - c2))` cd ([`LightUnits::Candela`]), which is
+    ///   `F / (2 pi (0.94 - c))` for `c <= 0.879`;
+    /// - rect or disc: with `k = 1 - c2^2 + (c2 - c) (c + 0.7 (c2 - c))`, the beam carries `k` of
+    ///   the lumens of a one-sided emitter and `k / 2` of a two-sided one (the spot cuts off its
+    ///   back face), and a beam of flux `F` needs `F / (pi k)` cd.
     Lumens = 2,
 }
 
@@ -1067,7 +1081,10 @@ impl DynamicLightDef {
         self
     }
 
-    /// Make it a spot light along `dir` (in `cell`'s chart) with outer-cone cosine `cos`.
+    /// Make it a spot light along `dir` (in `cell`'s chart) whose beam starts at cosine `cos` and
+    /// reaches full strength at `min(cos + 0.12, 0.999)`. The intensity is unchanged: a light
+    /// given in lumens keeps the candela of the unspotted light, so its beam carries only part of
+    /// the lumens (how much, and the candela for a given beam flux: [`LightUnits::Lumens`]).
     pub fn with_spot(mut self, dir: [f32; 3], cos: f32) -> Self {
         self.spot_dir = dir;
         self.spot_cos = cos;

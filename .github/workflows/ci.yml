@@ -35,7 +35,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Format check
-        run: cargo fmt --all --check
+        # Package by package: `cargo fmt --all` overflows the Windows command-line limit on long paths.
+        shell: bash
+        run: bash tools/fmt-check.sh
 
       - name: Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings

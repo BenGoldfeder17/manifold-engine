@@ -8,7 +8,10 @@
 //!   [`crate::gltf_mesh::MeshImportOptions`]) is written in its authored coordinates and units,
 //!   the root only changing Z-up to Y-up where needed. Either way, importing the file with the
 //!   mesh's own options ([`MeshAsset::import`]) reproduces the same posed mesh, and for the
-//!   second kind [`MeshAsset::authored_to_local`] keeps mapping the original authored points;
+//!   second kind [`MeshAsset::authored_to_local`] keeps mapping the original authored points. The
+//!   one exception is [`MeshAsset::sizing_bounds`]: the file does not record it, and the importer
+//!   always measures over the animation, so a mesh sized with [`crate::MeshBounds::RestPose`]
+//!   whose clips leave the rest box re-imports with another scale or grounding;
 //! - every mesh part as its own node (child of the part's node, in part order), split into
 //!   primitives by material;
 //! - one material per distinct (roughness, metallic, emission, texture, mesh material) with
@@ -179,7 +182,8 @@ pub fn export_glb(asset: &MeshAsset) -> Vec<u8> {
     // A mesh built in engine space with the default sizing is written normalised:
     // glTF Y-up <- (scale * (P * p + offset)). Every other mesh is written in its authored
     // coordinates (the root only changes Z-up to Y-up when needed), so re-importing with
-    // `asset.import` gives the same mesh and the authored origin and units survive.
+    // `asset.import` gives the same mesh and the authored origin and units survive (except that
+    // `sizing_bounds` is not recorded: see the module docs).
     let s = asset.norm_scale;
     let o = asset.norm_offset;
     let norm: Mat4 = if asset.coord_space == CoordSpace::ManifoldZUp && asset.import.is_default_sizing() {

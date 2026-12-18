@@ -372,14 +372,16 @@ pub struct CharacterController {
     pub health: f32,
     pub max_health: f32,
     pub stamina: f32,
-    /// Flashlight charge, `0..=1`. While the flashlight is on and [`CharacterController::battery_drains`]
-    /// is `true` it falls by [`CharacterController::battery_drain`] per second, and the light
-    /// switches itself off when it reaches 0. The engine never recharges it; a game writes it.
+    /// Flashlight charge, `0..=1`. While the flashlight is on and uses the battery
+    /// ([`CharacterController::battery_drains`] is `true` and [`CharacterController::battery_drain`]
+    /// is finite and positive) it falls by `battery_drain` per second, and the light switches
+    /// itself off when it reaches 0. The engine never recharges it; a game writes it.
     pub battery: f32,
     /// Fraction of a full battery the flashlight uses per second while it is on (default
     /// [`DEFAULT_BATTERY_DRAIN`] = 0.010: a full battery lasts 100 s; 0.0025 makes it last 400 s).
     /// A rate that is not finite and positive (0, negative, NaN, infinite) uses nothing and never
-    /// charges. A new controller (level load) starts at the default: set it again in
+    /// charges, and the light is then never switched off by the engine, also at charge 0 (as
+    /// with `battery_drains = false`). A new controller (level load) starts at the default: set it again in
     /// `on_level_loaded`. A new guest copies player 0's.
     pub battery_drain: f32,
     /// Whether the flashlight uses the battery at all (default `true`). With `false` the battery
@@ -846,7 +848,14 @@ pub struct ExtraMesh {
     /// pose, through portals ([`GameSession::view_distances`]); the mesh's own size is not
     /// added, so give large meshes a larger distance. A culled entry is gone for every ray of
     /// that view: it casts no shadow and is in no reflection. The count of entries culled in the
-    /// last frame built is [`GameSession::last_extra_meshes_culled`].
+    /// last frame built is [`GameSession::last_extra_meshes_culled`]. The flood that measures
+    /// the distances stops at [`VIEW_DISTANCE_MAX_CELLS`] (16,384) cell images, breadth first by
+    /// portal steps: an entry in a cell left out by that cap counts as beyond the distance and
+    /// is culled even when it is within it (a mesh LOD chain falls to its last level for it too).
+    /// In an open grid about `pi * distance^2` cells lie within the distance, so the cap bites
+    /// from a distance of about 70 cells. A game with a larger world keeps its distances below
+    /// that, or culls by its own measure (`cull_distance: 0.0`, and it leaves such entries out
+    /// of the list itself).
     pub cull_distance: f32,
     /// Follow the mesh's LOD chain (`AssetRegistry::set_mesh_lods`, `lods` in `assets.toml`):
     /// draw the level that applies at the distance from the view's camera (default `true`).
@@ -3708,8 +3717,10 @@ impl GameSession {
                 gain: 0.55,
             });
         }
-        if self.player.flashlight_on && self.player.battery_drains {
-            let rate = self.player.effective_battery_drain();
+        // Only a light that uses the battery (draining on, a finite positive rate) runs it down
+        // and is switched off by it.
+        let rate = self.player.effective_battery_drain();
+        if self.player.flashlight_on && rate > 0.0 {
             self.player.battery = (self.player.battery - dt * rate).max(0.0);
             if self.player.battery <= 0.0 {
                 self.player.flashlight_on = false;

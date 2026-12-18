@@ -10,8 +10,9 @@
 //!   low-pass stretched by `step` and evaluated at the read position, so the clip is band-limited
 //!   to what the output can carry before frames are skipped: cutoff at [`SINC_CUTOFF`] of the
 //!   output's Nyquist frequency, [`SINC_ZEROS`] zero crossings (output frames) on each side, about
-//!   `8 * step` clip frames per read and at most [`MAX_TAPS`] (above a step of 4 the kernel is
-//!   compressed to fit, so its cutoff rises with the step).
+//!   `8 * step` clip frames per read and at most [`MAX_TAPS`] (above a step of 6, which only a
+//!   clip rate above the output rate reaches, the kernel is compressed to fit, so its cutoff
+//!   rises with the step).
 //! - Between a step of 1 and `1 + STEP_BLEND` the two reads are crossfaded, so a pitch sweep
 //!   through 1 has no jump in tone.
 //!
@@ -37,9 +38,11 @@ const SINC_RES: usize = 256;
 /// Table length: the kernel from 0 to `SINC_ZEROS` output frames, plus two zero entries so a
 /// lookup at or just past the end reads 0 without a branch.
 const SINC_TABLE_LEN: usize = SINC_ZEROS * SINC_RES + 2;
-/// Most clip frames one read sums (a step of 4, the highest pitch at a matching rate, at
-/// `SINC_ZEROS` crossings on each side).
-const MAX_TAPS: usize = 32;
+/// Most clip frames one read sums: a step of 6 at `SINC_ZEROS` crossings on each side. A one-shot
+/// at the highest pitch (4) with the most pitch variation (a rate of 1.35) reads a clip at the
+/// device's rate at a step of 5.4, and a 44.1 kHz clip on an 8 kHz device is at 5.5; only clips
+/// whose rate is above the device's go further.
+const MAX_TAPS: usize = 48;
 /// Width (in step) of the crossfade from the Hermite read to the low-passed read above a step of 1.
 const STEP_BLEND: f64 = 0.05;
 

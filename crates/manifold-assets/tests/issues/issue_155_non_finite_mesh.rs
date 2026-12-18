@@ -156,7 +156,7 @@ fn what_validate_does_not_check_still_loads() {
     m.animations.push(bend_clip("unused", 99, 1.0, 1.0));
     m.animations[1].channels[0].times.clear();
     m.animations[1].channels[0].times.push(f32::NAN);
-    m.refresh();
+    m.refresh().unwrap();
     assert!(m.validate().is_ok(), "{:?}", m.validate());
     AssetRegistry::empty().add_mesh(m, false).unwrap();
 }

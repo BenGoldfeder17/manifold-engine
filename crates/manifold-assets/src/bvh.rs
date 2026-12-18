@@ -1829,7 +1829,8 @@ pub struct CpuMeshHit {
     pub t: f32,
     /// Shading normal in the cell chart, facing the ray.
     pub normal: [f32; 3],
-    /// sRGB-encoded base colour factor of the triangle, times the instance's tint.
+    /// sRGB-encoded base colour factor at the hit (per vertex where the triangle has vertex
+    /// colours, [`GpuMeshTri::color_at`]), times the instance's tint.
     pub albedo: [f32; 3],
     pub rough: f32,
     pub emissive: f32,
@@ -2211,12 +2212,13 @@ fn cpu_ray_instances(
                     Some((_, n_local)) => to_cell(n_local),
                     None => shading_normal_facing(tri, u, v, ray_d, to_cell),
                 };
-                let rgba = unpack_rgba8(tri.rgba);
+                // Per vertex where the triangle has vertex colours, as `mesh_tri_color` on the GPU.
+                let rgb = tri.color_at(u, v);
                 let (rough, emissive) = unpack_rough_emit(tri.rough_emit);
                 best = Some(CpuMeshHit {
                     t: t_hit,
                     normal,
-                    albedo: crate::inst_tint::tinted_rgb(inst, [rgba[0], rgba[1], rgba[2]]),
+                    albedo: crate::inst_tint::tinted_rgb(inst, rgb),
                     rough,
                     emissive,
                     inst_idx: inst_i as u32,
@@ -2287,6 +2289,115 @@ const EMISSIVE_HOLLOW_MEAN_COS: f64 = -0.25;
 /// centroid below which its plane counts as passing through the centroid (a crossed card), so it
 /// does not vote in the hollow-shell test.
 const EMISSIVE_CARD_MAX_COS: f32 = 0.5;
+/// Share of the directions from the centroid (weighted by solid angle) that the faces voting
+/// inward must block, beyond which a shell the vote calls hollow is an enclosure. One plane
+/// never blocks more than half.
+const EMISSIVE_ENCLOSURE_COVERAGE: f32 = 0.5;
+/// Distance from the emitter's centroid to an inward-voting triangle's plane, as a share of the
+/// emitter's circumscribing radius, below which the triangle blocks no direction in the coverage
+/// test (seen from just beside it, a card through the centroid would fill half the sphere).
+const EMISSIVE_CARD_PLANE_SHARE: f32 = 0.1;
+/// Grid size of the octahedral direction table of the coverage test (`n x n` directions).
+const EMISSIVE_COVERAGE_GRID: usize = 16;
+
+/// Circumscribing radius (cells, around the flux centroid, in the mesh's own coordinates after
+/// import sizing; a placement's `scale` does not enter, as the fit is made once per mesh) below which a
+/// 3D emitter cannot contain a viewer, so its double-sided triangles do not vote in the hollow
+/// test: their winding cannot say which side the scene is on when nothing can be inside.
+///
+/// Derived from the default standing character, a cylinder of radius
+/// [`manifold_core::consts::BODY_R`] (0.18) and height [`manifold_core::consts::BODY_H`] (0.92),
+/// which holds the standing eye ([`manifold_core::consts::EYE`], 0.82). The smallest sphere that
+/// holds that cylinder has radius `sqrt(BODY_R^2 + (BODY_H / 2)^2)` = 0.494 cells. A cavity inside
+/// the emitter lies inside the emitter's circumscribing sphere, so an emitter whose circumscribing
+/// radius is below that cannot hold a standing player's body and eye.
+fn emissive_room_min_radius() -> f32 {
+    use manifold_core::consts::{BODY_H, BODY_R};
+    (BODY_R * BODY_R + 0.25 * BODY_H * BODY_H).sqrt()
+}
+
+/// Directions of the coverage test with their solid-angle weights (summing to 1), ordered by
+/// falling `z`. They come from an octahedral mapping of an `n x n` grid, built with `+ - * /` and
+/// `sqrt` only, so they are the same on every platform. A grid cell's solid angle is
+/// proportional to `1 / |p|^3` for its point `p` on the octahedron `|x| + |y| + |z| = 1`.
+fn coverage_dirs() -> &'static [([f32; 3], f32)] {
+    static DIRS: std::sync::OnceLock<Vec<([f32; 3], f32)>> = std::sync::OnceLock::new();
+    DIRS.get_or_init(|| {
+        let n = EMISSIVE_COVERAGE_GRID;
+        let mut out = Vec::with_capacity(n * n);
+        for j in 0..n {
+            for i in 0..n {
+                let u = (2 * i + 1) as f32 / n as f32 - 1.0;
+                let v = (2 * j + 1) as f32 / n as f32 - 1.0;
+                let z = 1.0 - u.abs() - v.abs();
+                let (x, y) =
+                    if z >= 0.0 { (u, v) } else { ((1.0 - v.abs()) * u.signum(), (1.0 - u.abs()) * v.signum()) };
+                let len = (x * x + y * y + z * z).sqrt();
+                out.push(([x / len, y / len, z / len], 1.0 / (len * len * len)));
+            }
+        }
+        let total: f32 = out.iter().map(|d| d.1).sum();
+        for d in &mut out {
+            d.1 /= total;
+        }
+        out.sort_by(|a, b| b.0[2].total_cmp(&a.0[2]));
+        out
+    })
+}
+
+/// Solid-angle share of the directions from the origin blocked by the triangles `tris` (vertices
+/// relative to the origin), counted until it exceeds `stop` (the returned share is then above
+/// `stop` but may be short of the full value). A triangle whose plane passes through the origin
+/// blocks nothing.
+fn blocked_share(tris: &[[[f32; 3]; 3]], stop: f32) -> f32 {
+    let dirs = coverage_dirs();
+    let n = dirs.len();
+    let mut covered = vec![false; n];
+    let mut share = 0.0f32;
+    for p in tris {
+        let lens = [vec3_len(p[0]), vec3_len(p[1]), vec3_len(p[2])];
+        if lens.iter().any(|&l| l <= 1.0e-6) {
+            continue;
+        }
+        let det = dot3(p[0], cross3(p[1], p[2]));
+        if det.abs() <= 1.0e-6 * lens[0] * lens[1] * lens[2] {
+            continue;
+        }
+        let s = det.signum();
+        let edges = [cross3(p[0], p[1]), cross3(p[1], p[2]), cross3(p[2], p[0])];
+        // Only directions within the triangle's bounding cap can hit it: limit the scan to the
+        // cap's band of `z` (exact arithmetic, no trigonometry).
+        let units = [0, 1, 2].map(|k| [p[k][0] / lens[k], p[k][1] / lens[k], p[k][2] / lens[k]]);
+        let sum = [0, 1, 2].map(|c| units[0][c] + units[1][c] + units[2][c]);
+        let (mut z_lo, mut z_hi) = (-2.0f32, 2.0f32);
+        if vec3_len(sum) > 1.0e-4 {
+            let a = normalize3(sum);
+            let cos_cap = units.iter().map(|&u| dot3(u, a)).fold(1.0f32, f32::min).min(1.0);
+            if cos_cap > 0.0 {
+                let sin_cap = (1.0 - cos_cap * cos_cap).max(0.0).sqrt();
+                let sin_a = (1.0 - a[2] * a[2]).max(0.0).sqrt();
+                z_hi = if a[2] >= cos_cap { 2.0 } else { a[2] * cos_cap + sin_a * sin_cap + 1.0e-4 };
+                z_lo = if cos_cap <= -a[2] { -2.0 } else { a[2] * cos_cap - sin_a * sin_cap - 1.0e-4 };
+            }
+        }
+        let first = dirs.partition_point(|d| d.0[2] > z_hi);
+        let last = dirs.partition_point(|d| d.0[2] >= z_lo);
+        for (i, (d, w)) in dirs.iter().enumerate().take(last).skip(first) {
+            if !covered[i]
+                && s * dot3(*d, edges[0]) >= 0.0
+                && s * dot3(*d, edges[1]) >= 0.0
+                && s * dot3(*d, edges[2]) >= 0.0
+            {
+                covered[i] = true;
+                share += w;
+            }
+        }
+        if share > stop {
+            break;
+        }
+    }
+    share
+}
 
 fn vec3_len(v: [f32; 3]) -> f32 {
     dot3(v, v).sqrt()
@@ -2717,31 +2828,30 @@ fn fit_emissive_mesh_tris(
     // (orb, bulb, lantern). Inward-facing hollow enclosures (normals pointing toward the centroid,
     // such as glowing cavities or furnace shells) cannot be represented by an outward sphere at
     // their centre; leave them un-extracted so bounce and reflection hits keep their true geometry.
-    // Triangles vote by their authored normals, and the shell is rejected only on a clear
-    // majority (flux-weighted mean cosine below `EMISSIVE_HOLLOW_MEAN_COS`), never on the sign of
-    // a sum near zero. A double-sided triangle votes only when its plane passes clearly off the
-    // centroid (`EMISSIVE_CARD_MAX_COS`): for crossed cards through the centroid its
-    // `dot(normal, offset)` is rounding noise, but the double-sided lining of a closed box still
-    // glows into the cavity it encloses, which a sphere light at the centre would light again.
-    let mut outward_sum = 0.0f64;
-    let mut outward_weight = 0.0f64;
-    for t in &tris_em {
-        let d = sub3(t.c, centroid);
-        let d_len = vec3_len(d);
-        if d_len <= 1.0e-5 {
-            continue;
-        }
-        let cos = dot3(t.n, d) / d_len;
-        if t.double_sided && cos.abs() < EMISSIVE_CARD_MAX_COS {
-            continue;
-        }
-        outward_sum += t.w * f64::from(cos);
-        outward_weight += t.w;
-    }
-    if outward_weight > 0.0 && outward_sum < EMISSIVE_HOLLOW_MEAN_COS * outward_weight {
-        return Vec::new();
-    }
-
+    //
+    // 1. The vote (the base's, unchanged). Every emitting triangle votes the cosine between its
+    //    authored normal and its offset from the centroid, weighted by flux; a double-sided
+    //    triangle whose plane passes near the centroid (`EMISSIVE_CARD_MAX_COS`: a crossed card)
+    //    abstains. The emitter is hollow when voters exist and the mean is below
+    //    `EMISSIVE_HOLLOW_MEAN_COS`; otherwise it gets its light, as before.
+    // 2. Size. A hollow verdict for an emitter too small to contain a viewer (circumscribing radius
+    //    below [`emissive_room_min_radius`]) is checked again with every double-sided triangle
+    //    abstaining: nothing can be inside such a shape, so double-sided faces wound inward (a ring
+    //    or A-frame of flame cards, a bulb exported with flipped normals) say nothing about which
+    //    side the scene is on. If that vote is not hollow (or nobody is left to vote), the emitter
+    //    gets its light; if its single-sided faces alone still say hollow, it stays hollow. This
+    //    step only ever overturns a hollow verdict, so double-sided faces wound outward still
+    //    count (a double-sided bulb inside a single-sided shade glowing inward).
+    // 3. An enclosure surrounds its centroid. A hollow verdict stands only when the triangles that
+    //    voted inward in the vote that gave it block more than `EMISSIVE_ENCLOSURE_COVERAGE` of the
+    //    directions from the centroid ([`blocked_share`]). One plane never blocks more than half,
+    //    so a flat ember quad under crossed cards does not hide the fire, while a lining with a door
+    //    still encloses.
+    // Steps 2 and 3 only turn a hollow verdict into a light, so against the vote alone they can
+    // add a light, never remove one. At room size double-sided triangles vote by their winding, so
+    // a lining or a room of glowing panels is judged by it whatever its seams look like, and a
+    // large closed double-sided shell of mixed winding votes near 0 and is fitted, lighting its
+    // cavity twice (AGENTS.md tells the author how to fix such a model).
     let mut r_sphere = 0.0f32;
     for t in &tris_em {
         for p in t.v {
@@ -2749,6 +2859,52 @@ fn fit_emissive_mesh_tris(
         }
     }
     let r = r_sphere.max(0.01);
+
+    // The vote, with or without the double-sided triangles: hollow, and the inward voters.
+    let vote = |with_double_sided: bool| -> (bool, Vec<usize>) {
+        let mut inward_voters: Vec<usize> = Vec::new();
+        let mut outward_sum = 0.0f64;
+        let mut outward_weight = 0.0f64;
+        for (i, t) in tris_em.iter().enumerate() {
+            let d = sub3(t.c, centroid);
+            let d_len = vec3_len(d);
+            if d_len <= 1.0e-5 {
+                continue;
+            }
+            let cos = dot3(t.n, d) / d_len;
+            if t.double_sided && (!with_double_sided || cos.abs() < EMISSIVE_CARD_MAX_COS) {
+                continue;
+            }
+            outward_sum += t.w * f64::from(cos);
+            outward_weight += t.w;
+            if cos < 0.0 {
+                inward_voters.push(i);
+            }
+        }
+        (outward_weight > 0.0 && outward_sum < EMISSIVE_HOLLOW_MEAN_COS * outward_weight, inward_voters)
+    };
+    let (mut hollow, mut inward_voters) = vote(true);
+    if hollow && r_sphere < emissive_room_min_radius() {
+        (hollow, inward_voters) = vote(false);
+    }
+    if hollow {
+        let inward: Vec<[[f32; 3]; 3]> = inward_voters
+            .iter()
+            .map(|&i| {
+                let v = tris_em[i].v;
+                [sub3(v[0], centroid), sub3(v[1], centroid), sub3(v[2], centroid)]
+            })
+            .filter(|p| {
+                let pn = cross3(sub3(p[1], p[0]), sub3(p[2], p[0]));
+                let pn_len = vec3_len(pn);
+                pn_len > 1.0e-12 && dot3(pn, p[0]).abs() >= EMISSIVE_CARD_PLANE_SHARE * r * pn_len
+            })
+            .collect();
+        if blocked_share(&inward, EMISSIVE_ENCLOSURE_COVERAGE) > EMISSIVE_ENCLOSURE_COVERAGE {
+            return Vec::new();
+        }
+    }
+
     vec![EmissiveMeshLocal {
         center: centroid,
         normal: [0.0, 0.0, -1.0],

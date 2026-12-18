@@ -110,6 +110,9 @@ fn refuses_when_no_id_is_free() {
 fn refuses_invalid_clips() {
     let mut nan = sine(220.0, 0.1);
     nan.samples_left[3] = f32::NAN;
+    // A stereo clip with the bad sample in its right channel only (a mono clip has no right channel).
+    let mut nan_right = AudioClip::from_stereo(sine(220.0, 0.1).samples_left, sine(330.0, 0.1).samples_left, SR);
+    nan_right.samples_right[3] = f32::NAN;
     let mut inf = sine(220.0, 0.1);
     inf.samples_left[7] = f32::INFINITY;
     let zero_rate = AudioClip { samples_left: vec![0.1; 100], samples_right: vec![0.1; 100], sample_rate: 0 };
@@ -118,6 +121,7 @@ fn refuses_invalid_clips() {
         ("", sine(220.0, 0.1)),
         ("game_empty", empty),
         ("game_nan", nan),
+        ("game_nan_right", nan_right),
         ("game_inf", inf),
         ("game_zero_rate", zero_rate),
     ] {

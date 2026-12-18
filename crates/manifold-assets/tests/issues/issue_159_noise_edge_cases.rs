@@ -2,8 +2,8 @@
 //! the cellular and gradient noises stay finite and in range for non-finite coordinates.
 
 use manifold_assets::realism_kit::noise::{
-    BlurEdge, box_blur, box_blur_wrap, fbm2_gradient_periodic_xy, gradient_noise2_periodic_xy, gradient_noise3,
-    worley2_periodic, worley3,
+    BlurEdge, box_blur, box_blur_wrap, fbm2_gradient_periodic_xy, fbm2_periodic_xy, gradient_noise2_periodic_xy,
+    gradient_noise3, worley2_periodic, worley3,
 };
 use manifold_core::Rng;
 
@@ -113,6 +113,11 @@ fn non_finite_coordinates_sample_as_zero() {
             assert_eq!(g, gradient_noise2_periodic_xy(zu, zv, 5, 3, 11));
             assert!((-1.0..=1.0).contains(&g));
             assert!(fbm2_gradient_periodic_xy(u, v, 5, 3, 4, 2, 0.5, 11).is_finite());
+            let f = fbm2_periodic_xy(u, v, 5, 3, 4, 2, 0.5, 11);
+            assert_eq!(f, fbm2_periodic_xy(zu, zv, 5, 3, 4, 2, 0.5, 11));
+            assert!(f.is_finite() && f.abs() <= 1.0 + 0.5 + 0.25 + 0.125);
+            let n = manifold_assets::realism_kit::noise::value_noise2_periodic_xy(u, v, 5, 3, 11);
+            assert!((0.0..1.0).contains(&n));
         }
         for axis in 0..3 {
             let mut p = [1.25f32, -7.5, 3.75];

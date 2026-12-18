@@ -36,6 +36,23 @@ fn sine(hz: f32) -> AudioClip {
 }
 
 #[test]
+fn a_registration_reports_the_channels_the_sound_is_stored_with() {
+    // A stereo clip whose two channels are identical is stored as mono (`AudioClip::compact`,
+    // #167), so its record says 1 channel, as the Audio Center holds it; real stereo stays 2.
+    let (mut s, _) = session(1);
+    let same = AudioClip::from_stereo(vec![0.25; 100], vec![0.25; 100], 48_000);
+    s.register_sound_with("twin", same, SoundOptions::new(AudioBus::Sfx, false)).unwrap();
+    s.register_sound("wide", AudioClip::from_stereo(vec![0.25; 100], vec![-0.25; 100], 48_000), AudioBus::Sfx, false);
+    let twin = s.sound_registration("twin").unwrap();
+    assert_eq!((twin.frames, twin.channels, twin.sample_rate), (100, 1, 48_000));
+    assert_eq!(s.sound_registration("wide").unwrap().channels, 2);
+    let mut ac = AudioCenter::new(48_000);
+    session_audio::apply_pending_sounds(&mut s, &mut ac);
+    assert_eq!(ac.clip("twin").map(|c| c.channels()), Some(1), "what the record says is what is stored");
+    assert_eq!(ac.clip("wide").map(|c| c.channels()), Some(2));
+}
+
+#[test]
 fn registrations_are_listed_without_an_audio_center() {
     let (mut s, _) = session(3);
     assert!(s.sound_registrations().is_empty());

@@ -123,7 +123,8 @@ impl MeshBuilder {
     /// instead of up to 256 per clip. Right for a mesh whose clips stay near its rest pose, or
     /// whose options (`scale(k).keep_origin()`) use the bounds only for
     /// [`MeshAsset::target_height`]; motion outside the rest pose's box is then not accounted for
-    /// in the scale, the grounding or `target_height`.
+    /// in the scale, the grounding or `target_height`. A glTF export does not record this choice, so
+    /// importing the exported file measures over the animation again.
     pub fn rest_pose_bounds(self) -> Self {
         self.sizing_bounds(MeshBounds::RestPose)
     }
@@ -358,7 +359,7 @@ impl MeshBuilder {
         mesh.materials = self.materials;
         mesh.sizing_bounds = self.bounds;
         if let Some(skin) = self.skin {
-            mesh.check_skin(&skin)?;
+            mesh.check_skin(&skin, true)?;
             mesh.skin = Some(skin);
         }
         mesh.validate_source()?;

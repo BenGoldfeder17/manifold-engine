@@ -211,7 +211,7 @@ fn a_cloned_registry_keeps_its_own_consistent_counts() {
 }
 
 #[test]
-fn records_the_game_pushed_or_edited_are_never_shared_or_freed() {
+fn records_the_game_pushed_are_never_shared_or_freed_and_edited_ones_are_not_shared() {
     let mut reg = AssetRegistry::empty();
     // A record the game pushed itself, equal to a material a mesh will ask for.
     let record = emissive("m", 1.0).to_gpu(|w| w);
@@ -222,7 +222,8 @@ fn records_the_game_pushed_or_edited_are_never_shared_or_freed() {
     assert_eq!(reg.mesh_materials[1], record, "the game's entry is not freed");
     assert_eq!(reg.mesh_materials[2], GpuMeshMaterial::default());
 
-    // A record edited in place stops being shared: the next identical material gets its own.
+    // A record edited in place stops being shared (the next identical material gets its own), but
+    // it is still freed when its last user goes (below).
     reg.add_mesh(mesh_with("b", vec![emissive("m", 1.0)]), false).unwrap();
     assert_eq!(ids(&reg, "b"), vec![2]);
     reg.mesh_materials[2].emissive[0] = 7.0;
@@ -259,4 +260,74 @@ fn chunks_of_a_group_keep_their_entries_when_one_chunk_is_replaced() {
     let id = ids(&reg, "big__2")[0] as usize;
     assert_eq!(reg.mesh_materials[id].emissive[0], 3.0);
     assert_eq!(ids(&reg, "big__0"), ids(&reg, "big__1"));
+}
+
+/// A split group replaced by fewer chunks, or by one mesh under the group's id, gives back the
+/// table entries of the chunks that are gone.
+#[test]
+fn a_group_replaced_by_fewer_chunks_or_one_mesh_frees_the_leftover_chunks() {
+    let chunk = |id: &str, e: f32| mesh_with(id, vec![emissive(id, e)]);
+    let four = || (0..4).map(|i| chunk(&format!("big__{i}"), 1.0 + i as f32)).collect::<Vec<_>>();
+    let two = || (0..2).map(|i| chunk(&format!("big__{i}"), 1.0 + i as f32)).collect::<Vec<_>>();
+
+    let mut fresh = AssetRegistry::empty();
+    fresh.add_mesh_group("big", two(), false).unwrap();
+    let two_used = fresh.mesh_material_slots_used();
+    assert_eq!(two_used, 2);
+
+    // Four chunks become two: the table holds what a registry that only ever had two holds.
+    let mut reg = AssetRegistry::empty();
+    reg.add_mesh_group("big", four(), false).unwrap();
+    assert_eq!(reg.mesh_material_slots_used(), 4);
+    reg.add_mesh_group("big", two(), true).unwrap();
+    assert_eq!(reg.mesh_material_slots_used(), two_used, "the entries of chunks 2 and 3 are free");
+    assert_eq!(reg.mesh_group("big"), ["big__0", "big__1"]);
+    assert!(reg.mesh("big__2").is_none() && reg.mesh("big__3").is_none(), "the old chunks left the registry");
+    // The freed entries are reused, lowest first, and a reload that is the same again changes nothing.
+    reg.add_mesh_group("big", two(), true).unwrap();
+    assert_eq!(reg.mesh_material_slots_used(), two_used);
+    reg.add_mesh(mesh_with("later", vec![emissive("later", 9.0)]), false).unwrap();
+    assert_eq!(reg.mesh_material_slots_used(), two_used + 1);
+    assert!(ids(&reg, "later")[0] <= 4, "a freed entry was handed out again: {:?}", ids(&reg, "later"));
+
+    // The group is replaced by one mesh with the group's id.
+    let mut reg = AssetRegistry::empty();
+    reg.add_mesh_group("big", four(), false).unwrap();
+    reg.add_mesh_group("big", vec![mesh_with("big", vec![emissive("whole", 7.0)])], true).unwrap();
+    assert_eq!(reg.mesh_material_slots_used(), 1, "only the single mesh's entry is left");
+    assert!(reg.mesh("big").is_some() && reg.mesh("big__0").is_none());
+    assert!(reg.mesh_group("big").is_empty());
+
+    // The same through `add_mesh`.
+    let mut reg = AssetRegistry::empty();
+    reg.add_mesh_group("big", four(), false).unwrap();
+    reg.add_mesh(mesh_with("big", vec![emissive("whole", 7.0)]), true).unwrap();
+    assert_eq!(reg.mesh_material_slots_used(), 1);
+    assert!(reg.mesh("big__1").is_none());
+}
+
+/// A hot reload that alternates between four chunks, two chunks and one mesh does not grow the
+/// mesh list: a chunk id that comes back takes the slot it left.
+#[test]
+fn reloading_a_group_with_another_number_of_chunks_reuses_the_slots_of_its_old_chunks() {
+    let chunk = |id: &str, e: f32| mesh_with(id, vec![emissive(id, e)]);
+    let group = |n: usize| (0..n).map(|i| chunk(&format!("big__{i}"), 1.0 + i as f32)).collect::<Vec<_>>();
+    let mut reg = AssetRegistry::empty();
+    reg.add_mesh_group("big", group(4), false).unwrap();
+    let len = reg.meshes().len();
+    let slot = |reg: &AssetRegistry, id: &str| reg.mesh_group("big").iter().position(|c| c == id);
+    for round in 0..10 {
+        reg.add_mesh_group("big", group(2), true).unwrap();
+        assert_eq!(reg.mesh_material_slots_used(), 2, "round {round}");
+        reg.add_mesh_group("big", group(4), true).unwrap();
+        assert_eq!(reg.mesh_material_slots_used(), 4, "round {round}");
+        reg.add_mesh_group("big", vec![mesh_with("big", vec![emissive("whole", 7.0)])], true).unwrap();
+        assert_eq!(reg.mesh_material_slots_used(), 1, "round {round}");
+        reg.add_mesh_group("big", group(4), true).unwrap();
+        assert_eq!(reg.meshes().len(), len + 1, "round {round}: only the single mesh `big` adds a slot, once");
+    }
+    assert_eq!(slot(&reg, "big__3"), Some(3));
+    // The reloaded chunks are the new ones, found by id.
+    assert_eq!(reg.mesh("big__3").unwrap().id, "big__3");
+    assert_eq!(ids(&reg, "big__2").len(), 1);
 }

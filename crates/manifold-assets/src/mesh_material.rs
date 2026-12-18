@@ -57,8 +57,8 @@ const _: () = assert!(std::mem::size_of::<GpuMeshMaterial>() == 64);
 /// For the triangles of a part whose material is in the table, physical shading takes roughness,
 /// metallic and emission from the material ([`MeshMaterial::roughness`], [`MeshMaterial::metallic`],
 /// [`MeshMaterial::emissive`]) and ignores the per-triangle values
-/// ([`crate::gltf_mesh::StaticTri::rough`], `metallic` and `emit`, which
-/// [`crate::gltf_mesh::PartBuilder`] writes). The triangle colour (`rgba`) and base texture still
+/// ([`crate::gltf_mesh::StaticTri::rough_emit`] (roughness and emission packed together) and
+/// [`crate::gltf_mesh::StaticTri::metallic`], which [`crate::gltf_mesh::PartBuilder`] writes). The triangle colour (`rgba`) and base texture still
 /// apply. Nothing is multiplied together, so set every value you care about on the material. A
 /// material that is not in the table (one that differs from the default only in roughness or
 /// metallic, say) is not used at all: the triangle values are drawn. Stylised shading uses a table
@@ -132,10 +132,13 @@ pub struct MeshMaterial {
     /// leaves. It is the share of the light reaching the sheet's far side that leaves its near side
     /// diffusely, tinted by the base colour. In physical shading this covers the sun, local lights
     /// and the sky and bounce light the probes hold, and a sheet lit from one side lights what
-    /// is on its other side (the floor inside a sunlit tent). A translucent material also counts as
-    /// a two-sided sheet for the light probes. Not modelled: shadows of the sheet stay opaque
-    /// (no beam or tinted patch behind it), and reflection and bounce rays do not see local lights
-    /// through it. Stylised shading ignores it, and it is ignored when `transmission` is above 0.
+    /// is on its other side (the floor inside a sunlit tent). A sheet gives out no more light than it
+    /// receives: in physical shading the lit side reflects `1 - translucency` of the light on it
+    /// (so `1.0` reflects nothing) and the other side receives the `translucency` share, tinted by
+    /// the base colour. A translucent material also counts as a two-sided sheet for the light
+    /// probes. Not modelled: shadows of the sheet stay opaque (no beam or tinted patch behind it),
+    /// and reflection and bounce rays do not see local lights through it. Stylised shading ignores
+    /// it, and it is ignored when `transmission` is above 0.
     #[doc(alias = "cloth")]
     pub translucency: f32,
     /// Subsurface scattering class: a softer, per-channel diffuse falloff in physical shading (see

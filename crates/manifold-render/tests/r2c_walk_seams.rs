@@ -306,9 +306,12 @@ fn serialize_gbuffer(g: &GBufferReadback) -> Vec<u8> {
 
 #[test]
 fn gbuffer_dump_for_comparison() {
-    let Ok(ctx) = create_headless_context(BackendPreference::Auto) else {
-        eprintln!("skipping gbuffer_dump_for_comparison: no hardware GPU");
-        return;
+    let ctx = match create_headless_context(BackendPreference::Auto) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            manifold_render::test_support::gpu_unavailable("gbuffer_dump_for_comparison", &e);
+            return;
+        }
     };
     let cap = build_world_and_render_three_frames(&ctx);
 
@@ -347,9 +350,12 @@ fn gbuffer_dump_for_comparison() {
 
 #[test]
 fn motion_matches_cpu_reprojection() {
-    let Ok(ctx) = create_headless_context(BackendPreference::Auto) else {
-        eprintln!("skipping motion_matches_cpu_reprojection: no hardware GPU");
-        return;
+    let ctx = match create_headless_context(BackendPreference::Auto) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            manifold_render::test_support::gpu_unavailable("motion_matches_cpu_reprojection", &e);
+            return;
+        }
     };
     let cap = build_world_and_render_three_frames(&ctx);
     let cam_a = cap.cameras[0];

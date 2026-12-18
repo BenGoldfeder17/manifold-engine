@@ -68,7 +68,7 @@ fn luma(c: [f32; 3]) -> f32 {
 fn scripted_shot_uses_the_game_camera() {
     let mut opts = AppOptions { initial_size: (320, 180), ..AppOptions::default() };
     if let Err(e) = create_headless_context(opts.backend) {
-        eprintln!("skipping GPU test: {e}");
+        manifold_render::test_support::gpu_unavailable("GPU test", &e);
         return;
     }
     opts.render_config.upscale_mode = UpscaleMode::Bilinear;

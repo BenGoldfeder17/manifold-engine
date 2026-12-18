@@ -1,8 +1,9 @@
 //! manifold-render's issue regression tests that use the GPU (and the CPU tests that share their
 //! files), one module per test file, in a single test target: every target's root file goes on the
 //! one command line `cargo fmt` passes to rustfmt, which on Windows may not exceed 32,767
-//! characters. Every test takes [`gpu_lock`] first, so they run one at a time, as they did when
-//! each file was a test binary of its own.
+//! characters. Every test takes [`gpu_lock`] first, so the tests of this binary run one at a time.
+//! The lock covers only this binary: the older GPU test files directly under `tests/` have no
+//! lock and run their tests on parallel threads.
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -54,7 +55,10 @@ mod issue_149_shared_layers_gpu;
 mod issue_150_view_model_probe_light;
 mod issue_151_material_override;
 mod issue_153_material_table_gpu;
+mod issue_154_glass_shadow_colour;
 mod issue_154_vertex_colour_gpu;
+mod issue_156_sheet_energy;
+mod issue_156_sheet_paths;
 mod issue_156_translucent_cloth;
 mod issue_157_rough_glass;
 mod issue_158_line_gpu;

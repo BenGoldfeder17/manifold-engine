@@ -333,11 +333,14 @@ fn exposure_block(
     [x, ev100, z, w]
 }
 
+/// Largest angular radius (radians) of the stylised / gradient sun block; larger values are clamped.
+pub(crate) const GRADIENT_SUN_RADIUS_MAX: f32 = 0.5;
+
 fn sun_block(sky: &SkySettings, notes: &mut EnvNotes) -> ([f32; 4], [f32; 4]) {
     let def = SkySettings::default();
     let dir = sanitize_sun_dir(sky.sun_dir, notes);
     let r = if sky.sun_angular_radius.is_finite() && sky.sun_angular_radius > 0.0 {
-        sky.sun_angular_radius.clamp(1.0e-4, 0.5)
+        sky.sun_angular_radius.clamp(1.0e-4, GRADIENT_SUN_RADIUS_MAX)
     } else {
         notes.bad_input = true;
         def.sun_angular_radius

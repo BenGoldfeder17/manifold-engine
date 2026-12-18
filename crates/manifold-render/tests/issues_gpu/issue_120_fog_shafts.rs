@@ -645,3 +645,52 @@ fn fog_shafts_cost_far_misses() {
         );
     }
 }
+
+/// The pipeline compiles the physical light shader a second time. It is built with the other
+/// physical pipelines when the settings will use it (so the first frame with fog does not hitch),
+/// stays unbuilt while they cannot, and the frames come out the same either way.
+#[test]
+fn fog_shafts_pipeline_is_built_ahead_of_the_first_frame_that_uses_it() {
+    let _gpu = crate::gpu_lock();
+    let Some(ctx) = physical_context_or_skip("fog_shafts_pipeline_is_built_ahead") else { return };
+    let world = walled_courtyard();
+
+    // Built by `prepare_physical` for High and Ultra with `fog_shafts` on ...
+    for quality in [RayQuality::High, RayQuality::Ultra] {
+        let r = renderer(&ctx, &world, config(quality, true));
+        assert!(r.fog_shafts_pipeline_ready(), "{quality:?}: not built before the first frame");
+    }
+    // ... and not when the settings never use it: `fog_shafts` off, Low quality, a debug view,
+    // or stylised shading (no physical pipelines at all, so no extra compile time there).
+    assert!(!renderer(&ctx, &world, config(RayQuality::High, false)).fog_shafts_pipeline_ready());
+    assert!(!renderer(&ctx, &world, config(RayQuality::Low, true)).fog_shafts_pipeline_ready());
+    let debug = RenderConfig { debug_view: manifold_render::DebugView::Depth, ..config(RayQuality::High, true) };
+    assert!(!renderer(&ctx, &world, debug).fog_shafts_pipeline_ready());
+    let stylised = RenderConfig { shading: ShadingModel::Stylised, ..config(RayQuality::High, true) };
+    assert!(!renderer(&ctx, &world, stylised).fog_shafts_pipeline_ready());
+
+    // Same frames with the pipeline built ahead and built lazily by the first frame that wants it
+    // (a renderer prepared at Low quality, then raised to High).
+    let frames = |r: &mut Renderer| {
+        render_frames(&ctx, r, 4, |reset| FrameScene {
+            camera: shaded_camera(),
+            world: Some(&world),
+            sky: hazy_sky(0.7),
+            fog_density: FOG_DENSITY,
+            post: manual_exposure(13.0),
+            reset_history: reset,
+            ..FrameScene::default()
+        })
+    };
+    let mut early = renderer(&ctx, &world, config(RayQuality::High, true));
+    assert!(early.fog_shafts_pipeline_ready());
+    let early_bytes = frames(&mut early);
+    assert!(early.fog_shafts_ran(), "the pass runs in a fogged frame");
+
+    let mut lazy = renderer(&ctx, &world, config(RayQuality::Low, true));
+    assert!(!lazy.fog_shafts_pipeline_ready());
+    lazy.config.quality = RayQuality::High;
+    let lazy_bytes = frames(&mut lazy);
+    assert!(lazy.fog_shafts_ran() && lazy.fog_shafts_pipeline_ready(), "the first wanting frame builds it");
+    assert_eq!(early_bytes, lazy_bytes, "building the pipeline ahead must not change a frame");
+}

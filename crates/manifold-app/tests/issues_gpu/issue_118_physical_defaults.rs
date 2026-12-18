@@ -101,7 +101,7 @@ fn an_untouched_session_is_not_blown_out_in_physical_daylight() {
     let ctx = match create_headless_context(opts.backend) {
         Ok(ctx) => ctx,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     };

@@ -320,6 +320,44 @@ fn colours_that_vary_in_alpha_alone_are_reported_as_averaged() {
     );
 }
 
+/// The CPU mesh tracer (`manifold shot --cpu`, the CPU twins) shades a vertex-coloured triangle
+/// per vertex, as `mesh_tri_color` does on the GPU, not with the triangle's flat mean colour.
+#[test]
+fn the_cpu_tracer_reads_vertex_colours_like_the_gpu() {
+    use manifold_assets::starter::MeshPlacement;
+    use manifold_assets::{AssetRegistry, cpu_ray_mesh_in_cell};
+    use manifold_core::builder::WorldBuilder;
+    use manifold_core::consts::mat;
+    use manifold_core::world::{GeometryMode, LevelMeta, Pose, SkySettings};
+
+    let mut wb = WorldBuilder::new();
+    wb.euclidean_room(1, 1, 0.0, 2.5, mat::PLASTER, mat::PLASTER, mat::CEIL_TILE, false, 0);
+    let world = wb.finish(LevelMeta {
+        geometry_mode: GeometryMode::Euclidean,
+        sky: SkySettings { enabled: false, ..SkySettings::default() },
+        ..LevelMeta::default()
+    });
+    let mut reg = AssetRegistry::empty();
+    reg.add_mesh(gradient_mesh(), false).unwrap();
+    let placement = MeshPlacement { mesh_id: "gradient", pose: Pose::new(0, 0.5, 0.5, 0.0), ..Default::default() };
+    let frame = reg.build_gpu_frame(&world, &[placement]);
+
+    // The 1 x 1 quad stands in the plane y = 0.5 of the cell, x 0..1, z 0..1: red at the lower
+    // left, green lower right, blue upper right, grey upper left.
+    let mut seen = Vec::new();
+    for (x, z) in [(0.08, 0.08), (0.92, 0.08), (0.92, 0.92), (0.08, 0.92), (0.5, 0.5)] {
+        let hit = cpu_ray_mesh_in_cell(&frame, 0, [x, 0.1, z], [0.0, 1.0, 0.0], 2.0).expect("the ray hits the quad");
+        let tri = frame.tri(hit.tri_idx).unwrap();
+        assert!(tri.has_vertex_colors());
+        let want = tri.color_at(hit.bary[0], hit.bary[1]);
+        assert!(close(hit.albedo, want, 1.0e-5), "at ({x}, {z}): albedo {:?}, vertex colour {want:?}", hit.albedo);
+        seen.push(hit.albedo);
+    }
+    // Near each corner the colour is that corner's, not the flat mean.
+    assert!(seen[0][0] > 0.8 && seen[0][2] < 0.2, "lower left should be red: {:?}", seen[0]);
+    assert!(seen[2][2] > 0.8 && seen[2][0] < 0.2, "upper right should be blue: {:?}", seen[2]);
+}
+
 #[test]
 fn a_mirroring_transform_keeps_each_corner_colour_with_its_corner() {
     // `set_transform` (issue #136) applies to coloured triangles too: a mirror reverses the
@@ -353,4 +391,63 @@ fn a_mirroring_transform_keeps_each_corner_colour_with_its_corner() {
     ];
     let n = corner(idx[0]).normal;
     assert!(face[0] * n[0] + face[1] * n[1] + face[2] * n[2] > 0.0, "face {face:?} against normal {n:?}");
+}
+
+/// One `add_tri_colors` call turns the part to vertex colours; a triangle built from shared
+/// vertices (`add_vertex` + `add_indexed_tri`) in the same part is still drawn in its own colour,
+/// as the `add_vertex` rustdoc says, whatever colour its vertices hold.
+#[test]
+fn an_indexed_triangle_keeps_its_colour_in_a_part_with_vertex_colours() {
+    let mut pb = PartBuilder::new(0);
+    let ids: Vec<u32> = QUAD.iter().zip(UVS).map(|(p, uv)| pb.add_vertex(*p, [0.0, -1.0, 0.0], uv, [1.0; 4])).collect();
+    pb.add_indexed_tri([ids[0], ids[1], ids[2]], RED, 0.5, 0.0).unwrap();
+    pb.add_indexed_tri([ids[0], ids[2], ids[3]], RED, 0.5, 0.0).unwrap();
+    pb.add_quad_colors(
+        [[2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [3.0, 0.0, 1.0], [2.0, 0.0, 1.0]],
+        UVS,
+        [0.0, -1.0, 0.0],
+        [RED, GREEN, BLUE, GREY],
+        0.5,
+        0.0,
+    );
+    let part = pb.finish();
+    assert!(part.surface.vertex_colors);
+    for tri in &part.tris[..2] {
+        for i in tri.indices {
+            assert_eq!(part.vertices[i as usize].color, RED, "the triangle's colour, not the vertex's white");
+        }
+    }
+    // The gradient triangles keep theirs.
+    assert_eq!(part.vertices[part.tris[2].indices[1] as usize].color, GREEN);
+
+    let mesh = MeshAsset::finish_full_with_options(
+        "mixed",
+        "test",
+        "",
+        CoordSpace::ManifoldZUp,
+        root(),
+        vec![part],
+        Vec::new(),
+        Vec::new(),
+        MeshImportOptions::scale(1.0).keep_origin(),
+    );
+    let drawn: Vec<GpuMeshTri> = mesh.rest_triangles().into_iter().filter(|t| t.has_vertex_colors()).collect();
+    assert_eq!(drawn.len(), 4);
+    let red_tris =
+        drawn.iter().filter(|t| t.vertex_colors().unwrap().iter().all(|c| c[0] > 0.99 && c[1] < 0.01)).count();
+    assert_eq!(red_tris, 2, "both indexed triangles draw red");
+
+    // Vertices that already hold the triangle's colour stay shared (no copies).
+    let mut pb = PartBuilder::new(0);
+    let ids: Vec<u32> = QUAD.iter().zip(UVS).map(|(p, uv)| pb.add_vertex(*p, [0.0, -1.0, 0.0], uv, RED)).collect();
+    pb.add_indexed_tri([ids[0], ids[1], ids[2]], RED, 0.5, 0.0).unwrap();
+    pb.add_tri_colors(
+        [QUAD[0], QUAD[1], QUAD[2]],
+        [UVS[0], UVS[1], UVS[2]],
+        [0.0, -1.0, 0.0],
+        [RED, GREEN, BLUE],
+        0.5,
+        0.0,
+    );
+    assert_eq!(pb.finish().vertices.len(), 4 + 3);
 }

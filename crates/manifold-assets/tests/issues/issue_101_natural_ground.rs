@@ -112,19 +112,38 @@ fn definitions_and_shader_library_agree_on_the_new_tones() {
     assert_eq!(def(mat::AUTUMN_LEAVES).roughness, 0.88);
 }
 
-/// The committed starter PNGs are the current bake (regenerate with `manifold bake-assets`).
+/// Every committed starter PNG of both materials (albedo, normal and ORM, under `assets/textures`
+/// and their copies under `website/public/starter/textures`) is the current bake (regenerate with
+/// `manifold bake-assets`).
 #[test]
 fn committed_starter_maps_match_the_bake() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/textures");
-    for id in [mat::GRASS_TURF, mat::AUTUMN_LEAVES] {
-        let d = def(id);
-        let path = root.join(format!("{}_albedo.png", d.slug));
-        let Ok(bytes) = std::fs::read(&path) else {
-            eprintln!("skipping {}: starter content is not materialized", path.display());
-            continue;
-        };
-        let img = image::load_from_memory(&bytes).expect("starter albedo decodes").to_rgba8();
-        let maps = bake_pbr_texture_maps(&d, img.width());
-        assert_eq!(img.as_raw(), &maps.albedo_rgba, "{} is stale: run `manifold bake-assets`", path.display());
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut checked = 0;
+    for dir in ["assets/textures", "website/public/starter/textures"] {
+        let root = repo.join(dir);
+        for id in [mat::GRASS_TURF, mat::AUTUMN_LEAVES] {
+            let d = def(id);
+            for kind in ["albedo", "normal", "orm"] {
+                let path = root.join(format!("{}_{kind}.png", d.slug));
+                let Ok(bytes) = std::fs::read(&path) else {
+                    eprintln!("skipping {}: starter content is not materialized", path.display());
+                    continue;
+                };
+                let img = image::load_from_memory(&bytes).expect("starter map decodes").to_rgba8();
+                let maps = bake_pbr_texture_maps(&d, img.width());
+                let baked = match kind {
+                    "albedo" => &maps.albedo_rgba,
+                    "normal" => &maps.normal_rgba,
+                    _ => &maps.orm_rgba,
+                };
+                assert_eq!(img.as_raw(), baked, "{} is stale: run `manifold bake-assets`", path.display());
+                checked += 1;
+            }
+        }
+    }
+    // Every file is committed in this repository; only a source tree without the starter content
+    // (a packaged crate) checks none.
+    if repo.join("assets/textures").is_dir() {
+        assert_eq!(checked, 12, "a committed starter map of grass_turf or autumn_leaves is missing");
     }
 }

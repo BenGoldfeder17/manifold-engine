@@ -100,12 +100,12 @@ fn session_backdrop_is_drawn_past_the_worlds_edge() {
     match create_headless_context(opts.backend) {
         Ok(ctx) => {
             if let Err(e) = physical_mode_support(&ctx.adapter) {
-                eprintln!("skipping GPU test: {e}");
+                manifold_render::test_support::skip_unsupported("GPU test", &e);
                 return;
             }
         }
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     }

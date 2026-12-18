@@ -657,7 +657,8 @@ pub struct MeshPartRecipe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caps: Option<bool>,
     /// Smooth shading of the shape's curved surface (cylinder, cone and frustum sides, sphere,
-    /// torus, capsule); caps, boxes, crystals and pyramids stay faceted. Default `false`.
+    /// torus, capsule); caps, boxes, crystals and pyramids stay faceted (`smooth` is ignored for
+    /// a crystal or pyramid). Default `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub smooth: bool,
     /// Segments around a torus tube (default 8).
@@ -1074,12 +1075,6 @@ impl MeshRecipe {
             pb.set_metallic(part.metallic);
             let sides = |default: usize| part.sides.unwrap_or(default).clamp(3, 256);
             let caps = part.caps.unwrap_or(true);
-            pb.set_smooth(part.smooth);
-            if part.double_sided {
-                sheet_weld[node_idx] |= part.smooth;
-            } else {
-                weld[node_idx] |= part.smooth;
-            }
             // A turn of nothing leaves the part exactly as it is without the key.
             let turn = crate::recipe_anim::recipe_rotation(part.rotation, part.rotation_quat, &format!("part #{pi}"))?
                 .filter(|q| q[0] != 0.0 || q[1] != 0.0 || q[2] != 0.0);
@@ -1107,6 +1102,14 @@ impl MeshRecipe {
             let shape = choose(&format!("part shape on part #{pi}"), &part.shape, MESH_SHAPES)?;
             let axis = choose(&format!("axis on part #{pi}"), &part.axis, &["x", "y", "z"])?;
             crate::recipe_check::check_part_numbers(part, &shape, &format!("part #{pi}"))?;
+            // Crystals and pyramids are faceted whatever `smooth` says (see `MeshPartRecipe::smooth`).
+            let smooth = part.smooth && !matches!(shape.as_str(), "crystal" | "diamond" | "octahedron" | "pyramid");
+            pb.set_smooth(smooth);
+            if part.double_sided {
+                sheet_weld[node_idx] |= smooth;
+            } else {
+                weld[node_idx] |= smooth;
+            }
             match shape.as_str() {
                 "box" | "cube" => {
                     let centre = |lo: [f32; 3], hi: [f32; 3]| {

@@ -40,13 +40,19 @@ fn a_skinned_import_poses_each_sample_once() {
     // The single measurement gives what the two-step route gives.
     let mut two_step = mesh.clone();
     let skin = two_step.skin.take().unwrap();
-    two_step.refresh();
+    two_step.refresh().unwrap();
+    let unskinned = two_step.clone();
     let two_step = two_step.with_skin(skin).unwrap();
     assert_eq!(mesh.norm_offset.map(f32::to_bits), two_step.norm_offset.map(f32::to_bits));
     assert_eq!(mesh.norm_scale.to_bits(), two_step.norm_scale.to_bits());
     assert_eq!(mesh.target_height.to_bits(), two_step.target_height.to_bits());
-    // The skin moves the strip: sized without it the mesh would differ, so the comparison above
-    // is not trivially true.
+    // The skin moves the strip: the same mesh sized without its skin comes out differently, so
+    // the comparison above is not trivially true.
+    assert_ne!(
+        (unskinned.norm_scale.to_bits(), unskinned.norm_offset.map(f32::to_bits)),
+        (mesh.norm_scale.to_bits(), mesh.norm_offset.map(f32::to_bits)),
+        "sizing without the skin must differ for this test to prove anything"
+    );
     assert!((mesh.target_height - 1.5).abs() < 1.0e-6);
 }
 

@@ -378,7 +378,7 @@ fn frame_over_the_cap_still_trims() {
     let ctx = match create_headless_context_with_storage_limit(BackendPreference::Auto, DEFAULT_BINDING) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("skipping GPU test: {e}");
+            manifold_render::test_support::gpu_unavailable("GPU test", &e);
             return;
         }
     };

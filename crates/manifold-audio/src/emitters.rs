@@ -223,8 +223,10 @@ impl AudioCenter {
             .collect()
     }
 
-    /// Mix every emitter for one output frame (audio callback; no allocation). `bus_gains` are
-    /// the effective gains of `[sfx, ambience, music, ui]`.
+    /// Mix every emitter for one output frame (audio callback; no allocation for decoded clips,
+    /// while an emitter of a compressed clip decodes and allocates when it reaches a block that
+    /// is not cached, see [`crate::VorbisClip`]). `bus_gains` are the effective gains of
+    /// `[sfx, ambience, music, ui]`.
     pub(crate) fn render_emitters(&mut self, dt: f64, bus_gains: [f32; 4]) -> [f32; 2] {
         let k = (dt / GLIDE_SECS).min(1.0) as f32;
         let mut out = [0.0f32; 2];
