@@ -35,11 +35,21 @@ const TEAM: ReadonlyArray<Member> = [
     ],
     links: [{ href: 'https://www.linkedin.com/in/philip-goldfeder-352958/', label: 'LinkedIn' }],
   },
+  {
+    name: 'James DiLellio',
+    role: 'Co-Founder / Math Whiz',
+    initials: 'JD',
+    bio: [
+      'James co-founded Manifold Engine. He is a Professor of Decision Sciences at Pepperdine University’s Graziadio Business School, holds a PhD in applied mathematics from Northwestern University, and was a Fulbright Scholar. He has also held management roles at Raytheon and Boeing.',
+      'At Manifold he brings that math to the engine’s numerical side: the statistics behind its ray-traced images and the simulation that keeps physics stable in worlds that fold back on themselves.',
+    ],
+    links: [{ href: 'https://bschool.pepperdine.edu/academics/faculty/james-dillelio/', label: 'Pepperdine faculty page' }],
+  },
 ];
 
 function MemberCard({ m }: { m: Member }) {
   return (
-    <article aria-labelledby={`member-${m.initials}`} className="card team__card span-6 m-nolift">
+    <article aria-labelledby={`member-${m.initials}`} className="card team__card span-4 m-nolift">
       <div className="person team__person">
         <span className="avatar team__avatar" aria-hidden="true">
           {m.initials}

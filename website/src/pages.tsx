@@ -20,7 +20,8 @@ export const HEADS: Record<PageName, { title: string; description: string; path:
   },
   about: {
     title: 'About · Manifold Engine',
-    description: 'Who makes Manifold Engine: Ben Goldfeder, founder and lead developer, and Phil Goldfeder, co-founder.',
+    description:
+      'Who makes Manifold Engine: Ben Goldfeder, founder and lead developer, and co-founders Phil Goldfeder and James DiLellio.',
     path: '/about',
   },
   terms: { title: 'Terms of Use · Manifold Engine', description: 'The terms of use for manifoldengine.dev.', path: '/terms' },
