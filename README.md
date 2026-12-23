@@ -1,5 +1,9 @@
 # Manifold Engine
 
+**[Website](https://manifoldengine.dev)** · [Walk a browser sketch of its portal world](https://bengoldfeder.com/tools/manifold)
+
+![A marble gallery with a checkered floor, two robots and a doorway, ray-traced by Manifold Engine](website/public/renders/classical_marble_museum.png)
+
 **Manifold Engine** is a modular, clone-and-build, **ray-traced Rust 3D game engine** modeled on the capabilities and starter-content philosophy of Unreal Engine — without a bloated GUI editor — specifically engineered **for LLMs and developers to build Euclidean and Non-Euclidean 3D games**.
 
 Every pixel is GPU ray-traced across a unified chart-and-portal world model supporting both **strict 3D Euclidean spaces** (open-sky courtyards, indoor facilities, global `(X, Y, Z)` meter coordinates) and **impossible Non-Euclidean manifolds** (5-fold cone singularities, orientation-reversing Möbius mirror loops, TARDIS pocket rooms bigger on the inside, Penrose endless ramps, and hyperbolic `{4, 5}` tilings), alongside **animated 3D `.glb` / glTF 2.0 meshes** traced via a stackless skip-pointer SAH BVH.
